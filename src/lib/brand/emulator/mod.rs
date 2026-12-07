@@ -16,6 +16,8 @@ mod coast_echo;
 mod command;
 mod land;
 mod marks;
+#[cfg(feature = "navico")]
+mod model;
 mod receiver;
 mod report;
 mod settings;
@@ -26,7 +28,10 @@ mod stay_on;
 pub(crate) use settings::controls_for_every_model;
 mod world;
 
-// Like HALO radar
+// The generic radar's serial number
+const EMULATOR_SERIAL_NO: &str = "EMU00001";
+
+// Like HALO radar; a 4G sends spokes of the same number and length
 const EMULATOR_SPOKES: usize = 2048;
 const EMULATOR_SPOKE_LEN: usize = 1024;
 /// With `--emulator-sparse-spokes`, only every this many spokes is sent.
@@ -139,11 +144,27 @@ pub(crate) fn create_emulator_radar(args: &Cli, radars: &SharedRadars, subsys: &
 
     let fake_addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
 
+    #[cfg(feature = "navico")]
+    let model = model::EmulatedModel::from_args(args);
+    #[cfg(not(feature = "navico"))]
+    if args.emulator_model.is_some() {
+        log::error!("Emulator: no models in a build without Navico support");
+    }
+    #[cfg(feature = "navico")]
+    let serial_no = model.map_or(EMULATOR_SERIAL_NO, model::EmulatedModel::serial_no);
+    #[cfg(not(feature = "navico"))]
+    let serial_no = EMULATOR_SERIAL_NO;
+    // The generic radar is like a HALO, which sees Doppler; a 4G does not
+    #[cfg(feature = "navico")]
+    let doppler = model.is_none();
+    #[cfg(not(feature = "navico"))]
+    let doppler = true;
+
     let info = RadarInfo::new(
         radars,
         args,
         Brand::Emulator,
-        Some("EMU00001"),
+        Some(serial_no),
         None,
         None,
         16, // 16 pixel values (4 bits like HALO)
@@ -154,8 +175,14 @@ pub(crate) fn create_emulator_radar(args: &Cli, radars: &SharedRadars, subsys: &
         fake_addr, // spoke_data_addr (unused)
         fake_addr, // report_addr (unused)
         fake_addr, // send_command_addr (unused)
-        |id, tx| settings::new(id, tx, args),
-        true, // doppler (like HALO)
+        |id, tx| {
+            #[cfg(feature = "navico")]
+            if let Some(model) = model {
+                return model.controls(id, tx, args);
+            }
+            settings::new(id, tx, args)
+        },
+        doppler,
         args.emulator_sparse_spokes,
     );
 
@@ -163,7 +190,17 @@ pub(crate) fn create_emulator_radar(args: &Cli, radars: &SharedRadars, subsys: &
         log::info!("Emulator radar '{}' created", info.key());
 
         // Set the ranges
-        let ranges = crate::radar::range::Ranges::new_by_distance(EMULATOR_RANGES);
+        let generic = || crate::radar::range::Ranges::new_by_distance(EMULATOR_RANGES);
+        #[cfg(feature = "navico")]
+        let ranges = match model {
+            Some(model) => {
+                model.complete(&mut info);
+                model.ranges()
+            }
+            None => generic(),
+        };
+        #[cfg(not(feature = "navico"))]
+        let ranges = generic();
         info.set_ranges(ranges);
 
         // Set a default guard zone for testing if none was loaded from persistence

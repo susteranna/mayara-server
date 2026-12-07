@@ -81,6 +81,7 @@ pub(crate) struct EmulatorReportReceiver {
     doppler_mode: DopplerMode,
     doppler_threshold: f64, // m/s
     receiver: Receiver,
+    rain_has_auto: bool,
     last_update: Instant,
     rotation_count: u32,
 }
@@ -92,6 +93,16 @@ impl EmulatorReportReceiver {
         log::debug!("{}: Creating EmulatorReportReceiver", key);
 
         let (initial_pos, heading, speed) = get_initial_position(args);
+
+        // A model without an automatic rain control starts with none
+        let rain_has_auto = info
+            .controls
+            .get(&ControlId::Rain)
+            .is_some_and(|c| c.has_auto());
+        let mut receiver = Receiver::default();
+        if !rain_has_auto {
+            receiver.set_rain(Some(0.), Some(false));
+        }
 
         // Create command sender
         let command_sender = Some(Command::new(info.clone()));
@@ -147,7 +158,8 @@ impl EmulatorReportReceiver {
             spoke_step: spoke_step(args),
             doppler_mode: DopplerMode::None,
             doppler_threshold: DEFAULT_DOPPLER_THRESHOLD,
-            receiver: Receiver::default(),
+            receiver,
+            rain_has_auto,
             last_update: Instant::now(),
             rotation_count: 0,
         }
@@ -164,12 +176,14 @@ impl EmulatorReportReceiver {
         // Set initial range value in controls
         self.common
             .set_value(&ControlId::Range, self.current_range as f64);
-        self.common
-            .set_value(&ControlId::Doppler, self.doppler_mode as i32 as f64);
-        self.common.set_value(
-            &ControlId::DopplerSpeedThreshold,
-            self.doppler_threshold * CM_PER_M,
-        );
+        if self.common.info.controls.contains_key(&ControlId::Doppler) {
+            self.common
+                .set_value(&ControlId::Doppler, self.doppler_mode as i32 as f64);
+            self.common.set_value(
+                &ControlId::DopplerSpeedThreshold,
+                self.doppler_threshold * CM_PER_M,
+            );
+        }
         self.report_receiver();
 
         // Calculate interval for spoke batches
@@ -270,7 +284,15 @@ impl EmulatorReportReceiver {
                 if let Some(ref value) = cv.value
                     && let Some(range_val) = value.as_f64()
                 {
-                    let range = clamp_range(range_val);
+                    // A model offers less far than the generic radar
+                    let longest = self
+                        .common
+                        .info
+                        .ranges
+                        .all
+                        .last()
+                        .map_or(u32::MAX, |r| r.distance() as u32);
+                    let range = clamp_range(range_val).min(longest);
                     log::debug!("{}: Range changed to {} m", self.common.key, range);
                     self.current_range = range;
                     self.common.set_value(&ControlId::Range, range as f64);
@@ -298,7 +320,9 @@ impl EmulatorReportReceiver {
                         match cv.id {
                             ControlId::Gain => self.receiver.set_gain(value, cv.auto),
                             ControlId::Sea => self.receiver.set_sea(value, cv.auto),
-                            _ => self.receiver.set_rain(value, cv.auto),
+                            _ => self
+                                .receiver
+                                .set_rain(value, cv.auto.filter(|_| self.rain_has_auto)),
                         }
                         self.report_receiver();
                     }
@@ -586,8 +610,12 @@ impl EmulatorReportReceiver {
         let (sea, sea_auto) = self.receiver.sea_on_wire();
         self.common.set_value_auto(&ControlId::Sea, sea, sea_auto);
         let (rain, rain_auto) = self.receiver.rain_on_wire();
-        self.common
-            .set_value_auto(&ControlId::Rain, rain, rain_auto);
+        if self.rain_has_auto {
+            self.common
+                .set_value_auto(&ControlId::Rain, rain, rain_auto);
+        } else {
+            self.common.set_value(&ControlId::Rain, rain);
+        }
     }
 
     /// Take the AIS vessels the navigation source reported since the last

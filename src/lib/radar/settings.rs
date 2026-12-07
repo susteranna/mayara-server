@@ -3214,6 +3214,11 @@ impl Control {
     }
 
     /// Read-only access to the definition of the control
+    /// Whether this control can be set to automatic
+    pub(crate) fn has_auto(&self) -> bool {
+        self.item.automatic.as_ref().is_some_and(|a| a.has_auto)
+    }
+
     pub fn item(&self) -> &ControlDefinition {
         &self.item
     }

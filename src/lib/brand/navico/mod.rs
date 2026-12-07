@@ -21,6 +21,9 @@ mod info;
 mod protocol;
 mod report;
 mod settings;
+// The emulator builds the controls of the model it stands in for
+#[cfg(feature = "emulator")]
+pub(crate) use settings::{new as new_controls, update_when_model_known};
 
 #[cfg(test)]
 pub(crate) use settings::controls_for_every_model;
