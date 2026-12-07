@@ -10,6 +10,7 @@ use super::command::Command;
 use super::land::{Coast, LAND_DEPTH};
 use super::marks;
 use super::receiver::Receiver;
+use super::spin_up::SpinUp;
 use super::stay_on::StayOn;
 use super::world::{Echo, EmulatorWorld, TURN_RADIUS, TurnProgress};
 use super::{
@@ -61,8 +62,10 @@ pub(crate) struct EmulatorReportReceiver {
     boat_heading: f64,  // degrees
     boat_speed: f64,    // knots
     current_range: u32, // meters
-    transmitting: bool,
+    spin_up: SpinUp,
     stay_on: StayOn,
+    /// `--transmit`: do not wait for a client to ask
+    transmit_at_start: bool,
 
     /// Another navigation source places the boat, so the emulator does not
     /// move it or publish its navigation.
@@ -134,8 +137,9 @@ impl EmulatorReportReceiver {
             boat_heading: heading,
             boat_speed: speed,
             current_range: FRAC_NM_2 as u32, // Default 1/2 nm
-            transmitting: false,
+            spin_up: SpinUp::default(),
             stay_on: StayOn::default(),
+            transmit_at_start: args.transmit,
             following: false,
             boat_turn: None,
             initial_lon: initial_pos.lon(),
@@ -150,10 +154,12 @@ impl EmulatorReportReceiver {
     }
 
     pub(super) async fn run(mut self, subsys: &mut SubsystemHandle) -> Result<(), RadarError> {
-        // Set initial status to Transmit in emulator mode
+        // A radar is found in Standby; `--transmit` asks for more
         self.common
-            .set_value(&ControlId::Power, Power::Transmit as i32 as f64);
-        self.transmitting = true;
+            .set_value(&ControlId::Power, Power::Standby as i32 as f64);
+        if self.transmit_at_start {
+            self.start_transmission();
+        }
 
         // Set initial range value in controls
         self.common
@@ -189,17 +195,23 @@ impl EmulatorReportReceiver {
                 _ = spoke_interval.tick() => {
                     // The emulator is its own radar, so it is never silent.
                     self.common.info.mark_input();
+                    let now = Instant::now();
+                    if self.spin_up.became_ready(now) {
+                        // The boat moved on while no rotation refreshed it
+                        self.refresh_coast();
+                        self.common
+                            .set_value(&ControlId::Power, Power::Transmit as i32 as f64);
+                    }
                     if self.stay_on.lapsed(
-                        self.transmitting,
+                        self.spin_up.is_transmitting(),
                         self.common.info.stand_down(),
-                        Instant::now(),
+                        now,
                     ) {
                         log::info!("{}: no stay-alive, going to standby", self.common.key);
-                        self.transmitting = false;
-                        self.common
-                            .set_value(&ControlId::Power, Power::Standby as i32 as f64);
+                        self.stop_transmission(Power::Standby);
                     }
-                    let rotation_ended = self.transmitting && self.generate_spoke_batch();
+                    let rotation_ended =
+                        self.spin_up.has_picture(now) && self.generate_spoke_batch();
                     self.update_boat_position();
                     // From where the boat is now, as the next rotation sees it
                     if rotation_ended {
@@ -217,6 +229,20 @@ impl EmulatorReportReceiver {
         }
     }
 
+    fn start_transmission(&mut self) {
+        self.spin_up.start(Instant::now());
+        if self.spin_up.is_preparing() {
+            self.common
+                .set_value(&ControlId::Power, Power::Preparing as i32 as f64);
+        }
+    }
+
+    fn stop_transmission(&mut self, power: Power) {
+        self.spin_up.stop();
+        self.common
+            .set_value(&ControlId::Power, power as i32 as f64);
+    }
+
     async fn handle_control_update(&mut self, control_update: ControlUpdate) {
         let cv = &control_update.control_value;
 
@@ -226,23 +252,15 @@ impl EmulatorReportReceiver {
                     match Power::from_value(value) {
                         Ok(Power::Transmit) => {
                             log::info!("{}: Starting transmission", self.common.key);
-                            self.transmitting = true;
-                            // The boat moved on while no rotation refreshed it
-                            self.refresh_coast();
-                            self.common
-                                .set_value(&ControlId::Power, Power::Transmit as i32 as f64);
+                            self.start_transmission();
                         }
                         Ok(Power::Standby) => {
                             log::info!("{}: Stopping transmission (standby)", self.common.key);
-                            self.transmitting = false;
-                            self.common
-                                .set_value(&ControlId::Power, Power::Standby as i32 as f64);
+                            self.stop_transmission(Power::Standby);
                         }
                         Ok(Power::Off) => {
                             log::info!("{}: Power off", self.common.key);
-                            self.transmitting = false;
-                            self.common
-                                .set_value(&ControlId::Power, Power::Off as i32 as f64);
+                            self.stop_transmission(Power::Off);
                         }
                         Ok(Power::Preparing | Power::Fault) | Err(_) => {}
                     }

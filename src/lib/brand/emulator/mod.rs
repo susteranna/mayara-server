@@ -19,6 +19,7 @@ mod marks;
 mod receiver;
 mod report;
 mod settings;
+mod spin_up;
 mod stay_on;
 
 #[cfg(test)]
