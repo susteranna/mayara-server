@@ -54,7 +54,11 @@ impl EmulatedModel {
         args: &Cli,
     ) -> SharedControls {
         let name = self.navico().to_string();
-        navico::new_controls(radar_id, sk_client_tx, args, Some(&name))
+        let controls = navico::new_controls(radar_id.clone(), sk_client_tx, args, Some(&name));
+        // As the Navico driver does: the name is the key until the model gives
+        // it a better one
+        controls.set_user_name(radar_id);
+        controls
     }
 
     /// Add the controls that depend on the model, as the Navico driver does
@@ -114,6 +118,18 @@ mod tests {
         ] {
             assert!(!controls.contains_key(&id), "{id:?} is a HALO's");
         }
+    }
+
+    /// Registering a radar reads its name, so it has one before anything
+    /// saved or learnt gives it another.
+    #[test]
+    fn it_has_a_name_before_it_is_added() {
+        let args = Cli::parse_from(["mayara-server", "--emulator", "--emulator-model", "4G"]);
+        let tx = tokio::sync::broadcast::Sender::new(1);
+
+        let controls = EmulatedModel::Gen4.controls("emu0004".to_string(), tx, &args);
+
+        assert_eq!(controls.user_name(), "emu0004");
     }
 
     #[test]
