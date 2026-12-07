@@ -117,6 +117,9 @@ The control is offered only by brands whose receiver honours it (`new_auto_stand
 the brand's `settings.rs`); on other brands `SharedControls::auto_standby()` is `None` and
 the radar never stands down. Per brand:
 
+- **Emulator**: behaves as a Navico radar does. It offers the control and drops to Standby
+  30 s after the verdict turns to stand down; it comes back only when a client asks for
+  Transmit.
 - **Navico**: the radar is held up by the stay-alive ping mayara sends with its periodic
   state queries. While standing down the ping is left out; the queries continue so the
   radar's state keeps arriving. No standby command is sent — the ping is a per-client

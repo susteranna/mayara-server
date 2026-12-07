@@ -19,6 +19,7 @@ mod marks;
 mod receiver;
 mod report;
 mod settings;
+mod stay_on;
 
 #[cfg(test)]
 pub(crate) use settings::controls_for_every_model;

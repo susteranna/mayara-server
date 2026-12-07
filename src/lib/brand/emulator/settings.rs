@@ -3,7 +3,8 @@ use std::collections::HashMap;
 use super::EMULATOR_RANGES;
 use crate::Cli;
 use crate::radar::settings::{
-    ControlId, HAS_AUTO_NOT_ADJUSTABLE, SharedControls, new_auto, new_list, new_numeric, new_string,
+    ControlId, HAS_AUTO_NOT_ADJUSTABLE, SharedControls, new_auto, new_auto_standby, new_list,
+    new_numeric, new_string,
 };
 use crate::radar::units::Units;
 use crate::stream::SignalKDelta;
@@ -139,6 +140,9 @@ pub(crate) fn new(
     // Range units
     new_list(ControlId::RangeUnits, &["Nautical", "Metric", "Mixed"]).build(&mut controls);
 
+    // The emulator stands down as a radar that stops being held up does
+    new_auto_standby().build(&mut controls);
+
     SharedControls::new(radar_id, sk_client_tx, args, controls)
 }
 
@@ -151,4 +155,19 @@ pub(crate) fn controls_for_every_model(args: &Cli) -> Vec<SharedControls> {
         tokio::sync::broadcast::Sender::new(1),
         args,
     )]
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::*;
+
+    #[test]
+    fn the_emulator_offers_auto_standby() {
+        let args = Cli::parse_from(["mayara-server", "--emulator"]);
+        let controls = controls_for_every_model(&args);
+
+        assert!(controls.iter().all(|c| c.auto_standby().is_some()));
+    }
 }

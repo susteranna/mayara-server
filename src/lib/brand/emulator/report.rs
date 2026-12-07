@@ -10,6 +10,7 @@ use super::command::Command;
 use super::land::{Coast, LAND_DEPTH};
 use super::marks;
 use super::receiver::Receiver;
+use super::stay_on::StayOn;
 use super::world::{Echo, EmulatorWorld, TURN_RADIUS, TurnProgress};
 use super::{
     EMULATOR_RANGES, EMULATOR_SPOKE_LEN, EMULATOR_SPOKES, get_initial_position, spoke_step,
@@ -61,6 +62,7 @@ pub(crate) struct EmulatorReportReceiver {
     boat_speed: f64,    // knots
     current_range: u32, // meters
     transmitting: bool,
+    stay_on: StayOn,
 
     /// Another navigation source places the boat, so the emulator does not
     /// move it or publish its navigation.
@@ -133,6 +135,7 @@ impl EmulatorReportReceiver {
             boat_speed: speed,
             current_range: FRAC_NM_2 as u32, // Default 1/2 nm
             transmitting: false,
+            stay_on: StayOn::default(),
             following: false,
             boat_turn: None,
             initial_lon: initial_pos.lon(),
@@ -186,6 +189,16 @@ impl EmulatorReportReceiver {
                 _ = spoke_interval.tick() => {
                     // The emulator is its own radar, so it is never silent.
                     self.common.info.mark_input();
+                    if self.stay_on.lapsed(
+                        self.transmitting,
+                        self.common.info.stand_down(),
+                        Instant::now(),
+                    ) {
+                        log::info!("{}: no stay-alive, going to standby", self.common.key);
+                        self.transmitting = false;
+                        self.common
+                            .set_value(&ControlId::Power, Power::Standby as i32 as f64);
+                    }
                     let rotation_ended = self.transmitting && self.generate_spoke_batch();
                     self.update_boat_position();
                     // From where the boat is now, as the next rotation sees it
