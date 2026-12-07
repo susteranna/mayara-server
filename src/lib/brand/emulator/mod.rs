@@ -3,6 +3,9 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 
 use tokio_graceful_shutdown::{SubsystemBuilder, SubsystemHandle};
 
+use antenna::AntennaKind;
+use channel::Channel;
+
 use crate::config::GuardZone;
 use crate::locator::LocatorAddress;
 use crate::radar::settings::ControlId;
@@ -12,6 +15,8 @@ use crate::radar::{
 };
 use crate::{Brand, Cli};
 
+mod antenna;
+mod channel;
 mod coast_echo;
 mod command;
 mod land;
@@ -159,34 +164,49 @@ pub(crate) fn create_emulator_radar(args: &Cli, radars: &SharedRadars, subsys: &
     let doppler = model.is_none();
     #[cfg(not(feature = "navico"))]
     let doppler = true;
+    #[cfg(feature = "navico")]
+    let (names, kind) = match model {
+        Some(model) => (
+            model.dual_ranges().iter().map(|n| Some(*n)).collect(),
+            model.antenna(),
+        ),
+        None => (vec![None], AntennaKind::Generic),
+    };
+    #[cfg(not(feature = "navico"))]
+    let (names, kind) = (vec![None::<&str>], AntennaKind::Generic);
 
-    let info = RadarInfo::new(
-        radars,
-        args,
-        Brand::Emulator,
-        Some(serial_no),
-        None,
-        None,
-        16, // 16 pixel values (4 bits like HALO)
-        EMULATOR_SPOKES,
-        EMULATOR_SPOKE_LEN,
-        fake_addr,
-        Ipv4Addr::LOCALHOST,
-        fake_addr, // spoke_data_addr (unused)
-        fake_addr, // report_addr (unused)
-        fake_addr, // send_command_addr (unused)
-        |id, tx| {
-            #[cfg(feature = "navico")]
-            if let Some(model) = model {
-                return model.controls(id, tx, args);
-            }
-            settings::new(id, tx, args)
-        },
-        doppler,
-        args.emulator_sparse_spokes,
-    );
+    let mut infos = Vec::with_capacity(names.len());
+    for name in &names {
+        let mut info = RadarInfo::new(
+            radars,
+            args,
+            Brand::Emulator,
+            Some(serial_no),
+            None,
+            *name,
+            16, // 16 pixel values (4 bits like HALO)
+            EMULATOR_SPOKES,
+            EMULATOR_SPOKE_LEN,
+            fake_addr,
+            Ipv4Addr::LOCALHOST,
+            fake_addr, // spoke_data_addr (unused)
+            fake_addr, // report_addr (unused)
+            fake_addr, // send_command_addr (unused)
+            |id, tx| {
+                #[cfg(feature = "navico")]
+                if let Some(model) = model {
+                    return model.controls(id, tx, args);
+                }
+                settings::new(id, tx, args)
+            },
+            doppler,
+            args.emulator_sparse_spokes,
+        );
+        info.dual_range = names.len() > 1;
 
-    if let Some(mut info) = radars.add(info) {
+        let Some(mut info) = radars.add(info) else {
+            continue;
+        };
         log::info!("Emulator radar '{}' created", info.key());
 
         // Set the ranges
@@ -202,46 +222,54 @@ pub(crate) fn create_emulator_radar(args: &Cli, radars: &SharedRadars, subsys: &
         #[cfg(not(feature = "navico"))]
         let ranges = generic();
         info.set_ranges(ranges);
-
-        // Set a default guard zone for testing if none was loaded from persistence
-        // Covers the rear starboard quadrant: -135° to -45° relative to heading (225° to 315°)
-        if info.controls.guard_zone(&ControlId::GuardZone1).is_none() {
-            let guard_zone = GuardZone {
-                start_angle: 225.0 * PI / 180.0,
-                end_angle: 315.0 * PI / 180.0,
-                start_distance: 300.0,
-                end_distance: 700.0,
-                enabled: true,
-            };
-            info.controls
-                .set_guard_zone(&ControlId::GuardZone1, &guard_zone);
-            log::info!("Emulator: Set default guard zone 1 for ARPA testing");
-        }
-
-        // Set guard zone 2 to catch fast eastbound targets (40 knots, 300m north)
-        // Covers northwest quadrant: 270° to 360° (west to north) to catch them as they appear
-        if info.controls.guard_zone(&ControlId::GuardZone2).is_none() {
-            let guard_zone = GuardZone {
-                start_angle: 270.0 * PI / 180.0,
-                end_angle: 360.0 * PI / 180.0,
-                start_distance: 200.0,
-                end_distance: 500.0,
-                enabled: true,
-            };
-            info.controls
-                .set_guard_zone(&ControlId::GuardZone2, &guard_zone);
-            log::info!("Emulator: Set default guard zone 2 for fast target testing");
-        }
-
+        set_default_guard_zones(&mut info);
         radars.update(&mut info);
+        infos.push(info);
+    }
 
-        // Start the report receiver (spoke generator)
+    // Start the report receivers (spoke generators), which share an antenna
+    let controls: Vec<_> = infos.iter().map(|info| info.controls.clone()).collect();
+    for (info, channel) in infos.into_iter().zip(Channel::all(kind, &controls)) {
         let report_name = info.key() + " reports";
-        let report_receiver = report::EmulatorReportReceiver::new(args, info, radars.clone());
+        let report_receiver =
+            report::EmulatorReportReceiver::new(args, info, radars.clone(), channel);
 
         subsys.start(SubsystemBuilder::new(
             report_name,
             async move |s: &mut SubsystemHandle| report_receiver.run(s).await,
         ));
+    }
+}
+
+/// Set default guard zones for testing where none were loaded from persistence
+fn set_default_guard_zones(info: &mut RadarInfo) {
+    // Set a default guard zone for testing if none was loaded from persistence
+    // Covers the rear starboard quadrant: -135° to -45° relative to heading (225° to 315°)
+    if info.controls.guard_zone(&ControlId::GuardZone1).is_none() {
+        let guard_zone = GuardZone {
+            start_angle: 225.0 * PI / 180.0,
+            end_angle: 315.0 * PI / 180.0,
+            start_distance: 300.0,
+            end_distance: 700.0,
+            enabled: true,
+        };
+        info.controls
+            .set_guard_zone(&ControlId::GuardZone1, &guard_zone);
+        log::info!("Emulator: Set default guard zone 1 for ARPA testing");
+    }
+
+    // Set guard zone 2 to catch fast eastbound targets (40 knots, 300m north)
+    // Covers northwest quadrant: 270° to 360° (west to north) to catch them as they appear
+    if info.controls.guard_zone(&ControlId::GuardZone2).is_none() {
+        let guard_zone = GuardZone {
+            start_angle: 270.0 * PI / 180.0,
+            end_angle: 360.0 * PI / 180.0,
+            start_distance: 200.0,
+            end_distance: 500.0,
+            enabled: true,
+        };
+        info.controls
+            .set_guard_zone(&ControlId::GuardZone2, &guard_zone);
+        log::info!("Emulator: Set default guard zone 2 for fast target testing");
     }
 }

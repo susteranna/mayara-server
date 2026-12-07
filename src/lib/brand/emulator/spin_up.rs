@@ -10,6 +10,10 @@ const PREPARING: Duration = Duration::from_millis(1200);
 /// on a 4G.
 const FIRST_PICTURE: Duration = Duration::from_millis(500);
 
+/// How long after Transmit a second range shows its first spokes while the
+/// antenna already turns for the first: about 1 s on a 4G.
+const JOINING_PICTURE: Duration = Duration::from_millis(1000);
+
 /// The emulated radar's way from Standby to a picture.
 #[derive(Default, Clone, Copy, PartialEq, Debug)]
 pub(super) enum SpinUp {
@@ -30,6 +34,16 @@ impl SpinUp {
         if *self == SpinUp::Standby {
             *self = SpinUp::Preparing {
                 ready_at: now + PREPARING,
+            };
+        }
+    }
+
+    /// Transmit is asked while the antenna already turns for another range:
+    /// there is nothing to prepare.
+    pub(super) fn join(&mut self, now: Instant) {
+        if *self == SpinUp::Standby {
+            *self = SpinUp::Transmit {
+                picture_at: now + JOINING_PICTURE,
             };
         }
     }

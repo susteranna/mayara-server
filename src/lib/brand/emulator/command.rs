@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 
 use crate::brand::CommandSender;
-use crate::radar::settings::{ControlDestination, ControlValue, SharedControls};
+use crate::radar::settings::{ControlDestination, ControlId, ControlValue, SharedControls};
 use crate::radar::{RadarError, RadarInfo};
 
 /// Command sender for the emulator radar.
@@ -10,13 +10,25 @@ use crate::radar::{RadarError, RadarInfo};
 /// other setting ends up here and is only kept.
 pub(crate) struct Command {
     key: String,
+    /// The other range's controls, on a dual-range radar
+    twin: Option<SharedControls>,
 }
 
 impl Command {
-    pub(crate) fn new(info: RadarInfo) -> Self {
-        Command { key: info.key() }
+    pub(crate) fn new(info: RadarInfo, twin: Option<SharedControls>) -> Self {
+        Command {
+            key: info.key(),
+            twin,
+        }
     }
 }
+
+/// Settings of the antenna itself, which both ranges of a radar share
+const OF_THE_ANTENNA: [ControlId; 3] = [
+    ControlId::ScanSpeed,
+    ControlId::AntennaHeight,
+    ControlId::BearingAlignment,
+];
 
 #[async_trait]
 impl CommandSender for Command {
@@ -41,9 +53,12 @@ impl CommandSender for Command {
             Some(_) => Some(cv.as_f64()?),
             None => None,
         };
-        controls
-            .set_requested(&cv.id, value, cv.auto_as_f64().ok(), cv.auto, cv.enabled)
-            .map_err(RadarError::ControlError)?;
+        let shared = self.twin.iter().filter(|_| OF_THE_ANTENNA.contains(&cv.id));
+        for controls in std::iter::once(controls).chain(shared) {
+            controls
+                .set_requested(&cv.id, value, cv.auto_as_f64().ok(), cv.auto, cv.enabled)
+                .map_err(RadarError::ControlError)?;
+        }
         Ok(())
     }
 }
@@ -54,7 +69,30 @@ mod tests {
 
     use super::*;
     use crate::Cli;
-    use crate::radar::settings::ControlId;
+
+    /// Scan speed belongs to the antenna, so both ranges report it; gain and
+    /// the like stay with their own range.
+    #[tokio::test]
+    async fn an_antenna_setting_shows_on_both_ranges() {
+        let args = Cli::parse_from(["mayara-server", "--emulator"]);
+        let own = super::super::settings::controls_for_every_model(&args).remove(0);
+        let twin = super::super::settings::controls_for_every_model(&args).remove(0);
+        let mut command = Command {
+            key: "emu1234".to_string(),
+            twin: Some(twin.clone()),
+        };
+
+        for id in [ControlId::ScanSpeed, ControlId::NoiseRejection] {
+            command
+                .set_control(&ControlValue::new(id, 2.into()), &own)
+                .await
+                .unwrap();
+        }
+
+        let value = |id| twin.get(&id).and_then(|c| c.value);
+        assert_eq!(value(ControlId::ScanSpeed), Some(2.));
+        assert_ne!(value(ControlId::NoiseRejection), Some(2.));
+    }
 
     /// A guard zone that comes by keeps its angles and distances.
     #[tokio::test]
@@ -75,6 +113,7 @@ mod tests {
         let before = controls.guard_zone(&id).unwrap();
         let mut command = Command {
             key: "emu1234".to_string(),
+            twin: None,
         };
 
         command
@@ -97,6 +136,7 @@ mod tests {
         let mut updates = controls.control_update_subscribe();
         let mut command = Command {
             key: "emu1234".to_string(),
+            twin: None,
         };
 
         // In the units a client uses: angles in radians, lengths in metres

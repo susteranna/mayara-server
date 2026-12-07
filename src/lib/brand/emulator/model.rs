@@ -4,6 +4,7 @@
 //! Its controls come from the brand's own settings code, so they cannot drift
 //! from what a real radar of that model offers.
 
+use super::antenna::AntennaKind;
 use crate::Cli;
 use crate::brand::navico::{self, Model};
 use crate::radar::RadarInfo;
@@ -38,6 +39,19 @@ impl EmulatedModel {
     pub(super) fn ranges(self) -> Ranges {
         match self {
             Self::Gen4 => Ranges::from_range(50, 66_672),
+        }
+    }
+
+    /// The names of the ranges the radar shows as: two radars, on one antenna
+    pub(super) fn dual_ranges(self) -> &'static [&'static str] {
+        match self {
+            Self::Gen4 => &["A", "B"],
+        }
+    }
+
+    pub(super) fn antenna(self) -> AntennaKind {
+        match self {
+            Self::Gen4 => AntennaKind::Gen4,
         }
     }
 

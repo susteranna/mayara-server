@@ -5,6 +5,8 @@ use num_traits::FromPrimitive;
 use tokio::time::{Instant, interval};
 use tokio_graceful_shutdown::SubsystemHandle;
 
+use super::antenna::Turning;
+use super::channel::{Channel, OwnShip};
 use super::coast_echo::{COAST_FRAY, CoastEcho, widen_by_beam};
 use super::command::Command;
 use super::land::{Coast, LAND_DEPTH};
@@ -25,7 +27,8 @@ use crate::radar::{
 };
 
 // Rotation speed: ~24 RPM = 2.5 seconds per rotation
-const ROTATION_TIME_MS: u64 = 2500;
+/// How often the spokes the antenna has passed are drawn
+const SPOKE_TICK: Duration = Duration::from_millis(20);
 const SPOKES_PER_BATCH: usize = 32; // Like Navico
 
 /// Doppler speed threshold until a client sets one, in m/s (about 2 kn).
@@ -77,6 +80,12 @@ pub(crate) struct EmulatorReportReceiver {
 
     // Spoke generation state
     current_spoke: u16,
+    channel: Channel,
+    /// How far the picture is drawn, in the antenna's spokes; `None` while
+    /// there is no picture
+    drawn_to: Option<f64>,
+    /// How often the boat has turned round
+    turns: u32,
     spoke_step: u16,
     doppler_mode: DopplerMode,
     doppler_threshold: f64, // m/s
@@ -87,7 +96,7 @@ pub(crate) struct EmulatorReportReceiver {
 }
 
 impl EmulatorReportReceiver {
-    pub(crate) fn new(args: &Cli, info: RadarInfo, radars: SharedRadars) -> Self {
+    pub(super) fn new(args: &Cli, info: RadarInfo, radars: SharedRadars, channel: Channel) -> Self {
         let key = info.key();
 
         log::debug!("{}: Creating EmulatorReportReceiver", key);
@@ -105,7 +114,7 @@ impl EmulatorReportReceiver {
         }
 
         // Create command sender
-        let command_sender = Some(Command::new(info.clone()));
+        let command_sender = Some(Command::new(info.clone(), channel.twin.clone()));
 
         // Guard zone is set in create_emulator_radar() before this point,
         // either from persistence or as a default for ARPA testing
@@ -155,6 +164,9 @@ impl EmulatorReportReceiver {
             boat_turn: None,
             initial_lon: initial_pos.lon(),
             current_spoke: 0,
+            channel,
+            drawn_to: None,
+            turns: 0,
             spoke_step: spoke_step(args),
             doppler_mode: DopplerMode::None,
             doppler_threshold: DEFAULT_DOPPLER_THRESHOLD,
@@ -186,16 +198,13 @@ impl EmulatorReportReceiver {
         }
         self.report_receiver();
 
-        // Calculate interval for spoke batches
-        // 2048 spokes / 32 per batch = 64 batches per rotation
-        // 2500ms / 64 = ~39ms per batch; sparse spokes take fewer batches
-        let spokes_sent = EMULATOR_SPOKES as u64 / self.spoke_step as u64;
-        let batch_interval_ms = ROTATION_TIME_MS / (spokes_sent / SPOKES_PER_BATCH as u64);
-        let mut spoke_interval = interval(Duration::from_millis(batch_interval_ms));
+        let mut spoke_interval = interval(SPOKE_TICK);
 
         // A source that already reports the boat places it before the
         // emulator publishes a position of its own
-        self.follow_own_ship();
+        if self.channel.moves_the_boat() {
+            self.follow_own_ship();
+        }
         self.refresh_coast();
         self.update_navdata();
 
@@ -224,8 +233,7 @@ impl EmulatorReportReceiver {
                         log::info!("{}: no stay-alive, going to standby", self.common.key);
                         self.stop_transmission(Power::Standby);
                     }
-                    let rotation_ended =
-                        self.spin_up.has_picture(now) && self.generate_spoke_batch();
+                    let rotation_ended = self.draw_what_the_antenna_passed(now);
                     self.update_boat_position();
                     // From where the boat is now, as the next rotation sees it
                     if rotation_ended {
@@ -243,8 +251,63 @@ impl EmulatorReportReceiver {
         }
     }
 
+    /// Tell the antenna what this range asks of it, and draw the spokes it
+    /// has passed since last time. Returns whether a rotation ended.
+    fn draw_what_the_antenna_passed(&mut self, now: Instant) -> bool {
+        let turning = self.spin_up.is_transmitting().then(|| Turning {
+            range: self.current_range,
+            scan_speed: self
+                .common
+                .info
+                .controls
+                .get(&ControlId::ScanSpeed)
+                .and_then(|c| c.value)
+                .unwrap_or_default() as usize,
+        });
+        let position = {
+            let mut antenna = self.channel.antenna.lock().unwrap();
+            antenna.set(self.channel.index, turning, now);
+            antenna.position(now)
+        };
+        if !self.spin_up.has_picture(now) {
+            self.drawn_to = None;
+            return false;
+        }
+
+        let batch = (SPOKES_PER_BATCH * self.spoke_step as usize) as f64;
+        let mut drawn_to = match self.drawn_to {
+            // After a long stall, carry on from where the antenna is now
+            Some(drawn_to) if position - drawn_to < EMULATOR_SPOKES as f64 => drawn_to,
+            _ => {
+                let from = (position / batch).floor() * batch;
+                self.current_spoke = (from as u64 % EMULATOR_SPOKES as u64) as u16;
+                from
+            }
+        };
+        let mut rotation_ended = false;
+        while drawn_to + batch <= position {
+            rotation_ended |= self.generate_spoke_batch();
+            drawn_to += batch;
+        }
+        self.drawn_to = Some(drawn_to);
+        rotation_ended
+    }
+
     fn start_transmission(&mut self) {
-        self.spin_up.start(Instant::now());
+        let now = Instant::now();
+        let joins = self
+            .channel
+            .antenna
+            .lock()
+            .unwrap()
+            .turns_for_another(self.channel.index);
+        if joins && self.spin_up == SpinUp::Standby {
+            self.spin_up.join(now);
+            self.common
+                .set_value(&ControlId::Power, Power::Transmit as i32 as f64);
+            return;
+        }
+        self.spin_up.start(now);
         if self.spin_up.is_preparing() {
             self.common
                 .set_value(&ControlId::Power, Power::Preparing as i32 as f64);
@@ -356,12 +419,47 @@ impl EmulatorReportReceiver {
         self.last_update = now;
         let elapsed_secs = elapsed.as_secs_f64();
 
-        if !self.follow_own_ship() {
-            self.move_boat(elapsed_secs);
+        if !self.channel.moves_the_boat() {
+            self.take_the_boat();
+        } else {
+            if !self.follow_own_ship() {
+                self.move_boat(elapsed_secs);
+            }
+            *self.channel.own_ship.lock().unwrap() = Some(OwnShip {
+                position: self.boat_position,
+                heading: self.boat_heading,
+                world_origin: self.world_origin,
+                turns: self.turns,
+                following: self.following,
+            });
         }
 
         // Always update world (moving targets) even when boat is stationary
         self.world.update(elapsed_secs);
+    }
+
+    /// Stand on the boat as the first range moves it, with the same test
+    /// scenario around it.
+    fn take_the_boat(&mut self) {
+        let Some(own_ship) = *self.channel.own_ship.lock().unwrap() else {
+            return;
+        };
+        self.boat_position = own_ship.position;
+        self.boat_heading = own_ship.heading;
+        if own_ship.following != self.following {
+            self.following = own_ship.following;
+            self.world.show_test_scenario(!self.following);
+        }
+        if own_ship.world_origin.lat() != self.world_origin.lat()
+            || own_ship.world_origin.lon() != self.world_origin.lon()
+        {
+            self.world.rebuild_around(own_ship.world_origin);
+            self.world_origin = own_ship.world_origin;
+        }
+        if own_ship.turns != self.turns {
+            self.turns = own_ship.turns;
+            self.world.reverse_all_targets(TURN_RADIUS);
+        }
     }
 
     /// Move the emulator's own boat along its course, turning it round at
@@ -499,10 +597,11 @@ impl EmulatorReportReceiver {
 
         // All linear targets turn port (counterclockwise)
         self.world.reverse_all_targets(TURN_RADIUS);
+        self.turns += 1;
     }
 
     fn update_navdata(&self) {
-        if self.following {
+        if self.following || !self.channel.moves_the_boat() {
             return;
         }
         crate::navdata::set_position(
