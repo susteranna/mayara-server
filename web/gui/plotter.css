@@ -31,8 +31,15 @@ main { position: relative; flex: 1; display: flex; min-height: 0; }
 :is(#menu, .quick) button { display: block; width: 100%; min-height: 52px; padding: 6px 14px; text-align: right; font-size: 19px; background: none; border-bottom: 1px solid #444; }
 :is(#menu, .quick) button:disabled { color: #666; cursor: default; }
 :is(#menu, .quick) button small { display: block; color: #8ab000; font-size: 16px; }
-:is(#menu, .quick) .choices { background: #232b31; padding: 4px 0; }
-:is(#menu, .quick) .choices button { min-height: 44px; }
-:is(#menu, .quick) .choices button.chosen { color: #f08c00; font-weight: 700; }
-:is(#menu, .quick) .choices input { width: calc(100% - 28px); margin: 10px 14px 0; height: 32px; accent-color: #f08c00; }
-:is(#menu, .quick) .choices output { display: block; text-align: right; padding: 0 14px 6px; font-size: 22px; }
+:is(#menu, .quick) button.chosen { color: #f08c00; font-weight: 700; }
+:is(#menu, .quick) input { width: calc(100% - 28px); margin: 10px 14px 0; height: 32px; accent-color: #f08c00; }
+:is(#menu, .quick) output { display: block; text-align: right; padding: 0 14px 6px; font-size: 22px; }
+:is(#menu, .quick) h3 { font-size: 19px; font-weight: 400; text-align: right; padding: 10px 14px 0; }
+:is(#menu, .quick) .slider { border-bottom: 1px solid #444; }
+#menu button.to { position: relative; padding-right: 30px; }
+#menu button.to::after { content: "\203A"; position: absolute; right: 12px; top: 50%; transform: translateY(-50%); color: #888; }
+#menu button.to small, #menu button.tick small { pointer-events: none; }
+:is(#menu, .quick) button.tick::after { content: ""; display: inline-block; width: 20px; height: 20px; margin-left: 10px; border: 2px solid #999; vertical-align: -4px; }
+:is(#menu, .quick) button.tick.on::after { background: #8ab000; border-color: #8ab000; }
+:is(#menu, .quick) button.stop { background: #b42318; }
+#menu button.back { background: #232b31; }

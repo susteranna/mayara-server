@@ -1,4 +1,5 @@
-/* A view of both channels laid out like a chart plotter's radar page. It reads and controls the radars through the Radar API
+/* A view of one radar's two channels laid out like a chart plotter's radar page, with the menus of a B&G Zeus for a 4G and a
+ * HALO20+. It reads and controls the radars through the Radar API
  * only; the other views are untouched. Each spoke is drawn at its own `range` (the distance of its last pixel), which need not
  * be the selected range. */
 
@@ -17,11 +18,13 @@ const COLOURS = [
 ];
 
 const $ = (id) => document.getElementById(id);
-const panes = [];
+// every range of every radar, and those of the radar on show
+const all = [];
+let panes = [];
 let active = 0;
 let single = true;
-// radar types of the menu; only the first can be simulated
-const TYPES = ["4G", "Halo20+", "Halo24"];
+// what the plotter itself remembers, for every radar
+const view = { rings: true, markers: true, compass: true, headingLine: true, lookAhead: false, palette: 0 };
 
 async function api(path, body) {
   const response = await fetch(apiBase(RADARS + path), body === undefined ? undefined : {
@@ -101,6 +104,14 @@ void main() {
   gl_FragColor = texture2D(colours, vec2((strength + 0.5) / 16.0, 0.5));
 }`;
 
+// the plotter's palettes: red on black, red on white, green, yellow
+const PALETTES = [
+  { name: "Red on black", back: "#000", colours: COLOURS },
+  { name: "Red on white", back: "#fff", colours: COLOURS },
+  { name: "Green", back: "#000", colours: COLOURS.map(([r, g, b, a]) => [0, Math.max(r, g), 0, a]) },
+  { name: "Yellow", back: "#000", colours: COLOURS.map(([r, g, b, a]) => [Math.max(r, g), Math.max(r, g), 0, a]) },
+];
+
 function renderer(canvas) {
   const gl = canvas.getContext("webgl", { preserveDrawingBuffer: false });
   if (!gl) return null;
@@ -129,7 +140,7 @@ function renderer(canvas) {
   };
   gl.enable(gl.BLEND);
   gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-  texture(1, gl.RGBA, 16, 1, new Uint8Array(COLOURS.flat()));
+  texture(1, gl.RGBA, 16, 1, new Uint8Array(PALETTES[view.palette].colours.flat()));
   const empty = new Uint8Array(SAMPLES * SPOKES);
   texture(0, gl.LUMINANCE, SAMPLES, SPOKES, empty);
   gl.uniform1i(gl.getUniformLocation(program, "picture"), 0);
@@ -138,6 +149,11 @@ function renderer(canvas) {
   const reach = gl.getUniformLocation(program, "reach");
   gl.activeTexture(gl.TEXTURE0);
   return {
+    paint(colours) {
+      gl.activeTexture(gl.TEXTURE1);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 16, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(colours.flat()));
+      gl.activeTexture(gl.TEXTURE0);
+    },
     put(angle, data) {
       const length = Math.min(data.length, SAMPLES);
       gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, angle % SPOKES, length, 1, gl.LUMINANCE, gl.UNSIGNED_BYTE, data.subarray(0, length));
@@ -180,11 +196,13 @@ function scale(pane, width, height, x, y, pixels, range) {
   const beyond = Math.floor((Math.hypot(width, height) / pixels) * rings);
   for (let i = 1; i <= beyond; i++) {
     const r = (pixels * i) / rings;
-    c.beginPath();
-    c.arc(x, y, r, 0, 2 * Math.PI);
-    c.stroke();
+    if (view.rings) {
+      c.beginPath();
+      c.arc(x, y, r, 0, 2 * Math.PI);
+      c.stroke();
+    }
     const at = [x + r * Math.sin(2.6), y - r * Math.cos(2.6)];
-    if (at[0] < width - 20 && at[1] < height - 20) c.fillText(distance((range * i) / rings, range), at[0] + 16, at[1]);
+    if (view.markers && at[0] < width - 20 && at[1] < height - 20) c.fillText(distance((range * i) / rings, range), at[0] + 16, at[1]);
   }
   // the bearing scale: a circle with its sides cut straight, inside the pane
   const side = width / 2 - 36;
@@ -193,7 +211,7 @@ function scale(pane, width, height, x, y, pixels, range) {
   c.strokeStyle = "#ccc";
   c.fillStyle = "#fff";
   c.font = "16px Open Sans, Segoe UI, sans-serif";
-  for (let degrees = 0; degrees < 360; degrees += 15) {
+  for (let degrees = 0; view.compass && degrees < 360; degrees += 15) {
     const a = (degrees * Math.PI) / 180;
     const [sin, cos] = [Math.sin(a), Math.cos(a)];
     // from the boat to the scale, wherever the boat is in the pane
@@ -208,6 +226,21 @@ function scale(pane, width, height, x, y, pixels, range) {
     c.stroke();
     if (long) c.fillText(String(degrees).padStart(3, "0"), x + (r + 15) * sin, y - (r + 13) * cos);
   }
+  // the sectors that are not transmitted, while their menu is open
+  if (!$("menu").hidden && path[path.length - 1]?.startsWith("sector")) {
+    c.strokeStyle = "#e6e";
+    for (const id of SECTORS) {
+      const sector = pane.controls[id];
+      if (!sector?.enabled) continue;
+      for (const angle of [sector.value, sector.endValue]) {
+        c.beginPath();
+        c.moveTo(x, y);
+        c.lineTo(x + height * Math.sin(angle), y - height * Math.cos(angle));
+        c.stroke();
+      }
+    }
+  }
+  if (!view.headingLine) return;
   c.strokeStyle = "#fff";
   c.lineWidth = 1.5;
   c.beginPath();
@@ -228,7 +261,7 @@ function dial(letter, text, share) {
 
 /* ---------- one pane per channel ---------- */
 
-function pane(id, name) {
+function pane(id, name, type) {
   const element = document.createElement("section");
   element.className = "pane";
   element.innerHTML = `<canvas class="echoes"></canvas><canvas class="scale"></canvas>
@@ -246,12 +279,15 @@ function pane(id, name) {
     overlay: element.querySelector(".scale"),
     picture: renderer(echoes),
     name,
+    type,
+    halo: type !== "4G",
+    seaMode: "Harbour",
+    seen: "",
     controls: {},
     definitions: {},
     ranges: [],
     labels: {},
     spokeRange: 0,
-    lookAhead: false,
     drawn: "",
     // the dial whose settings are open on the picture
     quick: "",
@@ -263,14 +299,18 @@ function pane(id, name) {
     const dialled = tapped.find((node) => node.dataset?.dial);
     const inside = tapped.some((node) => node.classList?.contains("quick"));
     for (const other of panes) {
-      if (!inside) other.quick = other === it && dialled && it.quick !== dialled.dataset.dial ? dialled.dataset.dial : "";
+      const open = other === it && dialled && value(it, "power") === 2 && it.quick !== dialled.dataset.dial;
+      if (!inside) other.quick = open ? dialled.dataset.dial : "";
       popup(other);
     }
     const step = Number(event.target.dataset.step);
     if (step) zoom(it, step);
     show();
     // an open menu stays, and shows this radar's settings
-    if (!$("menu").hidden) menu();
+    if (!$("menu").hidden) {
+      path = [];
+      menu();
+    }
   });
   return it;
 }
@@ -319,9 +359,10 @@ function frame() {
     const h = Math.round(height) - 6;
     const range = value(it, "range") || 1000;
     const x = w / 2;
-    const y = it.lookAhead ? h * 0.83 : h / 2 + 6;
+    const y = view.lookAhead ? h * 0.83 : h / 2 + 6;
     const pixels = Math.min((h / 2) * RANGE_SHARE, (w / 2) * 1.2);
-    const key = `${w} ${h} ${y} ${range}`;
+    const sectors = JSON.stringify(SECTORS.map((id) => it.controls[id]));
+    const key = `${w} ${h} ${y} ${range} ${Object.values(view)} ${path} ${$("menu").hidden} ${sectors}`;
     if (key !== it.drawn) {
       for (const canvas of [it.echoes, it.overlay]) [canvas.width, canvas.height] = [w, h];
       scale(it, w, h, x, y, pixels, range);
@@ -338,12 +379,13 @@ function frame() {
 function popup(it) {
   const box = it.element.querySelector(".quick");
   const definition = it.definitions[it.quick];
-  box.hidden = !definition;
-  if (definition) box.replaceChildren(make("h2", definition.name), choices(it, it.quick));
+  box.hidden = !definition || value(it, "power") !== 2;
+  if (!box.hidden) box.replaceChildren(make("h2", definition.name), ...(PAGES[it.quick] || PAGES.setting)(it, it.quick));
 }
 
 function level(it, id) {
   const control = it.controls[id] || {};
+  if (id === "mode") return MODE_SHORT[control.value] ?? "";
   return control.auto ? "AUTO" : String(Math.round(control.value ?? 0));
 }
 
@@ -367,10 +409,12 @@ function show() {
     const label = range ? (metric ? `${range} m` : it.labels[range] || `${range} m`) : "";
     const [figure, unit] = label.split(" ");
     it.element.querySelector(".range").innerHTML = figure ? `${figure}<small>${(unit || "").toUpperCase()}</small>` : "";
-    const dials = ["gain", "sea", "rain"]
+    const dials = ["gain", "sea", "rain", ...(it.halo ? ["mode"] : [])]
       .map((id) => {
-        const share = it.controls[id]?.auto ? 0.75 : (value(it, id) || 0) / 100;
-        return `<button type="button" data-dial="${id}" aria-label="${id}">${dial(id[0].toUpperCase(), level(it, id), share)}</button>`;
+        const full = id === "mode" ? 5 : 100;
+        const share = it.controls[id]?.auto ? 0.75 : (value(it, id) || 0) / full;
+        const letter = id === "mode" ? "M" : id[0].toUpperCase();
+        return `<button type="button" data-dial="${id}" aria-label="${id}">${dial(letter, level(it, id), share)}</button>`;
       })
       .join("");
     // only on a change: a button replaced under the finger loses the tap
@@ -390,32 +434,71 @@ async function poll(it) {
     it.controls = {};
   }
   show();
+  // an open menu follows the radar, which another screen may also set; never under a held mouse button
+  const seen = JSON.stringify(it.controls);
+  if (!held && seen !== it.seen && it === panes[active] && !$("menu").hidden) menu();
+  if (!held) it.seen = seen;
 }
 
-/* ---------- menu and data bar ---------- */
+/* ---------- the menus, as a Zeus has them ---------- */
 
-// the settings of the radar's page, in this order; what a radar does not have is left out
-const SETTINGS = [
-  "gain", "sea", "rain", "seaState", "interferenceRejection", "localInterferenceRejection", "noiseRejection",
-  "targetSeparation", "targetExpansion", "targetBoost", "scanSpeed", "sideLobeSuppression", "autoStandby",
-];
-// the menu's setting that is unfolded
-let unfolded = "";
+const SECTORS = [1, 2, 3, 4].map((n) => `noTransmitSector${n}`);
+const MODE_SHORT = { 0: "Cus", 1: "Hbr", 2: "OfSh", 4: "Wthr", 5: "Bird" };
+// names the plotter uses where the radar's differ
+const NAMES = {
+  gain: "Gain", sea: "Sea clutter", rain: "Rain clutter", mode: "Mode", seaState: "Sea state",
+  noiseRejection: "Noise rejection", targetExpansion: "Target expansion", interferenceRejection: "Interf. rej",
+  targetSeparation: "Target separation", scanSpeed: "Fast scan", targetBoost: "Target boost",
+  localInterferenceRejection: "Local interference rejection", bearingAlignment: "Bearing alignment",
+  sideLobeSuppression: "Sidelobe suppression", accentLight: "Halo light", antennaForward: "Y-axis (forward)",
+  antennaStarboard: "X-axis (starboard)", antennaHeight: "Height",
+};
+const SCAN_SPEEDS = { 4: ["Off", "Medium", "Medium-High"], halo: { 0: "Off", 1: "Medium", 3: "High" } };
+const POWERS = { 2: "Transmit", 3: "Starting", 1: "Standby", 0: "Off" };
+
+// the way from the main menu to the page on show
+let path = [];
+// the mouse button is down: nothing may be redrawn under it
+let held = false;
 
 function make(tag, text, properties) {
   return Object.assign(document.createElement(tag), { textContent: text }, properties);
 }
 
+function refresh() {
+  show();
+  panes.forEach(popup);
+  if (!$("menu").hidden) menu();
+}
+
 function item(text, under, act, properties) {
   const button = make("button", text, { type: "button", ...properties });
   if (under !== "") button.append(make("small", under));
-  button.onclick = async () => {
+  button.onclick = async (event) => {
+    // the button is replaced by the next page: keep the tap away from what lies under it
+    event.stopPropagation();
     await act();
-    show();
-    panes.forEach(popup);
-    if (!$("menu").hidden) menu();
+    refresh();
   };
   return button;
+}
+
+/* A way to another page, or a thing the plotter has that the simulator does not */
+function to(text, page, under = "") {
+  return item(text, under, () => path.push(page), { className: "to" });
+}
+
+function absent(text, under = "not simulated") {
+  return item(text, under, () => {}, { disabled: true });
+}
+
+function tick(text, on, act) {
+  return item(text, "", act, { className: on ? "tick on" : "tick" });
+}
+
+function names(it, id) {
+  if (id === "scanSpeed") return it.halo ? SCAN_SPEEDS.halo : SCAN_SPEEDS[4];
+  return it.definitions[id].descriptions;
 }
 
 /* What a setting is at now, in words */
@@ -423,108 +506,278 @@ function now(it, id) {
   const control = it.controls[id] || {};
   if (control.auto) return "Auto";
   if (control.value === undefined) return "no data";
-  return it.definitions[id].descriptions?.[control.value] ?? String(Math.round(control.value));
+  if (it.definitions[id].units === "rad") return `${Math.round((control.value * 180) / Math.PI)}°`;
+  return names(it, id)?.[control.value] ?? String(Math.round(control.value * 10) / 10);
 }
 
-/* The choices of an unfolded setting: its named values, or auto and a slider */
-function choices(it, id) {
-  const definition = it.definitions[id];
+/* A setting on a menu: its name and value, leading to its own page */
+function setting(it, id, page = id) {
+  if (!it.definitions[id]) return null;
+  if (it.controls[id]?.allowed === false) return absent(NAMES[id], `${now(it, id)} (set by the mode)`);
+  return to(NAMES[id] || it.definitions[id].name, PAGES[page] ? page : `setting:${id}`, now(it, id));
+}
+
+function options(it, id) {
   const control = it.controls[id] || {};
-  const box = make("div", "", { className: "choices" });
-  if (definition.descriptions) {
-    const allowed = definition.validValues || Object.keys(definition.descriptions).map(Number);
-    for (const choice of allowed.slice().sort((a, b) => a - b)) {
-      const chosen = control.value === choice ? "chosen" : "";
-      box.append(item(definition.descriptions[choice], "", () => set(it, id, { value: choice }), { className: chosen }));
-    }
-    return box;
-  }
-  if (definition.hasAuto) {
-    const chosen = control.auto ? "chosen" : "";
-    box.append(item("Auto", "", () => set(it, id, { auto: !control.auto }), { className: chosen }));
-  }
-  const slider = make("input", "", { type: "range", min: definition.minValue ?? 0, max: definition.maxValue ?? 100 });
-  slider.value = control.value ?? 0;
-  slider.setAttribute("aria-label", definition.name);
-  const figure = make("output", String(Math.round(control.value ?? 0)));
-  slider.oninput = () => (figure.textContent = slider.value);
+  const labels = names(it, id);
+  const allowed = it.definitions[id].validValues || Object.keys(labels).map(Number);
+  return allowed
+    .slice()
+    .sort((a, b) => a - b)
+    .map((choice) =>
+      item(labels[choice], "", () => set(it, id, { value: choice }), { className: control.value === choice ? "chosen" : "" }),
+    );
+}
+
+/* A slider with its figure; `act` gets the number when the slider is let go */
+function bar(label, low, high, step, at, unit, act) {
+  const box = make("div", "", { className: "slider" });
+  const figure = make("output", `${at}${unit}`);
+  const slider = make("input", "", { type: "range", min: low, max: high, step });
+  slider.value = at;
+  slider.setAttribute("aria-label", label);
+  slider.oninput = () => (figure.textContent = `${slider.value}${unit}`);
   slider.onchange = async () => {
-    const body = { value: Number(slider.value) };
-    if (definition.hasAuto) body.auto = false;
-    await set(it, id, body);
-    panes.forEach(popup);
-    if (!$("menu").hidden) menu();
+    await act(Number(slider.value));
+    refresh();
   };
-  box.append(slider, figure);
+  box.append(make("h3", label), slider, figure);
   return box;
 }
 
+function slider(it, id) {
+  const definition = it.definitions[id];
+  const control = it.controls[id] || {};
+  // the API gives angles in radians; they are shown and set in degrees
+  const degrees = definition.units === "rad";
+  const shown = (v) => (degrees ? Math.round((v * 180) / Math.PI) : Math.round(v * 10) / 10);
+  const step = degrees ? 1 : definition.stepValue || 1;
+  const unit = degrees ? "°" : definition.units === "m" ? " m" : "";
+  return bar(NAMES[id] || definition.name, shown(definition.minValue ?? 0), shown(definition.maxValue ?? 100), step,
+    shown(control.value ?? 0), unit, (v) => {
+      const body = { value: degrees ? (v * Math.PI) / 180 : v };
+      if (definition.hasAuto) body.auto = false;
+      return set(it, id, body);
+    });
+}
+
+function auto(it, id, text) {
+  const on = !!it.controls[id]?.auto;
+  return tick(text, on, () => set(it, id, { auto: !on }));
+}
+
+const wrap = (a) => a - 2 * Math.PI * Math.floor((a + Math.PI) / (2 * Math.PI));
+
+/* A sector as the plotter shows it: the bearing of its middle and its width, in degrees */
+function sector(it, id) {
+  const { value: start = 0, endValue: end = 0, enabled = false } = it.controls[id] || {};
+  const width = Math.round(((((end - start) * 180) / Math.PI) % 360 + 360) % 360);
+  const bearing = Math.round(((((start * 180) / Math.PI + width / 2) % 360) + 360) % 360);
+  return { bearing, width: width || 30, enabled };
+}
+
+function setSector(it, id, change) {
+  const { bearing, width, enabled } = { ...sector(it, id), ...change };
+  const radians = (degrees) => wrap((degrees * Math.PI) / 180);
+  return set(it, id, { value: radians(bearing - width / 2), endValue: radians(bearing + width / 2), enabled });
+}
+
+function sources() {
+  return all.map((it) =>
+    item(it.name, "", () => {
+      showRadar(it);
+      path = [];
+    }, { className: it === panes[active] ? "chosen" : "" }),
+  );
+}
+
+const PAGES = {
+  main(it) {
+    const power = value(it, "power");
+    if (power !== 2 && power !== 3) {
+      return [
+        item("Transmit", "", () => set(it, "power", { value: 2 })),
+        it.halo ? absent("Power Save", "not simulated yet") : null,
+        to("Sources", "sources", it.name),
+        to("Settings", "settings"),
+        power === 1 ? item("Power off", "", () => set(it, "power", { value: 0 }), { className: "stop" }) : null,
+      ];
+    }
+    return [
+      it.halo ? setting(it, "mode") : null,
+      setting(it, "gain", "gain"),
+      setting(it, "sea", "sea"),
+      setting(it, "rain"),
+      it.halo ? absent("Target tracking", "not recorded yet") : absent("Guard zones", "not simulated yet"),
+      to("Advanced", "advanced"),
+      to("More", "more"),
+      to("Settings", "settings"),
+      item("Standby", "", () => set(it, "power", { value: 1 }), { className: "stop" }),
+    ];
+  },
+  setting(it, id) {
+    return names(it, id) ? options(it, id) : [slider(it, id)];
+  },
+  gain: (it) => [slider(it, "gain"), auto(it, "gain", "Auto gain")],
+  sea(it) {
+    const harbour = (mode) =>
+      item(mode, "", () => {
+        it.seaMode = mode;
+        return set(it, "sea", { auto: mode !== "Manual" });
+      }, { className: (it.controls.sea?.auto ? it.seaMode : "Manual") === mode ? "chosen" : "" });
+    return [
+      slider(it, "sea"),
+      ...(it.halo ? [auto(it, "sea", "Auto sea clutter")] : ["Manual", "Harbour", "Offshore"].map(harbour)),
+      setting(it, "seaState"),
+    ];
+  },
+  advanced(it) {
+    const expansion = () => {
+      if (it.halo) return setting(it, "targetExpansion");
+      const on = value(it, "targetExpansion") > 0;
+      return tick("Target expansion", on, () => set(it, "targetExpansion", { value: on ? 0 : 1 }));
+    };
+    return [
+      setting(it, "noiseRejection"),
+      absent("Threshold", "30% (the plotter's own)"),
+      expansion(),
+      setting(it, "interferenceRejection"),
+      setting(it, "targetSeparation"),
+      setting(it, "scanSpeed"),
+      it.halo ? null : setting(it, "targetBoost"),
+    ];
+  },
+  more: () => [
+    to("Palette", "palette", PALETTES[view.palette].name),
+    absent("Orientation", "Heading up"),
+    item("Position", view.lookAhead ? "Look ahead" : "Centre", () => (view.lookAhead = !view.lookAhead)),
+    absent("Symbology"),
+    absent("Target trails"),
+    absent("EBL/VRM"),
+    item("Panels", single ? "One radar" : "A and B", () => (single = !single)),
+  ],
+  palette: () =>
+    PALETTES.map((palette, i) =>
+      item(palette.name, "", () => {
+        view.palette = i;
+        for (const it of all) {
+          it.picture?.paint(palette.colours);
+          it.element.style.background = palette.back;
+        }
+      }, { className: view.palette === i ? "chosen" : "" }),
+    ),
+  sources,
+  settings() {
+    const shows = (text, key) => tick(text, view[key], () => (view[key] = !view[key]));
+    return [
+      absent("North indicator"),
+      shows("Range rings", "rings"),
+      shows("Range markers", "markers"),
+      shows("Compass", "compass"),
+      shows("Heading line", "headingLine"),
+      absent("Active route"),
+      absent("Bearings"),
+      absent("Data bar"),
+      absent("Vessels and Tracked Targets"),
+      absent("Safe ring"),
+      to("Installation", "installation"),
+    ];
+  },
+  installation(it) {
+    return [
+      to("Radar source", "sources", it.name),
+      to("Radar status", "status"),
+      to("Antenna setup", "antenna"),
+      setting(it, "bearingAlignment"),
+      setting(it, "sideLobeSuppression", "sidelobe"),
+      it.halo ? to("Sector blanking", "sectors") : setting(it, "localInterferenceRejection"),
+      it.halo ? setting(it, "accentLight") : null,
+      absent("Reset radar to factory defaults"),
+    ];
+  },
+  status(it) {
+    const line = (text, under) => item(text, String(under ?? "no data"), () => {});
+    return [
+      line("Type", it.type),
+      line("Software version", it.controls.firmwareVersion?.value || "simulated"),
+      line("Serial number", it.controls.serialNumber?.value),
+      line("Operating hours", Math.round((value(it, "transmitTime") || 0) / 3600)),
+      line("Error codes", "none"),
+    ];
+  },
+  antenna: (it) => ["antennaStarboard", "antennaForward", "antennaHeight"]
+    .map((id) => (it.definitions[id] ? slider(it, id) : null)),
+  sidelobe: (it) => [slider(it, "sideLobeSuppression"), auto(it, "sideLobeSuppression", "Auto sidelobe suppression")],
+  sectors: (it) => SECTORS.map((id, i) => to(`Sector ${i + 1}`, `sector:${id}`, sector(it, id).enabled ? "on" : "off")),
+  sector(it, id) {
+    const { bearing, width, enabled } = sector(it, id);
+    return [
+      tick("Enabled", enabled, () => setSector(it, id, { enabled: !enabled })),
+      bar("Bearing", 0, 359, 1, bearing, "°", (v) => setSector(it, id, { bearing: v })),
+      bar("Width", 1, 359, 1, width, "°", (v) => setSector(it, id, { width: v })),
+    ];
+  },
+};
+
 function menu() {
   const it = panes[active];
-  const powers = { 2: "Transmit", 3: "Starting", 1: "Standby", 0: "Off" };
-  const unfold = (id) => () => (unfolded = unfolded === id ? "" : id);
-  const items = [item("Radar type", TYPES[0], unfold("type"))];
-  if (unfolded === "type") {
-    const box = make("div", "", { className: "choices" });
-    for (const [i, type] of TYPES.entries()) {
-      box.append(item(type, i ? "not yet" : "", () => (unfolded = ""), { disabled: i > 0, className: i ? "" : "chosen" }));
-    }
-    items.push(box);
-  }
-  items.push(item("Source", it.name, () => {
-    active = (active + 1) % panes.length;
-    unfolded = "";
-  }));
-  items.push(item("Power", powers[value(it, "power")] ?? "no data", unfold("power")));
-  if (unfolded === "power") {
-    const box = make("div", "", { className: "choices" });
-    for (const power of [2, 1, 0]) {
-      const chosen = value(it, "power") === power ? "chosen" : "";
-      box.append(item(powers[power], "", () => set(it, "power", { value: power }), { className: chosen }));
-    }
-    items.push(box);
-  }
-  for (const id of SETTINGS) {
-    const definition = it.definitions[id];
-    if (!definition) continue;
-    const locked = definition.isReadOnly || it.controls[id]?.allowed === false;
-    items.push(item(definition.name, locked ? `${now(it, id)} (locked)` : now(it, id),
-      unfold(id), { disabled: locked }));
-    if (unfolded === id && !locked) items.push(choices(it, id));
-  }
-  items.push(
-    item("Picture position", it.lookAhead ? "Look ahead" : "Centre", () => (it.lookAhead = !it.lookAhead)),
-    item("Panels", single ? "One radar" : "A and B", () => (single = !single)),
-    item("Close", "", () => ($("menu").hidden = true)),
-  );
-  const scrolled = $("menu").scrollTop;
+  const [page, id] = (path[path.length - 1] || "main").split(":");
+  const items = PAGES[page](it, id).filter(Boolean);
+  if (path.length) items.unshift(item("Back", "", () => path.pop(), { className: "back" }));
+  const scrolled = $("menu").dataset.page === path.join() ? $("menu").scrollTop : 0;
+  $("menu").dataset.page = path.join();
   $("menu").replaceChildren(...items);
   $("menu").scrollTop = scrolled;
 }
 
+/* Put the radar of `it` on the screen, with that range selected */
+function showRadar(it) {
+  panes = all.filter((other) => other.type === it.type);
+  active = panes.indexOf(it);
+  for (const other of all) if (other.type !== it.type) other.element.style.display = "none";
+}
+
 async function start() {
   const list = await api("");
-  for (const id of Object.keys(list.radars || list).sort().slice(0, 2)) {
+  for (const id of Object.keys(list.radars || list).sort()) {
     const capabilities = await api(`/${id}/capabilities`);
-    const it = pane(id, `${capabilities.controls.modelName ? "Radar" : id} ${id.slice(-1)}`);
+    const controls = await api(`/${id}/controls`);
+    const model = (controls.controls || controls).modelName?.value || "";
+    const type = model.startsWith("HALO") ? model.replace("HALO", "Halo") : model || "Radar";
+    const it = pane(id, `${type} ${id.slice(-1)}`, type);
     const range = capabilities.controls.range;
     it.ranges = range.validValues || capabilities.supportedRanges;
     it.labels = range.descriptions || {};
     it.definitions = capabilities.controls;
-    panes.push(it);
+    all.push(it);
+  }
+  if (!all.length) $("panes").textContent = "No radar found";
+  else showRadar(all[0]);
+  for (const it of all) {
     await poll(it);
     listen(it);
     setInterval(() => poll(it), 1000);
   }
-  if (!panes.length) $("panes").textContent = "No radar found";
   $("menu-button").onclick = () => {
     $("menu").hidden = !$("menu").hidden;
+    path = [];
     if (!$("menu").hidden && panes.length) menu();
   };
+  addEventListener("pointerdown", () => (held = true), true);
+  for (const end of ["pointerup", "pointercancel"]) addEventListener(end, () => (held = false), true);
   // the room changes with the window, and when the menu opens or closes
   new ResizeObserver(size).observe($("panes"));
   setInterval(() => ($("clock").textContent = new Date().toLocaleTimeString("en-GB")), 500);
   requestAnimationFrame(frame);
+  // a check of the layout opens a page of the menu by its address: ?radar=Halo20%2B&menu=settings,installation
+  const asked = new URLSearchParams(location.search);
+  const radar = all.find((it) => it.type === asked.get("radar"));
+  if (radar) showRadar(radar);
+  if (asked.has("menu")) {
+    path = asked.get("menu").split(",").filter(Boolean);
+    $("menu").hidden = false;
+  }
+  refresh();
 }
 
 start();
