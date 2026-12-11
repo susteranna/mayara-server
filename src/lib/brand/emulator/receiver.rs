@@ -71,6 +71,8 @@ pub(crate) struct Receiver {
     pub rain_auto: bool,
     /// How much the sea around the boat returns, 0 for a flat calm
     sea_state: f64,
+    /// A radar whose auto sea leaves no speckle at all, as a 4G's does
+    clean_auto: bool,
 }
 
 impl Default for Receiver {
@@ -83,6 +85,7 @@ impl Default for Receiver {
             rain: 0.0,
             rain_auto: true,
             sea_state: SEA_STATE,
+            clean_auto: false,
         }
     }
 }
@@ -95,6 +98,11 @@ impl Receiver {
             sea_state: 0.0,
             ..Receiver::default()
         }
+    }
+
+    /// Show no sea clutter while sea control is on auto
+    pub(crate) fn set_clean_auto(&mut self) {
+        self.clean_auto = true;
     }
 
     /// A gain update: a value or auto flag the update leaves out stays as it was
@@ -187,8 +195,13 @@ impl Receiver {
 
         // Sea clutter flickers from sweep to sweep: an exponential speckle
         // around its mean, as the waves move
+        let sea_state = if self.clean_auto && self.sea_auto {
+            0.0
+        } else {
+            self.sea_state
+        };
         let clutter =
-            self.sea_state * SEA_CLUTTER_AT_BOAT * close_in * -(1.0 - speckle(CLUTTER_SEED)).ln();
+            sea_state * SEA_CLUTTER_AT_BOAT * close_in * -(1.0 - speckle(CLUTTER_SEED)).ln();
         let (mut strength, mut closing_speed) = if clutter > echo.intensity as f64 {
             (clutter, 0.0)
         } else {
@@ -335,6 +348,17 @@ mod tests {
         let near_pixels = SPOKES as usize * (500.0 / STEP) as usize;
         let (auto, _) = lit(&Receiver::default(), 1);
         assert!(auto < near_pixels / 100, "{auto} of {near_pixels}");
+    }
+
+    /// A radar with a clean auto sea shows nothing on empty water, and its
+    /// clutter again once sea control is set by hand.
+    #[test]
+    fn a_clean_auto_sea_shows_no_speckle() {
+        let mut receiver = Receiver::default();
+        receiver.set_clean_auto();
+        assert_eq!(lit(&receiver, 1), (0, 0));
+        receiver.set_sea(Some(0.0), Some(false));
+        assert!(lit(&receiver, 1).0 > 1000);
     }
 
     /// The clutter changes from one sweep to the next, as waves do.

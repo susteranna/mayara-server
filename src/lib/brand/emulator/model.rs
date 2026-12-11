@@ -38,7 +38,17 @@ impl EmulatedModel {
     /// reports
     pub(super) fn ranges(self) -> Ranges {
         match self {
-            Self::Gen4 => Ranges::from_range(50, 66_672),
+            // The ranges a plotter asks a 4G for: metres up to 100 m,
+            // nautical miles from 1/8
+            Self::Gen4 => {
+                let mut ranges = Ranges::new_by_distance(&[
+                    50, 75, 100, 231, 463, 926, 1389, 1852, 2778, 3704, 5556, 7408, 11_112, 14_816,
+                    22_224, 29_632, 44_448, 66_672,
+                ]);
+                // all of them whatever the range units
+                ranges.nautical = ranges.all.clone();
+                ranges
+            }
         }
     }
 
@@ -80,6 +90,9 @@ impl EmulatedModel {
     pub(super) fn complete(self, info: &mut RadarInfo) {
         let known = info.clone();
         navico::update_when_model_known(&mut info.controls, self.navico(), &known);
+        // The emulator can also be switched off: off, standby, transmit
+        info.controls
+            .set_requestable_values(&ControlId::Power, vec![0, 1, 2]);
         // The emulator has no wire: its range stays in metres
         info.controls
             .set_wire_range(&ControlId::Range, 0., 1.)
@@ -132,6 +145,16 @@ mod tests {
         ] {
             assert!(!controls.contains_key(&id), "{id:?} is a HALO's");
         }
+    }
+
+    /// Off is offered, and the radar can still report that it is starting.
+    #[test]
+    fn it_can_be_switched_off_and_still_report_that_it_starts() {
+        let power = four_g().controls.get(&ControlId::Power).unwrap();
+        let power = serde_json::to_value(power.item()).unwrap();
+
+        assert_eq!(power["validValues"], serde_json::json!([0, 1, 2]));
+        assert_eq!(power["maxValue"], serde_json::json!(4.0));
     }
 
     /// Registering a radar reads its name, so it has one before anything

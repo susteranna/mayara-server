@@ -23,6 +23,7 @@ mod land;
 mod marks;
 #[cfg(feature = "navico")]
 mod model;
+mod processing;
 mod receiver;
 mod report;
 mod settings;

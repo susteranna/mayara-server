@@ -1619,6 +1619,15 @@ impl SharedControls {
         }
     }
 
+    /// Change which values of a list control a client may ask for, leaving
+    /// the limits the radar's own reports are held to as they are.
+    pub(crate) fn set_requestable_values(&self, control_id: &ControlId, values: Vec<i32>) {
+        let mut locked = self.controls.write().unwrap();
+        if let Some(control) = locked.controls.get_mut(control_id) {
+            control.set_valid_values(values);
+        }
+    }
+
     //
     // Set a control from a wire value, so apply all transformations
     // to convert it to a user visible value

@@ -1,0 +1,530 @@
+/* A view of both channels laid out like a chart plotter's radar page. It reads and controls the radars through the Radar API
+ * only; the other views are untouched. Each spoke is drawn at its own `range` (the distance of its last pixel), which need not
+ * be the selected range. */
+
+import { apiBase, wsBase } from "./api.js";
+
+const RADARS = "/signalk/v2/api/vessels/self/radars";
+const SPOKES = 2048;
+const SAMPLES = 1024;
+const NM = 1852;
+// the selected range reaches this far from the boat, as a share of half the pane's height (less in a narrow pane)
+const RANGE_SHARE = 0.89;
+// strength 0..15 to a colour: faint blue-green edges, solid red from a good echo up
+const COLOURS = [
+  [0, 0, 0, 0], [0, 60, 120, 110], [0, 110, 170, 140], [0, 160, 160, 180], [0, 200, 90, 255], [60, 220, 30, 255],
+  [200, 220, 0, 255], [240, 140, 0, 255], ...Array(8).fill([225, 22, 8, 255]),
+];
+
+const $ = (id) => document.getElementById(id);
+const panes = [];
+let active = 0;
+let single = true;
+// radar types of the menu; only the first can be simulated
+const TYPES = ["4G", "Halo20+", "Halo24"];
+
+async function api(path, body) {
+  const response = await fetch(apiBase(RADARS + path), body === undefined ? undefined : {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!response.ok) throw new Error(`${path}: ${response.status}`);
+  const text = await response.text();
+  return text ? JSON.parse(text) : null;
+}
+
+/* ---------- the spoke stream (protobuf `RadarMessage`) ---------- */
+
+function varint(data, at) {
+  let value = 0;
+  let scale = 1;
+  let byte;
+  do {
+    byte = data[at.i++];
+    value += (byte & 0x7f) * scale;
+    scale *= 128;
+  } while (byte & 0x80);
+  return value;
+}
+
+function fields(data, take) {
+  const at = { i: 0 };
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  while (at.i < data.length) {
+    const key = varint(data, at);
+    const number = Math.floor(key / 8);
+    const kind = key & 7;
+    if (kind === 0) {
+      take(number, varint(data, at));
+    } else if (kind === 2) {
+      const size = varint(data, at);
+      take(number, data.subarray(at.i, at.i + size));
+      at.i += size;
+    } else {
+      take(number, kind === 1 ? view.getFloat64(at.i, true) : 0);
+      at.i += kind === 1 ? 8 : 4;
+    }
+  }
+}
+
+function spokes(message, each) {
+  fields(message, (number, value) => {
+    if (number !== 2) return;
+    const spoke = {};
+    fields(value, (n, v) => {
+      if (n === 1) spoke.angle = v;
+      else if (n === 2) spoke.bearing = v;
+      else if (n === 3) spoke.range = v;
+      else if (n === 5) spoke.data = v;
+      else if (n === 6) spoke.lat = v;
+      else if (n === 7) spoke.lon = v;
+    });
+    each(spoke);
+  });
+}
+
+/* ---------- the picture: a texture of angle by distance, unrolled by the graphics card ---------- */
+
+const VERTEX = "attribute vec2 p; void main() { gl_Position = vec4(p, 0.0, 1.0); }";
+const FRAGMENT = `
+precision highp float;
+uniform sampler2D picture, colours;
+uniform vec2 boat;          // pixels from the bottom left
+uniform float reach;        // pixels to the last sample of a spoke
+void main() {
+  vec2 d = gl_FragCoord.xy - boat;
+  float r = length(d) / reach;
+  if (r >= 1.0) discard;
+  float turn = fract(atan(d.x, d.y) / 6.28318530718);
+  float strength = texture2D(picture, vec2(r, turn)).r * 255.0;
+  gl_FragColor = texture2D(colours, vec2((strength + 0.5) / 16.0, 0.5));
+}`;
+
+function renderer(canvas) {
+  const gl = canvas.getContext("webgl", { preserveDrawingBuffer: false });
+  if (!gl) return null;
+  const program = gl.createProgram();
+  for (const [kind, source] of [[gl.VERTEX_SHADER, VERTEX], [gl.FRAGMENT_SHADER, FRAGMENT]]) {
+    const shader = gl.createShader(kind);
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(shader));
+    gl.attachShader(program, shader);
+  }
+  gl.linkProgram(program);
+  gl.useProgram(program);
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+  const p = gl.getAttribLocation(program, "p");
+  gl.enableVertexAttribArray(p);
+  gl.vertexAttribPointer(p, 2, gl.FLOAT, false, 0, 0);
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+  const texture = (unit, format, width, height, pixels) => {
+    gl.activeTexture(gl.TEXTURE0 + unit);
+    gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+    gl.texImage2D(gl.TEXTURE_2D, 0, format, width, height, 0, format, gl.UNSIGNED_BYTE, pixels);
+    for (const side of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D, side, gl.CLAMP_TO_EDGE);
+    for (const filter of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, filter, gl.NEAREST);
+  };
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  texture(1, gl.RGBA, 16, 1, new Uint8Array(COLOURS.flat()));
+  const empty = new Uint8Array(SAMPLES * SPOKES);
+  texture(0, gl.LUMINANCE, SAMPLES, SPOKES, empty);
+  gl.uniform1i(gl.getUniformLocation(program, "picture"), 0);
+  gl.uniform1i(gl.getUniformLocation(program, "colours"), 1);
+  const boat = gl.getUniformLocation(program, "boat");
+  const reach = gl.getUniformLocation(program, "reach");
+  gl.activeTexture(gl.TEXTURE0);
+  return {
+    put(angle, data) {
+      const length = Math.min(data.length, SAMPLES);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, angle % SPOKES, length, 1, gl.LUMINANCE, gl.UNSIGNED_BYTE, data.subarray(0, length));
+    },
+    clear() {
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, SAMPLES, SPOKES, gl.LUMINANCE, gl.UNSIGNED_BYTE, empty);
+    },
+    draw(x, y, pixels) {
+      gl.viewport(0, 0, canvas.width, canvas.height);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.uniform2f(boat, x, canvas.height - y);
+      gl.uniform1f(reach, pixels);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    },
+  };
+}
+
+/* ---------- rings, bearing scale and heading line ---------- */
+
+/* A ring's label, in the unit of the range it belongs to */
+function distance(metres, range) {
+  if (range < NM / 8 - 1) return String(Math.round(metres));
+  const parts = Math.round((metres / NM) * 32);
+  if (parts >= 32) return String(Math.round((metres / NM) * 2) / 2);
+  let [top, under] = [parts, 32];
+  while (top % 2 === 0 && top > 0) [top, under] = [top / 2, under / 2];
+  return `${top}/${under}`;
+}
+
+function scale(pane, width, height, x, y, pixels, range) {
+  const c = pane.overlay.getContext("2d");
+  c.clearRect(0, 0, width, height);
+  c.lineWidth = 1;
+  c.strokeStyle = "#777";
+  c.fillStyle = "#999";
+  c.font = "20px Open Sans, Segoe UI, sans-serif";
+  c.textAlign = "center";
+  c.textBaseline = "middle";
+  const rings = range <= NM / 4 + 1 ? 2 : 4;
+  const beyond = Math.floor((Math.hypot(width, height) / pixels) * rings);
+  for (let i = 1; i <= beyond; i++) {
+    const r = (pixels * i) / rings;
+    c.beginPath();
+    c.arc(x, y, r, 0, 2 * Math.PI);
+    c.stroke();
+    const at = [x + r * Math.sin(2.6), y - r * Math.cos(2.6)];
+    if (at[0] < width - 20 && at[1] < height - 20) c.fillText(distance((range * i) / rings, range), at[0] + 16, at[1]);
+  }
+  // the bearing scale: a circle with its sides cut straight, inside the pane
+  const side = width / 2 - 36;
+  const radius = Math.max(height / 2 - 28, 60);
+  const middle = height / 2 + 6;
+  c.strokeStyle = "#ccc";
+  c.fillStyle = "#fff";
+  c.font = "16px Open Sans, Segoe UI, sans-serif";
+  for (let degrees = 0; degrees < 360; degrees += 15) {
+    const a = (degrees * Math.PI) / 180;
+    const [sin, cos] = [Math.sin(a), Math.cos(a)];
+    // from the boat to the scale, wherever the boat is in the pane
+    const up = y - middle;
+    const toCircle = up * cos + Math.sqrt(Math.max(radius * radius - up * up * sin * sin, 0));
+    const toSide = Math.abs(sin) > 1e-6 ? side / Math.abs(sin) : Infinity;
+    const r = Math.min(toCircle, toSide);
+    const long = degrees % 45 === 0;
+    c.beginPath();
+    c.moveTo(x + r * sin, y - r * cos);
+    c.lineTo(x + (r - (long ? 16 : 8)) * sin, y - (r - (long ? 16 : 8)) * cos);
+    c.stroke();
+    if (long) c.fillText(String(degrees).padStart(3, "0"), x + (r + 15) * sin, y - (r + 13) * cos);
+  }
+  c.strokeStyle = "#fff";
+  c.lineWidth = 1.5;
+  c.beginPath();
+  c.moveTo(x, y);
+  c.lineTo(x, y - (y - middle + radius));
+  c.stroke();
+}
+
+function dial(letter, text, share) {
+  const angle = Math.PI * (1 + share);
+  const end = `${34 + 20 * Math.cos(angle)} ${24 + 20 * Math.sin(angle)}`;
+  return `<svg width="76" height="42" viewBox="0 0 76 42">
+    <path d="M14 24A20 20 0 0 1 54 24" fill="none" stroke="#555" stroke-width="4"/>
+    <path d="M14 24A20 20 0 0 1 ${end}" fill="none" stroke="#1a9a1a" stroke-width="4"/>
+    <text x="6" y="38" fill="#bbb" font-size="17" text-anchor="middle">${letter}</text>
+    <text x="38" y="38" fill="#bbb" font-size="15" text-anchor="middle">${text}</text></svg>`;
+}
+
+/* ---------- one pane per channel ---------- */
+
+function pane(id, name) {
+  const element = document.createElement("section");
+  element.className = "pane";
+  element.innerHTML = `<canvas class="echoes"></canvas><canvas class="scale"></canvas>
+    <div class="title"><div class="name"></div><div class="range"></div><div class="mode">HU<br>RM</div></div>
+    <div class="dials"></div><div class="quick" hidden></div><div class="standby"></div>
+    <div class="zoom"><button type="button" data-step="-1" aria-label="Range in">−</button>
+    <button type="button" data-step="1" aria-label="Range out">+</button></div>`;
+  $("panes").append(element);
+  element.querySelector(".name").textContent = name;
+  const echoes = element.querySelector(".echoes");
+  const it = {
+    id,
+    element,
+    echoes,
+    overlay: element.querySelector(".scale"),
+    picture: renderer(echoes),
+    name,
+    controls: {},
+    definitions: {},
+    ranges: [],
+    labels: {},
+    spokeRange: 0,
+    lookAhead: false,
+    drawn: "",
+    // the dial whose settings are open on the picture
+    quick: "",
+  };
+  element.addEventListener("click", (event) => {
+    active = panes.indexOf(it);
+    // a tap on a dial opens or closes its settings; a tap on the picture closes them
+    const tapped = event.composedPath();
+    const dialled = tapped.find((node) => node.dataset?.dial);
+    const inside = tapped.some((node) => node.classList?.contains("quick"));
+    for (const other of panes) {
+      if (!inside) other.quick = other === it && dialled && it.quick !== dialled.dataset.dial ? dialled.dataset.dial : "";
+      popup(other);
+    }
+    const step = Number(event.target.dataset.step);
+    if (step) zoom(it, step);
+    show();
+    // an open menu stays, and shows this radar's settings
+    if (!$("menu").hidden) menu();
+  });
+  return it;
+}
+
+function value(it, id) {
+  return it.controls[id]?.value;
+}
+
+function zoom(it, step) {
+  const now = value(it, "range");
+  const nearest = it.ranges.reduce((best, r, i) => (Math.abs(r - now) < Math.abs(it.ranges[best] - now) ? i : best), 0);
+  const next = it.ranges[nearest + step];
+  if (next !== undefined) set(it, "range", { value: next });
+}
+
+async function set(it, control, body) {
+  try {
+    await api(`/${it.id}/controls/${control}`, body);
+  } catch (error) {
+    console.error(error);
+  }
+  await poll(it);
+}
+
+function listen(it) {
+  const socket = new WebSocket(wsBase(`${RADARS}/${it.id}/spokes`));
+  socket.binaryType = "arraybuffer";
+  socket.onmessage = (event) => {
+    spokes(new Uint8Array(event.data), (spoke) => {
+      if (spoke.range !== it.spokeRange) {
+        it.picture?.clear();
+        it.spokeRange = spoke.range;
+      }
+      if (spoke.data) it.picture?.put(spoke.angle, spoke.data);
+    });
+  };
+  socket.onclose = () => setTimeout(() => listen(it), 2000);
+}
+
+
+function frame() {
+  for (const it of panes) {
+    const { width, height } = it.element.getBoundingClientRect();
+    if (!width) continue;
+    const w = Math.round(width) - 6;
+    const h = Math.round(height) - 6;
+    const range = value(it, "range") || 1000;
+    const x = w / 2;
+    const y = it.lookAhead ? h * 0.83 : h / 2 + 6;
+    const pixels = Math.min((h / 2) * RANGE_SHARE, (w / 2) * 1.2);
+    const key = `${w} ${h} ${y} ${range}`;
+    if (key !== it.drawn) {
+      for (const canvas of [it.echoes, it.overlay]) [canvas.width, canvas.height] = [w, h];
+      scale(it, w, h, x, y, pixels, range);
+      it.drawn = key;
+    }
+    const transmitting = value(it, "power") === 2;
+    if (!transmitting) it.picture?.clear();
+    it.picture?.draw(x, y, pixels * ((it.spokeRange || range) / range));
+  }
+  requestAnimationFrame(frame);
+}
+
+/* The settings of the dial tapped on a picture */
+function popup(it) {
+  const box = it.element.querySelector(".quick");
+  const definition = it.definitions[it.quick];
+  box.hidden = !definition;
+  if (definition) box.replaceChildren(make("h2", definition.name), choices(it, it.quick));
+}
+
+function level(it, id) {
+  const control = it.controls[id] || {};
+  return control.auto ? "AUTO" : String(Math.round(control.value ?? 0));
+}
+
+/* Each radar picture is a square, as large as the room beside the menu or the data bar allows */
+function size() {
+  const room = $("panes");
+  const side = Math.floor(Math.min(room.clientHeight, room.clientWidth / (single ? 1 : panes.length || 1)));
+  for (const it of panes) {
+    it.element.style.width = it.element.style.height = `${side}px`;
+    // the corner texts shrink with a small picture
+    it.element.style.setProperty("--k", Math.max(0.5, Math.min(1, side / 750)));
+  }
+}
+
+function show() {
+  for (const [i, it] of panes.entries()) {
+    it.element.classList.toggle("active", i === active);
+    it.element.style.display = single && i !== active ? "none" : "";
+    const range = value(it, "range");
+    const metric = range < NM / 8 - 1;
+    const label = range ? (metric ? `${range} m` : it.labels[range] || `${range} m`) : "";
+    const [figure, unit] = label.split(" ");
+    it.element.querySelector(".range").innerHTML = figure ? `${figure}<small>${(unit || "").toUpperCase()}</small>` : "";
+    const dials = ["gain", "sea", "rain"]
+      .map((id) => {
+        const share = it.controls[id]?.auto ? 0.75 : (value(it, id) || 0) / 100;
+        return `<button type="button" data-dial="${id}" aria-label="${id}">${dial(id[0].toUpperCase(), level(it, id), share)}</button>`;
+      })
+      .join("");
+    // only on a change: a button replaced under the finger loses the tap
+    if (dials !== it.dialsShown) it.element.querySelector(".dials").innerHTML = it.dialsShown = dials;
+    const power = value(it, "power");
+    it.element.querySelector(".standby").textContent =
+      power === 2 ? "" : power === 3 ? "Radar is starting" : power === 1 ? "Radar is in Standby" : power === 0 ? "Radar is off" : "no data from the radar";
+  }
+  size();
+}
+
+async function poll(it) {
+  try {
+    const controls = await api(`/${it.id}/controls`);
+    it.controls = controls.controls || controls;
+  } catch (error) {
+    it.controls = {};
+  }
+  show();
+}
+
+/* ---------- menu and data bar ---------- */
+
+// the settings of the radar's page, in this order; what a radar does not have is left out
+const SETTINGS = [
+  "gain", "sea", "rain", "seaState", "interferenceRejection", "localInterferenceRejection", "noiseRejection",
+  "targetSeparation", "targetExpansion", "targetBoost", "scanSpeed", "sideLobeSuppression", "autoStandby",
+];
+// the menu's setting that is unfolded
+let unfolded = "";
+
+function make(tag, text, properties) {
+  return Object.assign(document.createElement(tag), { textContent: text }, properties);
+}
+
+function item(text, under, act, properties) {
+  const button = make("button", text, { type: "button", ...properties });
+  if (under !== "") button.append(make("small", under));
+  button.onclick = async () => {
+    await act();
+    show();
+    panes.forEach(popup);
+    if (!$("menu").hidden) menu();
+  };
+  return button;
+}
+
+/* What a setting is at now, in words */
+function now(it, id) {
+  const control = it.controls[id] || {};
+  if (control.auto) return "Auto";
+  if (control.value === undefined) return "no data";
+  return it.definitions[id].descriptions?.[control.value] ?? String(Math.round(control.value));
+}
+
+/* The choices of an unfolded setting: its named values, or auto and a slider */
+function choices(it, id) {
+  const definition = it.definitions[id];
+  const control = it.controls[id] || {};
+  const box = make("div", "", { className: "choices" });
+  if (definition.descriptions) {
+    const allowed = definition.validValues || Object.keys(definition.descriptions).map(Number);
+    for (const choice of allowed.slice().sort((a, b) => a - b)) {
+      const chosen = control.value === choice ? "chosen" : "";
+      box.append(item(definition.descriptions[choice], "", () => set(it, id, { value: choice }), { className: chosen }));
+    }
+    return box;
+  }
+  if (definition.hasAuto) {
+    const chosen = control.auto ? "chosen" : "";
+    box.append(item("Auto", "", () => set(it, id, { auto: !control.auto }), { className: chosen }));
+  }
+  const slider = make("input", "", { type: "range", min: definition.minValue ?? 0, max: definition.maxValue ?? 100 });
+  slider.value = control.value ?? 0;
+  slider.setAttribute("aria-label", definition.name);
+  const figure = make("output", String(Math.round(control.value ?? 0)));
+  slider.oninput = () => (figure.textContent = slider.value);
+  slider.onchange = async () => {
+    const body = { value: Number(slider.value) };
+    if (definition.hasAuto) body.auto = false;
+    await set(it, id, body);
+    panes.forEach(popup);
+    if (!$("menu").hidden) menu();
+  };
+  box.append(slider, figure);
+  return box;
+}
+
+function menu() {
+  const it = panes[active];
+  const powers = { 2: "Transmit", 3: "Starting", 1: "Standby", 0: "Off" };
+  const unfold = (id) => () => (unfolded = unfolded === id ? "" : id);
+  const items = [item("Radar type", TYPES[0], unfold("type"))];
+  if (unfolded === "type") {
+    const box = make("div", "", { className: "choices" });
+    for (const [i, type] of TYPES.entries()) {
+      box.append(item(type, i ? "not yet" : "", () => (unfolded = ""), { disabled: i > 0, className: i ? "" : "chosen" }));
+    }
+    items.push(box);
+  }
+  items.push(item("Source", it.name, () => {
+    active = (active + 1) % panes.length;
+    unfolded = "";
+  }));
+  items.push(item("Power", powers[value(it, "power")] ?? "no data", unfold("power")));
+  if (unfolded === "power") {
+    const box = make("div", "", { className: "choices" });
+    for (const power of [2, 1, 0]) {
+      const chosen = value(it, "power") === power ? "chosen" : "";
+      box.append(item(powers[power], "", () => set(it, "power", { value: power }), { className: chosen }));
+    }
+    items.push(box);
+  }
+  for (const id of SETTINGS) {
+    const definition = it.definitions[id];
+    if (!definition) continue;
+    const locked = definition.isReadOnly || it.controls[id]?.allowed === false;
+    items.push(item(definition.name, locked ? `${now(it, id)} (locked)` : now(it, id),
+      unfold(id), { disabled: locked }));
+    if (unfolded === id && !locked) items.push(choices(it, id));
+  }
+  items.push(
+    item("Picture position", it.lookAhead ? "Look ahead" : "Centre", () => (it.lookAhead = !it.lookAhead)),
+    item("Panels", single ? "One radar" : "A and B", () => (single = !single)),
+    item("Close", "", () => ($("menu").hidden = true)),
+  );
+  const scrolled = $("menu").scrollTop;
+  $("menu").replaceChildren(...items);
+  $("menu").scrollTop = scrolled;
+}
+
+async function start() {
+  const list = await api("");
+  for (const id of Object.keys(list.radars || list).sort().slice(0, 2)) {
+    const capabilities = await api(`/${id}/capabilities`);
+    const it = pane(id, `${capabilities.controls.modelName ? "Radar" : id} ${id.slice(-1)}`);
+    const range = capabilities.controls.range;
+    it.ranges = range.validValues || capabilities.supportedRanges;
+    it.labels = range.descriptions || {};
+    it.definitions = capabilities.controls;
+    panes.push(it);
+    await poll(it);
+    listen(it);
+    setInterval(() => poll(it), 1000);
+  }
+  if (!panes.length) $("panes").textContent = "No radar found";
+  $("menu-button").onclick = () => {
+    $("menu").hidden = !$("menu").hidden;
+    if (!$("menu").hidden && panes.length) menu();
+  };
+  // the room changes with the window, and when the menu opens or closes
+  new ResizeObserver(size).observe($("panes"));
+  setInterval(() => ($("clock").textContent = new Date().toLocaleTimeString("en-GB")), 500);
+  requestAnimationFrame(frame);
+}
+
+start();

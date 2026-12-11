@@ -1,0 +1,249 @@
+//! What a radar's picture settings make of a spoke: the rejections, target
+//! separation, expansion and boost, side lobe suppression and rain control.
+//!
+//! The artefacts are approximations, made so that each setting has a visible
+//! effect; they are not measured on a radar. At the starting settings of
+//! [`Processing::default`] the picture shows none of them.
+
+use super::coast_echo::lattice;
+use crate::radar::settings::{ControlId, SharedControls};
+
+/// Rain control at its highest takes this many steps off every echo
+const RAIN_CUT: f64 = 9.0;
+/// Interference rejection, off and low: one spoke in so many carries dashes
+const INTERFERENCE_EVERY: [u16; 2] = [64, 256];
+const INTERFERENCE_STRENGTH: u8 = 9;
+/// Local interference, from the boat's own electronics: dots close in
+const LOCAL_PIXELS: usize = 340;
+const LOCAL_SHARE: f64 = 0.012;
+const LOCAL_STRENGTH: u8 = 6;
+/// The receiver's faint noise that noise rejection takes away
+const NOISE_SHARE: f64 = 0.02;
+const NOISE_STRENGTH: u8 = 3;
+/// Noise rejection high also drops echoes weaker than this
+const WEAK: u8 = 5;
+/// Target separation off and low smear an echo this many pixels outward;
+/// high trims this many from its start
+const SMEAR: [usize; 2] = [10, 5];
+const TRIM: usize = 2;
+/// Target boost low and high: steps of strength, and pixels of smear
+const BOOST: [(u8, usize); 2] = [(3, 2), (6, 4)];
+const MAX_STRENGTH: u8 = 15;
+
+/// Side lobes reach this many beam widths to either side
+pub(super) const SIDE_LOBE_BEAMS: f64 = 14.0;
+/// Target expansion widens the beam by this factor
+pub(super) const EXPANSION_BEAMS: f64 = 2.5;
+
+const LOCAL_SEED: u64 = 0xc1a7_0010;
+const NOISE_SEED: u64 = 0xc1a7_0011;
+
+/// The settings of one range, in the steps its controls offer
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Processing {
+    pub interference: u8,
+    pub local_interference: u8,
+    pub noise: u8,
+    pub separation: u8,
+    pub expansion: u8,
+    pub boost: u8,
+    /// How much of the side lobes shows, 0 to 1
+    pub side_lobes: f64,
+    /// Rain control, 0 to 100
+    pub rain: f64,
+}
+
+impl Default for Processing {
+    fn default() -> Self {
+        Processing {
+            interference: 2,
+            local_interference: 1,
+            noise: 1,
+            separation: 2,
+            expansion: 0,
+            boost: 0,
+            side_lobes: 0.0,
+            rain: 0.0,
+        }
+    }
+}
+
+impl Processing {
+    /// The settings as the controls now have them; one without a value keeps
+    /// its default
+    pub(super) fn read(controls: &SharedControls) -> Self {
+        let mut p = Processing::default();
+        let step = |id: ControlId, held: &mut u8| {
+            if let Some(v) = controls.get(&id).and_then(|c| c.value) {
+                *held = v as u8;
+            }
+        };
+        step(ControlId::InterferenceRejection, &mut p.interference);
+        step(
+            ControlId::LocalInterferenceRejection,
+            &mut p.local_interference,
+        );
+        step(ControlId::NoiseRejection, &mut p.noise);
+        step(ControlId::TargetSeparation, &mut p.separation);
+        step(ControlId::TargetExpansion, &mut p.expansion);
+        step(ControlId::TargetBoost, &mut p.boost);
+        if let Some(c) = controls.get(&ControlId::SideLobeSuppression)
+            && c.auto != Some(true)
+            && let Some(v) = c.value
+        {
+            p.side_lobes = (1.0 - v / 100.0).clamp(0.0, 1.0);
+        }
+        if let Some(c) = controls.get(&ControlId::Rain) {
+            p.rain = c.value.unwrap_or(0.0);
+        }
+        p
+    }
+
+    /// The strength a side lobe's return shows at, 0 where it is suppressed
+    pub(super) fn side_lobe_strength(&self) -> u8 {
+        (self.side_lobes * 5.0).round() as u8
+    }
+
+    /// Work on the echoes of spoke `spoke` in rotation `rotation`
+    pub(super) fn apply(&self, pixels: &mut [u8], spoke: u16, rotation: u32) {
+        let rain = (self.rain / 100.0 * RAIN_CUT).floor() as u8;
+        if rain > 0 {
+            for p in pixels.iter_mut() {
+                *p = p.saturating_sub(rain);
+            }
+        }
+        match self.separation {
+            0 | 1 => smear(pixels, SMEAR[self.separation as usize]),
+            3 => trim(pixels, TRIM),
+            _ => {}
+        }
+        if let Some(&(lift, reach)) = (self.boost as usize)
+            .checked_sub(1)
+            .and_then(|i| BOOST.get(i))
+        {
+            smear(pixels, reach);
+            for p in pixels.iter_mut().filter(|p| **p > 0) {
+                *p = (*p + lift).min(MAX_STRENGTH);
+            }
+        }
+        if self.noise >= 2 {
+            for p in pixels.iter_mut().filter(|p| **p < WEAK) {
+                *p = 0;
+            }
+        }
+        let turned = spoke.wrapping_add((rotation as u16).wrapping_mul(13));
+        let dashed = INTERFERENCE_EVERY
+            .get(self.interference as usize)
+            .is_some_and(|every| turned % every < 2);
+        for (i, p) in pixels.iter_mut().enumerate() {
+            let chance = |seed: u64| lattice(spoke as i64, i as i64, seed ^ rotation as u64);
+            if dashed && (i / 8) % 3 == 0 {
+                *p = (*p).max(INTERFERENCE_STRENGTH);
+            }
+            if self.local_interference == 0 && i < LOCAL_PIXELS && chance(LOCAL_SEED) < LOCAL_SHARE
+            {
+                *p = (*p).max(LOCAL_STRENGTH);
+            }
+            if self.noise == 0 && chance(NOISE_SEED) < NOISE_SHARE {
+                *p = (*p).max(NOISE_STRENGTH);
+            }
+        }
+    }
+}
+
+/// Each echo reaches `reach` pixels further out
+fn smear(pixels: &mut [u8], reach: usize) {
+    let before = pixels.to_vec();
+    for (i, p) in pixels.iter_mut().enumerate() {
+        let from = i.saturating_sub(reach);
+        *p = before
+            .get(from..=i)
+            .and_then(|w| w.iter().copied().max())
+            .unwrap_or(0);
+    }
+}
+
+/// Each echo starts `reach` pixels later
+fn trim(pixels: &mut [u8], reach: usize) {
+    let before = pixels.to_vec();
+    for (i, p) in pixels.iter_mut().enumerate() {
+        let from = i.saturating_sub(reach);
+        *p = before
+            .get(from..=i)
+            .and_then(|w| w.iter().copied().min())
+            .unwrap_or(0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An empty spoke with one echo of strength 8 at pixels 400 to 409
+    fn spoke() -> Vec<u8> {
+        let mut s = vec![0; 1024];
+        s[400..410].fill(8);
+        s
+    }
+
+    fn shown(p: Processing, at: u16) -> Vec<u8> {
+        let mut s = spoke();
+        p.apply(&mut s, at, 0);
+        s
+    }
+
+    fn lit(s: &[u8]) -> usize {
+        s.iter().filter(|p| **p > 0).count()
+    }
+
+    fn with(change: impl FnOnce(&mut Processing)) -> Processing {
+        let mut p = Processing::default();
+        change(&mut p);
+        p
+    }
+
+    /// Over a whole turn, the pixels lit outside the echo
+    fn artefacts(p: Processing) -> usize {
+        (0..2048).map(|at| lit(&shown(p, at)) - 10).sum()
+    }
+
+    #[test]
+    fn the_starting_settings_leave_a_spoke_as_it_is() {
+        assert_eq!(artefacts(Processing::default()), 0);
+        assert_eq!(shown(Processing::default(), 0), spoke());
+    }
+
+    #[test]
+    fn each_rejection_turned_down_lets_its_artefact_in() {
+        let off = artefacts(with(|p| p.interference = 0));
+        assert!(off > artefacts(with(|p| p.interference = 1)) && off > 1000);
+        assert!(artefacts(with(|p| p.local_interference = 0)) > 1000);
+        assert!(artefacts(with(|p| p.noise = 0)) > 1000);
+    }
+
+    #[test]
+    fn noise_rejection_high_drops_weak_echoes() {
+        let mut s = vec![4, 5];
+        with(|p| p.noise = 2).apply(&mut s, 0, 0);
+        assert_eq!(s, [0, 5]);
+    }
+
+    #[test]
+    fn target_separation_smears_when_low_and_trims_when_high() {
+        assert_eq!(lit(&shown(with(|p| p.separation = 0), 0)), 20);
+        assert_eq!(lit(&shown(with(|p| p.separation = 1), 0)), 15);
+        assert_eq!(lit(&shown(with(|p| p.separation = 3), 0)), 8);
+    }
+
+    #[test]
+    fn target_boost_makes_echoes_stronger_and_longer() {
+        let s = shown(with(|p| p.boost = 2), 0);
+        assert_eq!((s[405], lit(&s)), (14, 14));
+    }
+
+    #[test]
+    fn rain_control_takes_strength_off_echoes() {
+        assert_eq!(shown(with(|p| p.rain = 50.0), 0)[405], 4);
+        assert_eq!(lit(&shown(with(|p| p.rain = 100.0), 0)), 0);
+    }
+}

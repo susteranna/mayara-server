@@ -11,6 +11,7 @@ use super::coast_echo::{COAST_FRAY, CoastEcho, widen_by_beam};
 use super::command::Command;
 use super::land::{Coast, LAND_DEPTH};
 use super::marks;
+use super::processing::{EXPANSION_BEAMS, Processing, SIDE_LOBE_BEAMS};
 use super::receiver::Receiver;
 use super::spin_up::SpinUp;
 use super::stay_on::StayOn;
@@ -91,6 +92,8 @@ pub(crate) struct EmulatorReportReceiver {
     doppler_threshold: f64, // m/s
     receiver: Receiver,
     rain_has_auto: bool,
+    /// Whether the picture settings beyond gain, sea and rain act
+    processes: bool,
     last_update: Instant,
     rotation_count: u32,
 }
@@ -112,6 +115,23 @@ impl EmulatorReportReceiver {
         if !rain_has_auto {
             receiver.set_rain(Some(0.), Some(false));
         }
+
+        // A 4G shows no speckle with its sea control on auto
+        if info
+            .controls
+            .model_name()
+            .as_deref()
+            .is_some_and(|m| m.contains("4G"))
+        {
+            receiver.set_clean_auto();
+        }
+
+        // A 4G acts on the other picture settings too
+        let processes = info
+            .controls
+            .model_name()
+            .as_deref()
+            .is_some_and(|m| m.contains("4G"));
 
         // Create command sender
         let command_sender = Some(Command::new(info.clone(), channel.twin.clone()));
@@ -172,6 +192,7 @@ impl EmulatorReportReceiver {
             doppler_threshold: DEFAULT_DOPPLER_THRESHOLD,
             receiver,
             rain_has_auto,
+            processes,
             last_update: Instant::now(),
             rotation_count: 0,
         }
@@ -197,6 +218,9 @@ impl EmulatorReportReceiver {
             );
         }
         self.report_receiver();
+        if self.processes {
+            self.report_processing();
+        }
 
         let mut spoke_interval = interval(SPOKE_TICK);
 
@@ -689,7 +713,12 @@ impl EmulatorReportReceiver {
         let spoke_angle_deg = (spoke_angle as f64 / EMULATOR_SPOKES as f64) * 360.0;
         let world_bearing_rad = (self.boat_heading + spoke_angle_deg) * DEG_TO_RAD;
 
+        let processing = self
+            .processes
+            .then(|| Processing::read(&self.common.info.controls));
+
         Sweep {
+            processing,
             world: &self.world,
             coast: &self.coast,
             coast_echo,
@@ -699,6 +728,26 @@ impl EmulatorReportReceiver {
             rotation: self.rotation_count,
         }
         .spoke(spoke_angle, world_bearing_rad)
+    }
+
+    /// Report the settings the picture starts with, those that leave it clean
+    fn report_processing(&mut self) {
+        let start = Processing::default();
+        for (id, value) in [
+            (ControlId::InterferenceRejection, start.interference),
+            (
+                ControlId::LocalInterferenceRejection,
+                start.local_interference,
+            ),
+            (ControlId::NoiseRejection, start.noise),
+            (ControlId::TargetSeparation, start.separation),
+            (ControlId::TargetExpansion, start.expansion),
+            (ControlId::TargetBoost, start.boost),
+        ] {
+            self.common.set_value(&id, f64::from(value));
+        }
+        self.common
+            .set_value_auto(&ControlId::SideLobeSuppression, 255.0, 1);
     }
 
     /// Report the gain, sea and rain settings the picture is drawn with
@@ -734,6 +783,8 @@ impl EmulatorReportReceiver {
 
 /// Everything one sweep of the beam draws with
 struct Sweep<'a> {
+    /// The picture settings of a model that acts on them
+    processing: Option<Processing>,
     world: &'a EmulatorWorld,
     coast: &'a CoastView,
     coast_echo: &'a CoastEcho,
@@ -748,9 +799,20 @@ impl Sweep<'_> {
     /// boats, marks, land and the sea as the radar sees them, one byte each.
     fn spoke(&self, spoke: u16, bearing: f64) -> GenericSpoke {
         let (sin_b, cos_b) = bearing.sin_cos();
-        let boats = self.world.boats_on_spoke(sin_b, cos_b, HALF_BEAM_WIDTH);
+        let processing = self.processing.unwrap_or_default();
+        let beam = if processing.expansion > 0 {
+            HALF_BEAM_WIDTH * EXPANSION_BEAMS
+        } else {
+            HALF_BEAM_WIDTH
+        };
+        let boats = self.world.boats_on_spoke(sin_b, cos_b, beam);
+        let side_lobe = processing.side_lobe_strength();
+        let beside = (side_lobe > 0).then(|| {
+            self.world
+                .boats_on_spoke(sin_b, cos_b, HALF_BEAM_WIDTH * SIDE_LOBE_BEAMS)
+        });
         let land = self.coast.on(bearing);
-        (0..EMULATOR_SPOKE_LEN)
+        let mut pixels: GenericSpoke = (0..EMULATOR_SPOKE_LEN)
             .map(|pixel| {
                 let distance = pixel as f64 * self.meters_per_pixel;
                 let echo = self.world.echo_fast(sin_b, cos_b, distance, &boats);
@@ -759,9 +821,26 @@ impl Sweep<'_> {
                 let shown = self
                     .receiver
                     .pixel(echo, distance, spoke, pixel, self.rotation);
-                self.doppler.pixel(shown)
+                let shown = self.doppler.pixel(shown);
+                match &beside {
+                    Some(boats)
+                        if shown == 0
+                            && self
+                                .world
+                                .echo_fast(sin_b, cos_b, distance, boats)
+                                .intensity
+                                > 0 =>
+                    {
+                        side_lobe
+                    }
+                    _ => shown,
+                }
             })
-            .collect()
+            .collect();
+        if self.processing.is_some() {
+            processing.apply(&mut pixels, spoke, self.rotation);
+        }
+        pixels
     }
 }
 
@@ -1121,6 +1200,7 @@ mod tests {
         let receiver = Receiver::calm();
         let doppler = colors(DopplerMode::None);
         let sweep = Sweep {
+            processing: None,
             world: &world,
             coast: &view,
             coast_echo: &echo,

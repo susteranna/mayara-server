@@ -1,0 +1,38 @@
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { height: 100%; overflow: hidden; background: #000; color: #fff; font-family: "Open Sans", "Segoe UI", Arial, sans-serif; }
+body { display: flex; flex-direction: column; user-select: none; }
+button { font: inherit; color: inherit; background: #3a444d; border: 0; cursor: pointer; }
+header { position: relative; height: 40px; flex: none; display: flex; justify-content: center; align-items: center; background: #101418; }
+header button { position: absolute; right: 0; top: 0; height: 40px; width: 120px; }
+main { position: relative; flex: 1; display: flex; min-height: 0; }
+#panes { flex: 1; display: flex; justify-content: center; align-items: center; min-width: 0; min-height: 0; overflow: hidden; }
+.pane { position: relative; flex: none; overflow: hidden; border: 3px solid #666; }
+.pane.active .title .name { color: #f08c00; font-weight: 700; }
+.pane canvas { position: absolute; left: 0; top: 0; width: 100%; height: 100%; }
+.title { position: absolute; left: 8px; top: 6px; line-height: 1.15; pointer-events: none; text-shadow: 0 0 3px #000; }
+.title .name { font-size: 18px; }
+.title .range { font-size: 40px; }
+.title .range small { font-size: 28px; margin-left: 8px; }
+.title .mode { font-size: 28px; }
+.dials { position: absolute; right: 8px; top: 6px; }
+.dials button { display: block; width: 76px; height: 48px; margin-left: auto; background: none; }
+.quick { position: absolute; right: 8px; top: calc(160px * var(--k, 1)); width: 230px; max-height: calc(100% - 170px * var(--k, 1)); overflow-y: auto; background: #101418; border: 1px solid #555; }
+.quick[hidden] { display: none; }
+.quick h2 { font-size: 18px; font-weight: 400; padding: 8px 14px; }
+.title { transform: scale(var(--k, 1)); transform-origin: top left; }
+.dials { transform: scale(var(--k, 1)); transform-origin: top right; }
+.zoom { position: absolute; left: 50%; bottom: 0; transform: translateX(-50%); display: none; }
+.pane.active .zoom { display: flex; }
+.zoom button { width: 96px; height: 48px; font-size: 30px; border-left: 1px solid #222; }
+.standby { position: absolute; left: 0; right: 0; top: 45%; text-align: center; font-size: 30px; pointer-events: none; }
+#menu { width: 280px; flex: none; min-height: 0; background: #101418; overflow-y: auto; }
+#menu[hidden] { display: none; }
+#menu:not([hidden]) ~ * { display: none; }
+:is(#menu, .quick) button { display: block; width: 100%; min-height: 52px; padding: 6px 14px; text-align: right; font-size: 19px; background: none; border-bottom: 1px solid #444; }
+:is(#menu, .quick) button:disabled { color: #666; cursor: default; }
+:is(#menu, .quick) button small { display: block; color: #8ab000; font-size: 16px; }
+:is(#menu, .quick) .choices { background: #232b31; padding: 4px 0; }
+:is(#menu, .quick) .choices button { min-height: 44px; }
+:is(#menu, .quick) .choices button.chosen { color: #f08c00; font-weight: 700; }
+:is(#menu, .quick) .choices input { width: calc(100% - 28px); margin: 10px 14px 0; height: 32px; accent-color: #f08c00; }
+:is(#menu, .quick) .choices output { display: block; text-align: right; padding: 0 14px 6px; font-size: 22px; }
