@@ -1,10 +1,11 @@
 use std::f64::consts::PI;
 use std::net::{Ipv4Addr, SocketAddrV4};
+use std::sync::{Arc, Mutex};
 
 use tokio_graceful_shutdown::{SubsystemBuilder, SubsystemHandle};
 
 use antenna::AntennaKind;
-use channel::Channel;
+use channel::{Channel, OwnShip};
 
 use crate::config::GuardZone;
 use crate::locator::LocatorAddress;
@@ -148,21 +149,51 @@ pub(crate) fn create_emulator_radar(args: &Cli, radars: &SharedRadars, subsys: &
         return;
     }
 
+    #[cfg(feature = "navico")]
+    let models: Vec<Option<model::EmulatedModel>> = match model::EmulatedModel::from_args(args) {
+        asked if asked.is_empty() => vec![None],
+        asked => asked.into_iter().map(Some).collect(),
+    };
+    #[cfg(not(feature = "navico"))]
+    if !args.emulator_model.is_empty() {
+        log::error!("Emulator: no models in a build without Navico support");
+    }
+    // One boat carries every emulated radar: the first range of all moves it
+    let own_ship = Arc::new(Mutex::new(None));
+
+    #[cfg(feature = "navico")]
+    for (index, model) in models.into_iter().enumerate() {
+        create_one(args, radars, subsys, model, &own_ship, index == 0);
+    }
+    #[cfg(not(feature = "navico"))]
+    create_one(args, radars, subsys, None, &own_ship, true);
+}
+
+#[cfg(feature = "navico")]
+type Model = model::EmulatedModel;
+/// Without Navico support there is no model to stand in for
+#[cfg(not(feature = "navico"))]
+#[derive(Clone, Copy)]
+enum Model {}
+
+/// One emulated radar, with every range it has.
+fn create_one(
+    args: &Cli,
+    radars: &SharedRadars,
+    subsys: &SubsystemHandle,
+    model: Option<Model>,
+    own_ship: &Arc<Mutex<Option<OwnShip>>>,
+    first: bool,
+) {
     let fake_addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
 
     #[cfg(feature = "navico")]
-    let model = model::EmulatedModel::from_args(args);
-    #[cfg(not(feature = "navico"))]
-    if args.emulator_model.is_some() {
-        log::error!("Emulator: no models in a build without Navico support");
-    }
-    #[cfg(feature = "navico")]
-    let serial_no = model.map_or(EMULATOR_SERIAL_NO, model::EmulatedModel::serial_no);
+    let serial_no = model.map_or(EMULATOR_SERIAL_NO, Model::serial_no);
     #[cfg(not(feature = "navico"))]
     let serial_no = EMULATOR_SERIAL_NO;
     // The generic radar is like a HALO, which sees Doppler; a 4G does not
     #[cfg(feature = "navico")]
-    let doppler = model.is_none();
+    let doppler = model != Some(Model::Gen4);
     #[cfg(not(feature = "navico"))]
     let doppler = true;
     #[cfg(feature = "navico")]
@@ -230,7 +261,10 @@ pub(crate) fn create_emulator_radar(args: &Cli, radars: &SharedRadars, subsys: &
 
     // Start the report receivers (spoke generators), which share an antenna
     let controls: Vec<_> = infos.iter().map(|info| info.controls.clone()).collect();
-    for (info, channel) in infos.into_iter().zip(Channel::all(kind, &controls)) {
+    for (info, channel) in infos
+        .into_iter()
+        .zip(Channel::all(kind, &controls, own_ship, first))
+    {
         let report_name = info.key() + " reports";
         let report_receiver =
             report::EmulatorReportReceiver::new(args, info, radars.clone(), channel);

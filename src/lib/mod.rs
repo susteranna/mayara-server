@@ -233,9 +233,10 @@ pub struct Cli {
     pub emulator_marks: Option<std::path::PathBuf>,
 
     /// The radar model the emulator stands in for, with that model's controls
-    /// and ranges. Without it the emulator offers a generic HALO-like radar
-    #[arg(long, requires = "emulator", value_parser = ["4G"])]
-    pub emulator_model: Option<String>,
+    /// and ranges; several, separated by commas, run side by side. Without it
+    /// the emulator offers a generic HALO-like radar
+    #[arg(long, requires = "emulator", value_parser = ["4G", "HALO20+"], value_delimiter = ',')]
+    pub emulator_model: Vec<String>,
 
     /// Merge targets from multiple radars into a single shared target list
     #[arg(long, default_value_t = false)]

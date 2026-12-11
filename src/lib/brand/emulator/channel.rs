@@ -27,27 +27,35 @@ pub(super) struct Channel {
     pub index: usize,
     pub antenna: Arc<Mutex<Antenna>>,
     pub own_ship: Arc<Mutex<Option<OwnShip>>>,
+    /// Whether this range moves the boat
+    mover: bool,
     /// The other range's controls, on a dual-range radar
     pub twin: Option<SharedControls>,
 }
 
 impl Channel {
     /// The channels of one radar, one for every set of controls.
-    pub(super) fn all(kind: AntennaKind, controls: &[SharedControls]) -> Vec<Channel> {
+    /// `first` says this is the radar whose first range moves the boat.
+    pub(super) fn all(
+        kind: AntennaKind,
+        controls: &[SharedControls],
+        own_ship: &Arc<Mutex<Option<OwnShip>>>,
+        first: bool,
+    ) -> Vec<Channel> {
         let antenna = Arc::new(Mutex::new(Antenna::new(kind, Instant::now())));
-        let own_ship = Arc::new(Mutex::new(None));
         (0..controls.len())
             .map(|index| Channel {
                 index,
                 antenna: antenna.clone(),
                 own_ship: own_ship.clone(),
+                mover: first && index == 0,
                 twin: (controls.len() == 2).then(|| controls[1 - index].clone()),
             })
             .collect()
     }
 
-    /// The first range moves the boat; the other takes it from there.
+    /// One range moves the boat; every other takes it from there.
     pub(super) fn moves_the_boat(&self) -> bool {
-        self.index == 0
+        self.mover
     }
 }

@@ -24,11 +24,24 @@ impl Command {
 }
 
 /// Settings of the antenna itself, which both ranges of a radar share
-const OF_THE_ANTENNA: [ControlId; 3] = [
-    ControlId::ScanSpeed,
+const OF_THE_ANTENNA: [ControlId; 9] = [
+    ControlId::AntennaForward,
+    ControlId::AntennaStarboard,
     ControlId::AntennaHeight,
     ControlId::BearingAlignment,
+    ControlId::AccentLight,
+    ControlId::NoTransmitSector1,
+    ControlId::NoTransmitSector2,
+    ControlId::NoTransmitSector3,
+    ControlId::NoTransmitSector4,
 ];
+
+/// Whether both ranges share this setting. A HALO keeps a scan speed for each
+/// range; a 4G has one.
+fn shared_by_both(id: ControlId, controls: &SharedControls) -> bool {
+    OF_THE_ANTENNA.contains(&id)
+        || (id == ControlId::ScanSpeed && !controls.contains_key(&ControlId::Mode))
+}
 
 #[async_trait]
 impl CommandSender for Command {
@@ -53,11 +66,32 @@ impl CommandSender for Command {
             Some(_) => Some(cv.as_f64()?),
             None => None,
         };
-        let shared = self.twin.iter().filter(|_| OF_THE_ANTENNA.contains(&cv.id));
-        for controls in std::iter::once(controls).chain(shared) {
-            controls
-                .set_requested(&cv.id, value, cv.auto_as_f64().ok(), cv.auto, cv.enabled)
-                .map_err(RadarError::ControlError)?;
+        // A sector has two angles
+        let sector_end = cv.end_value;
+        let shared = shared_by_both(cv.id, controls);
+        let twin = self.twin.iter().filter(|_| shared);
+        for controls in std::iter::once(controls).chain(twin) {
+            match (value, sector_end) {
+                (Some(start), Some(end)) => {
+                    // The angles come in degrees; the control is kept as the
+                    // radar's wire has it
+                    let scale = controls
+                        .get(&cv.id)
+                        .and_then(|c| c.item().wire_scale_factor)
+                        .unwrap_or(1.);
+                    controls
+                        .set_sector(&cv.id, start * scale, end * scale, cv.enabled)
+                        .map(|_| ())
+                }
+                _ => controls.set_requested(
+                    &cv.id,
+                    value,
+                    cv.auto_as_f64().ok(),
+                    cv.auto,
+                    cv.enabled,
+                ),
+            }
+            .map_err(RadarError::ControlError)?;
         }
         Ok(())
     }
@@ -92,6 +126,87 @@ mod tests {
         let value = |id| twin.get(&id).and_then(|c| c.value);
         assert_eq!(value(ControlId::ScanSpeed), Some(2.));
         assert_ne!(value(ControlId::NoiseRejection), Some(2.));
+    }
+
+    /// A sector a client sets reads back as asked.
+    #[tokio::test]
+    async fn a_sector_reads_back_as_asked() {
+        let args = Cli::parse_from(["mayara-server", "--emulator"]);
+        let mut controls = crate::brand::navico::new_controls(
+            "emu1234".to_string(),
+            tokio::sync::broadcast::Sender::new(1),
+            &args,
+            Some("HALO20+"),
+        );
+        let id = ControlId::NoTransmitSector1;
+        controls.add(
+            crate::radar::settings::new_sector(id, -180., 180.)
+                .wire_scale_factor(10., true)
+                .wire_offset(-1.)
+                .wire_units(crate::radar::units::Units::Degrees)
+                .has_enabled(),
+        );
+        let mut updates = controls.control_update_subscribe();
+        let mut command = Command {
+            key: "emu1234".to_string(),
+            twin: None,
+        };
+        let mut asked = ControlValue::new(id, (-2.0).into());
+        asked.end_value = Some(-0.8);
+        asked.enabled = Some(true);
+
+        let (reply_tx, _reply_rx) = tokio::sync::mpsc::channel(1);
+        controls.process_client_request(asked, reply_tx).unwrap();
+        let update = updates.try_recv().unwrap();
+        command
+            .set_control(&update.control_value, &controls)
+            .await
+            .unwrap();
+
+        let kept = controls.get(&id).unwrap();
+        assert!((kept.value.unwrap() + 2.0).abs() < 0.01, "{kept:?}");
+        assert!((kept.end_value.unwrap() + 0.8).abs() < 0.01, "{kept:?}");
+        assert_eq!(kept.enabled, Some(true));
+    }
+
+    /// A HALO's sectors belong to the antenna, its scan speed to a range.
+    #[tokio::test]
+    async fn a_halo_shares_sectors_and_not_the_scan_speed() {
+        let args = Cli::parse_from(["mayara-server", "--emulator"]);
+        let tx = tokio::sync::broadcast::Sender::new(1);
+        let halo = || {
+            let mut controls = crate::brand::navico::new_controls(
+                "emu1234".to_string(),
+                tx.clone(),
+                &args,
+                Some("HALO20+"),
+            );
+            controls.add(crate::radar::settings::new_list(
+                ControlId::Mode,
+                &["Custom"],
+            ));
+            controls.add(crate::radar::settings::new_list(
+                ControlId::ScanSpeed,
+                &["Normal", "Medium", "Medium Plus", "Fast"],
+            ));
+            controls
+        };
+        let (own, twin) = (halo(), halo());
+
+        assert!(shared_by_both(ControlId::NoTransmitSector1, &own));
+        assert!(!shared_by_both(ControlId::ScanSpeed, &own));
+        let mut command = Command {
+            key: "emu1234".to_string(),
+            twin: Some(twin.clone()),
+        };
+        command
+            .set_control(&ControlValue::new(ControlId::ScanSpeed, 3.into()), &own)
+            .await
+            .unwrap();
+        assert_ne!(
+            twin.get(&ControlId::ScanSpeed).and_then(|c| c.value),
+            Some(3.)
+        );
     }
 
     /// A guard zone that comes by keeps its angles and distances.

@@ -10,6 +10,9 @@ const PREPARING: Duration = Duration::from_millis(1200);
 /// on a 4G.
 const FIRST_PICTURE: Duration = Duration::from_millis(500);
 
+/// A HALO20+ prepares for about 1.5 s and shows its picture at once
+const HALO_PREPARING: Duration = Duration::from_millis(1500);
+
 /// How long after Transmit a second range shows its first spokes while the
 /// antenna already turns for the first: about 1 s on a 4G.
 const JOINING_PICTURE: Duration = Duration::from_millis(1000);
@@ -21,6 +24,7 @@ pub(super) enum SpinUp {
     Standby,
     Preparing {
         ready_at: Instant,
+        picture_after: Duration,
     },
     Transmit {
         picture_at: Instant,
@@ -31,9 +35,19 @@ impl SpinUp {
     /// Transmit is asked. Asking again changes nothing, whether the radar is
     /// still preparing or transmitting already.
     pub(super) fn start(&mut self, now: Instant) {
+        self.prepare(now, PREPARING, FIRST_PICTURE);
+    }
+
+    /// [`SpinUp::start`] with a HALO's times
+    pub(super) fn start_halo(&mut self, now: Instant) {
+        self.prepare(now, HALO_PREPARING, Duration::ZERO);
+    }
+
+    fn prepare(&mut self, now: Instant, preparing: Duration, picture_after: Duration) {
         if *self == SpinUp::Standby {
             *self = SpinUp::Preparing {
-                ready_at: now + PREPARING,
+                ready_at: now + preparing,
+                picture_after,
             };
         }
     }
@@ -55,9 +69,12 @@ impl SpinUp {
     /// Whether the radar has just now become ready to report Transmit.
     pub(super) fn became_ready(&mut self, now: Instant) -> bool {
         match *self {
-            SpinUp::Preparing { ready_at } if now >= ready_at => {
+            SpinUp::Preparing {
+                ready_at,
+                picture_after,
+            } if now >= ready_at => {
                 *self = SpinUp::Transmit {
-                    picture_at: now + FIRST_PICTURE,
+                    picture_at: now + picture_after,
                 };
                 true
             }

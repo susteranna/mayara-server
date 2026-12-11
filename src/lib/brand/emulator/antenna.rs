@@ -18,10 +18,17 @@ const GEN4_SINGLE_RPM: [f64; 3] = [23.8, 35.7, 47.7];
 /// Meters: a 4G turns fast at 1500 m and slowly at 1852 m
 const LONGEST_FAST_RANGE: u32 = 1500;
 
+// Turns a minute seen on a HALO20+, roughly
+/// By scan speed: Off, Medium, Medium Plus (not offered), High
+const HALO_RPM: [f64; 4] = [22.0, 33.0, 33.0, 46.0];
+/// Meters: from 24 nm up it turns slowly whatever the scan speed
+const HALO_SLOW_RANGE: u32 = 44_448;
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum AntennaKind {
     Generic,
     Gen4,
+    Halo,
 }
 
 /// What a transmitting range asks of the antenna
@@ -52,6 +59,18 @@ impl Antenna {
     pub(super) fn rpm(&self) -> f64 {
         if self.kind == AntennaKind::Generic {
             return GENERIC_RPM;
+        }
+        if self.kind == AntennaKind::Halo {
+            // Two ranges at two speeds turned at about the faster one
+            return self
+                .ranges
+                .iter()
+                .flatten()
+                .map(|t| match t.range {
+                    r if r >= HALO_SLOW_RANGE => HALO_RPM[0],
+                    _ => HALO_RPM[t.scan_speed.min(HALO_RPM.len() - 1)],
+                })
+                .fold(0.0, f64::max);
         }
         let mut transmitting = self.ranges.iter().flatten();
         match (transmitting.next(), transmitting.next()) {
@@ -121,6 +140,18 @@ mod tests {
         assert_eq!(rpm(turning(463, 2), turning(463, 2)), 23.8);
         assert_eq!(rpm(turning(926, 1), turning(1852, 1)), 20.8);
         assert_eq!(rpm(None, None), 0.0);
+    }
+
+    #[test]
+    fn a_halo_turns_at_the_faster_of_its_ranges() {
+        let now = Instant::now();
+        let mut antenna = Antenna::new(AntennaKind::Halo, now);
+        antenna.set(0, turning(926, 3), now);
+        antenna.set(1, turning(926, 0), now);
+        assert_eq!(antenna.rpm(), 46.0);
+
+        antenna.set(0, turning(66_672, 3), now);
+        assert_eq!(antenna.rpm(), 22.0);
     }
 
     #[test]

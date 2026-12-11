@@ -9,21 +9,34 @@ use crate::Cli;
 use crate::brand::navico::{self, Model};
 use crate::radar::RadarInfo;
 use crate::radar::range::Ranges;
-use crate::radar::settings::{ControlId, SharedControls};
+use crate::radar::settings::{
+    ControlId, HAS_AUTO_NOT_ADJUSTABLE, SharedControls, new_auto, new_list,
+};
 use crate::stream::SignalKDelta;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum EmulatedModel {
     /// Navico Broadband 4G
     Gen4,
+    /// Navico HALO20+
+    Halo20Plus,
 }
 
 impl EmulatedModel {
-    pub(super) fn from_args(args: &Cli) -> Option<Self> {
-        match args.emulator_model.as_deref() {
-            Some("4G") => Some(Self::Gen4),
-            _ => None,
+    /// The models asked for, each once, in the order given
+    pub(super) fn from_args(args: &Cli) -> Vec<Self> {
+        let mut models = Vec::new();
+        for name in &args.emulator_model {
+            let model = match name.as_str() {
+                "4G" => Self::Gen4,
+                "HALO20+" => Self::Halo20Plus,
+                _ => continue,
+            };
+            if !models.contains(&model) {
+                models.push(model);
+            }
         }
+        models
     }
 
     /// A serial number of its own, so that settings saved for one model are
@@ -31,6 +44,7 @@ impl EmulatedModel {
     pub(super) fn serial_no(self) -> &'static str {
         match self {
             Self::Gen4 => "EMU00004",
+            Self::Halo20Plus => "EMU00020",
         }
     }
 
@@ -40,7 +54,7 @@ impl EmulatedModel {
         match self {
             // The ranges a plotter asks a 4G for: metres up to 100 m,
             // nautical miles from 1/8
-            Self::Gen4 => {
+            Self::Gen4 | Self::Halo20Plus => {
                 let mut ranges = Ranges::new_by_distance(&[
                     50, 75, 100, 231, 463, 926, 1389, 1852, 2778, 3704, 5556, 7408, 11_112, 14_816,
                     22_224, 29_632, 44_448, 66_672,
@@ -55,19 +69,21 @@ impl EmulatedModel {
     /// The names of the ranges the radar shows as: two radars, on one antenna
     pub(super) fn dual_ranges(self) -> &'static [&'static str] {
         match self {
-            Self::Gen4 => &["A", "B"],
+            Self::Gen4 | Self::Halo20Plus => &["A", "B"],
         }
     }
 
     pub(super) fn antenna(self) -> AntennaKind {
         match self {
             Self::Gen4 => AntennaKind::Gen4,
+            Self::Halo20Plus => AntennaKind::Halo,
         }
     }
 
     fn navico(self) -> Model {
         match self {
             Self::Gen4 => Model::Gen4,
+            Self::Halo20Plus => Model::Halo20Plus,
         }
     }
 
@@ -97,6 +113,26 @@ impl EmulatedModel {
         info.controls
             .set_wire_range(&ControlId::Range, 0., 1.)
             .expect("Range is mandatory");
+        match self {
+            // The plotter has a sea state for a 4G too
+            Self::Gen4 => info.controls.add(new_list(
+                ControlId::SeaState,
+                &["Calm", "Moderate", "Rough"],
+            )),
+            // What a plotter offers on a HALO20+, which is less than the
+            // radar's protocol knows
+            Self::Halo20Plus => {
+                // the emulated receiver takes sea control as the 4G's
+                info.controls.add(
+                    new_auto(ControlId::Sea, 0., 100., HAS_AUTO_NOT_ADJUSTABLE)
+                        .wire_scale_factor(2.55, false),
+                );
+                info.controls
+                    .set_requestable_values(&ControlId::Mode, vec![0, 1, 2, 4, 5]);
+                info.controls
+                    .set_requestable_values(&ControlId::ScanSpeed, vec![0, 1, 3]);
+            }
+        }
     }
 }
 
@@ -108,7 +144,7 @@ mod tests {
 
     fn four_g() -> RadarInfo {
         let args = Cli::parse_from(["mayara-server", "--emulator", "--emulator-model", "4G"]);
-        let model = EmulatedModel::from_args(&args).unwrap();
+        let model = EmulatedModel::from_args(&args)[0];
         let mut info =
             crate::radar::ui_strings::radar_info(crate::Brand::Emulator, &args, |id, tx| {
                 model.controls(id, tx, &args)
@@ -121,7 +157,7 @@ mod tests {
     fn without_the_option_there_is_no_model() {
         let args = Cli::parse_from(["mayara-server", "--emulator"]);
 
-        assert_eq!(EmulatedModel::from_args(&args), None);
+        assert_eq!(EmulatedModel::from_args(&args), vec![]);
     }
 
     #[test]
@@ -137,14 +173,53 @@ mod tests {
         ] {
             assert!(controls.contains_key(&id), "{id:?} is missing");
         }
+        for id in [ControlId::Doppler, ControlId::Mode, ControlId::AccentLight] {
+            assert!(!controls.contains_key(&id), "{id:?} is a HALO's");
+        }
+    }
+
+    #[test]
+    fn a_halo20_plus_offers_what_a_plotter_shows_for_it() {
+        let args = Cli::parse_from(["mayara-server", "--emulator", "--emulator-model", "HALO20+"]);
+        let model = EmulatedModel::from_args(&args)[0];
+        let mut info =
+            crate::radar::ui_strings::radar_info(crate::Brand::Emulator, &args, |id, tx| {
+                model.controls(id, tx, &args)
+            });
+        model.complete(&mut info);
+        let controls = info.controls;
+
+        assert_eq!(controls.model_name().as_deref(), Some("HALO20+"));
         for id in [
-            ControlId::Doppler,
             ControlId::Mode,
             ControlId::SeaState,
             ControlId::AccentLight,
+            ControlId::NoTransmitSector1,
+            ControlId::NoTransmitSector4,
         ] {
-            assert!(!controls.contains_key(&id), "{id:?} is a HALO's");
+            assert!(controls.contains_key(&id), "{id:?} is missing");
         }
+        let offered = |id| {
+            let control = controls.get(&id).unwrap();
+            serde_json::to_value(control.item()).unwrap()["validValues"].clone()
+        };
+        assert_eq!(offered(ControlId::Mode), serde_json::json!([0, 1, 2, 4, 5]));
+        assert_eq!(offered(ControlId::ScanSpeed), serde_json::json!([0, 1, 3]));
+    }
+
+    #[test]
+    fn both_models_run_side_by_side() {
+        let args = Cli::parse_from([
+            "mayara-server",
+            "--emulator",
+            "--emulator-model",
+            "4G,HALO20+",
+        ]);
+
+        assert_eq!(
+            EmulatedModel::from_args(&args),
+            vec![EmulatedModel::Gen4, EmulatedModel::Halo20Plus]
+        );
     }
 
     /// Off is offered, and the radar can still report that it is starting.

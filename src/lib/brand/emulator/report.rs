@@ -11,7 +11,7 @@ use super::coast_echo::{COAST_FRAY, CoastEcho, widen_by_beam};
 use super::command::Command;
 use super::land::{Coast, LAND_DEPTH};
 use super::marks;
-use super::processing::{EXPANSION_BEAMS, Processing, SIDE_LOBE_BEAMS};
+use super::processing::{EXPANSION_BEAMS, Processing, SIDE_LOBE_BEAMS, halo_preset};
 use super::receiver::Receiver;
 use super::spin_up::SpinUp;
 use super::stay_on::StayOn;
@@ -42,6 +42,9 @@ const CM_PER_M: f64 = 100.0;
 
 // Conversion constants
 const DEG_TO_RAD: f64 = PI / 180.0;
+
+/// The mode a HALO20+ starts in
+const HALO_HARBOR: i32 = 1;
 
 /// Half the antenna's horizontal beam width, in radians. An echo spreads
 /// over that much of the picture to either side, as on a real radar, so a
@@ -94,6 +97,8 @@ pub(crate) struct EmulatorReportReceiver {
     rain_has_auto: bool,
     /// Whether the picture settings beyond gain, sea and rain act
     processes: bool,
+    /// A HALO, with its modes and no-transmit sectors
+    halo: bool,
     last_update: Instant,
     rotation_count: u32,
 }
@@ -116,22 +121,15 @@ impl EmulatorReportReceiver {
             receiver.set_rain(Some(0.), Some(false));
         }
 
-        // A 4G shows no speckle with its sea control on auto
-        if info
-            .controls
-            .model_name()
-            .as_deref()
-            .is_some_and(|m| m.contains("4G"))
-        {
+        let name = info.controls.model_name().unwrap_or_default();
+        let halo = name.starts_with("HALO");
+        let model = halo || name.contains("4G");
+        // A 4G and a HALO show no speckle with their sea control on auto
+        if model {
             receiver.set_clean_auto();
         }
-
-        // A 4G acts on the other picture settings too
-        let processes = info
-            .controls
-            .model_name()
-            .as_deref()
-            .is_some_and(|m| m.contains("4G"));
+        // And they act on the other picture settings too
+        let processes = model;
 
         // Create command sender
         let command_sender = Some(Command::new(info.clone(), channel.twin.clone()));
@@ -193,6 +191,7 @@ impl EmulatorReportReceiver {
             receiver,
             rain_has_auto,
             processes,
+            halo,
             last_update: Instant::now(),
             rotation_count: 0,
         }
@@ -218,8 +217,21 @@ impl EmulatorReportReceiver {
             );
         }
         self.report_receiver();
+        // The antenna is mounted straight ahead until a client says otherwise
+        if self
+            .common
+            .info
+            .controls
+            .contains_key(&ControlId::BearingAlignment)
+        {
+            self.common.set_value(&ControlId::BearingAlignment, 0.0);
+        }
         if self.processes {
             self.report_processing();
+            self.report_sea_state(0);
+        }
+        if self.halo {
+            self.set_mode(HALO_HARBOR);
         }
 
         let mut spoke_interval = interval(SPOKE_TICK);
@@ -331,7 +343,11 @@ impl EmulatorReportReceiver {
                 .set_value(&ControlId::Power, Power::Transmit as i32 as f64);
             return;
         }
-        self.spin_up.start(now);
+        if self.halo {
+            self.spin_up.start_halo(now);
+        } else {
+            self.spin_up.start(now);
+        }
         if self.spin_up.is_preparing() {
             self.common
                 .set_value(&ControlId::Power, Power::Preparing as i32 as f64);
@@ -428,11 +444,19 @@ impl EmulatorReportReceiver {
                 }
             }
             _ => {
+                let (id, value) = (cv.id, cv.as_f64().ok());
                 // Forward other control updates to command sender
                 let _ = self
                     .common
                     .process_control_update(control_update, &mut self.command_sender)
                     .await;
+                match (id, value) {
+                    (ControlId::Mode, Some(mode)) if self.halo => self.set_mode(mode as i32),
+                    (ControlId::SeaState, Some(state)) => {
+                        self.receiver.set_sea_state(state as usize)
+                    }
+                    _ => {}
+                }
             }
         }
     }
@@ -717,6 +741,10 @@ impl EmulatorReportReceiver {
             .processes
             .then(|| Processing::read(&self.common.info.controls));
 
+        if self.blanked(spoke_angle) {
+            return vec![0; EMULATOR_SPOKE_LEN];
+        }
+
         Sweep {
             processing,
             world: &self.world,
@@ -748,6 +776,51 @@ impl EmulatorReportReceiver {
         }
         self.common
             .set_value_auto(&ControlId::SideLobeSuppression, 255.0, 1);
+    }
+
+    fn report_sea_state(&mut self, state: u8) {
+        self.receiver.set_sea_state(usize::from(state));
+        self.common
+            .set_value(&ControlId::SeaState, f64::from(state));
+    }
+
+    /// Put a HALO in `mode`: what the mode presets is set and locked
+    fn set_mode(&mut self, mode: i32) {
+        self.common.set_value(&ControlId::Mode, f64::from(mode));
+        let preset = halo_preset(mode);
+        for (id, value) in preset.into_iter().flatten() {
+            self.common.set_value(&id, f64::from(value));
+        }
+        for id in [
+            ControlId::NoiseRejection,
+            ControlId::TargetExpansion,
+            ControlId::TargetSeparation,
+            ControlId::ScanSpeed,
+        ] {
+            self.common.info.controls.set_allowed(&id, preset.is_none());
+        }
+    }
+
+    /// Whether spoke `spoke`, counted clockwise from the bow, lies in a
+    /// no-transmit sector that is on
+    fn blanked(&self, spoke: u16) -> bool {
+        if !self.halo {
+            return false;
+        }
+        let angle = f64::from(spoke) / EMULATOR_SPOKES as f64 * TAU;
+        [
+            ControlId::NoTransmitSector1,
+            ControlId::NoTransmitSector2,
+            ControlId::NoTransmitSector3,
+            ControlId::NoTransmitSector4,
+        ]
+        .iter()
+        .filter_map(|id| self.common.info.controls.get(id))
+        .filter(|c| c.enabled == Some(true))
+        .any(|c| match (c.value, c.end_value) {
+            (Some(start), Some(end)) => in_sector(angle, start, end),
+            _ => false,
+        })
     }
 
     /// Report the gain, sea and rain settings the picture is drawn with
@@ -842,6 +915,11 @@ impl Sweep<'_> {
         }
         pixels
     }
+}
+
+/// Whether `angle` lies clockwise from `start` to `end`, all in radians
+fn in_sector(angle: f64, start: f64, end: f64) -> bool {
+    (angle - start).rem_euclid(TAU) <= (end - start).rem_euclid(TAU)
 }
 
 /// The land's return where it is stronger than `echo`; a ship alongside a
@@ -1022,6 +1100,17 @@ mod tests {
 
     /// Without `--emulator-land`, or before the first refresh, no spoke
     /// passes over land, and a refresh leaves it so.
+    #[test]
+    fn a_sector_runs_clockwise_over_the_stern_or_the_bow() {
+        let deg = |d: f64| d * DEG_TO_RAD;
+
+        assert!(in_sector(deg(180.0), deg(170.0), deg(-170.0)));
+        assert!(!in_sector(deg(0.0), deg(170.0), deg(-170.0)));
+        assert!(in_sector(deg(0.0), deg(-10.0), deg(10.0)));
+        assert!(in_sector(deg(350.0), deg(-30.0), deg(10.0)));
+        assert!(!in_sector(deg(90.0), deg(-30.0), deg(10.0)));
+    }
+
     #[test]
     fn without_land_no_spoke_passes_over_any() {
         let mut view = CoastView::new(None);

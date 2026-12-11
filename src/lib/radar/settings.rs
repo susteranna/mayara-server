@@ -3986,7 +3986,7 @@ pub struct ControlDefinition {
     #[serde(skip_serializing_if = "Option::is_none")]
     step_value: Option<f64>,
     #[serde(skip)]
-    wire_scale_factor: Option<f64>,
+    pub(crate) wire_scale_factor: Option<f64>,
     #[serde(skip)]
     wire_offset: Option<f64>,
     /// The raw `(min, max)` the radar itself advertises for this control,

@@ -49,6 +49,8 @@ const SEA_CLUTTER_RANGE: f64 = 500.0;
 const SEA_CONTROL_AT_BOAT: f64 = 24.0;
 /// What sea control auto settles on: enough to clear most of the clutter
 const AUTO_SEA: f64 = 45.0;
+/// Sea control auto by sea state: calm, moderate, rough (not measured)
+const AUTO_SEA_BY_STATE: [f64; 3] = [30.0, AUTO_SEA, 65.0];
 /// The emulated sea: a light chop, so turning sea control down shows
 /// clutter to clear, while auto sea leaves the water by the boat clean
 const SEA_STATE: f64 = 0.35;
@@ -73,6 +75,8 @@ pub(crate) struct Receiver {
     sea_state: f64,
     /// A radar whose auto sea leaves no speckle at all, as a 4G's does
     clean_auto: bool,
+    /// What sea control auto settles on, which the sea state moves
+    auto_sea: f64,
 }
 
 impl Default for Receiver {
@@ -86,6 +90,7 @@ impl Default for Receiver {
             rain_auto: true,
             sea_state: SEA_STATE,
             clean_auto: false,
+            auto_sea: AUTO_SEA,
         }
     }
 }
@@ -103,6 +108,11 @@ impl Receiver {
     /// Show no sea clutter while sea control is on auto
     pub(crate) fn set_clean_auto(&mut self) {
         self.clean_auto = true;
+    }
+
+    /// The sea state chosen: 0 calm, 1 moderate, 2 rough
+    pub(crate) fn set_sea_state(&mut self, state: usize) {
+        self.auto_sea = AUTO_SEA_BY_STATE[state.min(AUTO_SEA_BY_STATE.len() - 1)];
     }
 
     /// A gain update: a value or auto flag the update leaves out stays as it was
@@ -161,7 +171,11 @@ impl Receiver {
     }
 
     fn sea_level(&self) -> f64 {
-        if self.sea_auto { AUTO_SEA } else { self.sea }
+        if self.sea_auto {
+            self.auto_sea
+        } else {
+            self.sea
+        }
     }
 
     /// The share of empty pixels the receiver's own noise lights

@@ -38,6 +38,25 @@ pub(super) const EXPANSION_BEAMS: f64 = 2.5;
 const LOCAL_SEED: u64 = 0xc1a7_0010;
 const NOISE_SEED: u64 = 0xc1a7_0011;
 
+/// What a HALO's mode sets: noise rejection, target expansion, target
+/// separation and scan speed, as a HALO20+ reports them. Custom (0) sets
+/// nothing. No mode sets or locks interference rejection.
+pub(super) fn halo_preset(mode: i32) -> Option<[(ControlId, u8); 4]> {
+    let [noise, expansion, separation, scan] = match mode {
+        1 => [2, 1, 2, 3], // Harbor
+        2 => [3, 2, 1, 1], // Offshore
+        4 => [2, 0, 0, 0], // Weather
+        5 => [3, 0, 0, 0], // Bird
+        _ => return None,
+    };
+    Some([
+        (ControlId::NoiseRejection, noise),
+        (ControlId::TargetExpansion, expansion),
+        (ControlId::TargetSeparation, separation),
+        (ControlId::ScanSpeed, scan),
+    ])
+}
+
 /// The settings of one range, in the steps its controls offer
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Processing {
