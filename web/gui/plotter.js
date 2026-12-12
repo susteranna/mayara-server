@@ -399,6 +399,16 @@ function level(it, id) {
   return control.auto ? "AUTO" : String(Math.round(control.value ?? 0));
 }
 
+/* The page is laid out once, for this much room, and scaled as a whole to the window: header, menu and picture keep
+   their proportions and all of it is always inside the window */
+const DESIGN_WIDTH = 1120;
+const DESIGN_HEIGHT = 880;
+
+function fit() {
+  const scale = Math.min(innerWidth / DESIGN_WIDTH, innerHeight / DESIGN_HEIGHT) || 1;
+  Object.assign(document.body.style, { zoom: scale, width: `${innerWidth / scale}px`, height: `${innerHeight / scale}px` });
+}
+
 /* Each radar picture is a square, as large as the room beside the menu or the data bar allows */
 function size() {
   const room = $("panes");
@@ -431,9 +441,28 @@ function show() {
     if (dials !== it.dialsShown) it.element.querySelector(".dials").innerHTML = it.dialsShown = dials;
     const power = value(it, "power");
     it.element.querySelector(".standby").textContent =
-      power === 2 ? "" : power === 3 ? "Radar is starting" : power === 1 ? "Radar is in Standby" : power === 0 ? "Radar is off" : "no data from the radar";
+      power === 2 ? "" : power === 3 ? "Radar is starting" : power === 1 ? "Radar is in Standby" + countdown(it) : power === 0 ? "Radar is off" : "no data from the radar";
   }
   size();
+}
+
+/* While Power Save stands by: how long until the radar transmits again */
+function countdown(it) {
+  const seconds = value(it, "timedIdleCountdown");
+  if (value(it, "timedIdle") !== 1) return "";
+  if (!(seconds > 0)) return "\nPower Save";
+  return `\nPower Save ${Math.floor(seconds / 60)}:${String(Math.round(seconds % 60)).padStart(2, "0")}`;
+}
+
+/* Power Save on the Standby menu: start it, and what it is set to */
+function powerSave(it) {
+  if (!it.definitions.timedIdle) return [it.halo ? absent("Power Save", "not offered by the radar") : null];
+  const scans = value(it, "timedIdleScans");
+  const minutes = value(it, "timedIdleStandby") / 60;
+  return [
+    item("Power Save", "", () => set(it, "timedIdle", { value: 1 })),
+    to("Power Save settings", "powerSave", scans && minutes ? `${scans} scans, ${minutes} min` : "not set"),
+  ];
 }
 
 async function poll(it) {
@@ -470,9 +499,20 @@ const NAMES = {
   targetSeparation: "Target separation", scanSpeed: "Fast scan", targetBoost: "Target boost",
   localInterferenceRejection: "Local interference rejection", bearingAlignment: "Bearing alignment",
   sideLobeSuppression: "Sidelobe suppression", accentLight: "Halo light", antennaForward: "Y-axis (forward)",
-  antennaStarboard: "X-axis (starboard)", antennaHeight: "Height",
+  antennaStarboard: "X-axis (starboard)", antennaHeight: "Height", doppler: "VelocityTrack",
 };
-const SCAN_SPEEDS = { 4: ["Off", "Medium", "Medium-High"], halo: { 0: "Off", 1: "Medium", 3: "High" } };
+const SCAN_SPEEDS = { 4: ["Off", "Medium", "Medium-High"], halo: { 0: "Off", 1: "Medium", 2: "Medium-High", 3: "High" } };
+const VELOCITY_TRACK = { 0: "Off", 1: "Normal", 2: "Approaching only" };
+const KNOT = NM / 3600;
+// HALO timed transmit, which a B&G plotter calls Power Save: its choices on a Zeus
+const SAVE_SCANS = [20, 30, 40, 50];
+const SAVE_STANDBY = [3, 5, 10, 15, 30, 60];
+// running or paused; the radar then changes between transmit and standby by itself
+const saving = (it) => value(it, "timedIdle") > 0;
+const stopSaving = async (it) => {
+  await set(it, "timedIdle", { value: 0 });
+  await set(it, "power", { value: 1 });
+};
 const POWERS = { 2: "Transmit", 3: "Starting", 1: "Standby", 0: "Off" };
 
 // the way from the main menu to the page on show
@@ -517,6 +557,7 @@ function tick(text, on, act) {
 
 function names(it, id) {
   if (id === "scanSpeed") return it.halo ? SCAN_SPEEDS.halo : SCAN_SPEEDS[4];
+  if (id === "doppler") return VELOCITY_TRACK;
   return it.definitions[id].descriptions;
 }
 
@@ -585,6 +626,14 @@ function auto(it, id, text) {
   return tick(text, on, () => set(it, id, { auto: !on }));
 }
 
+/* How far a HALO's automatic sea clutter is set below or above what it finds itself */
+function seaOffset(it) {
+  const definition = it.definitions.sea;
+  if (!definition.hasAutoAdjustable || !it.controls.sea?.auto) return [];
+  return [bar("Auto offset", definition.autoAdjustMinValue, definition.autoAdjustMaxValue, 1,
+    Math.round(it.controls.sea.autoValue ?? 0), "", (v) => set(it, "sea", { auto: true, autoValue: v }))];
+}
+
 const wrap = (a) => a - 2 * Math.PI * Math.floor((a + Math.PI) / (2 * Math.PI));
 
 /* A sector as the plotter shows it: the bearing of its middle and its width, in degrees */
@@ -631,7 +680,9 @@ const PAGES = {
     if (power !== 2 && power !== 3) {
       return [
         item("Transmit", "", () => set(it, "power", { value: 2 })),
-        it.halo ? absent("Power Save", "not simulated yet") : null,
+        ...(saving(it)
+          ? [item("Standby", "ends Power Save", () => stopSaving(it), { className: "stop" })]
+          : powerSave(it)),
         to("Sources", "sources", it.name),
         power === 1 ? item("Power off", "", () => set(it, "power", { value: 0 }), { className: "stop" }) : null,
       ];
@@ -644,9 +695,25 @@ const PAGES = {
       it.halo ? absent("Target tracking", "not recorded yet") : absent("Guard zones", "not simulated yet"),
       to("Advanced", "advanced"),
       to("More", "more"),
-      item("Standby", "", () => set(it, "power", { value: 1 }), { className: "stop" }),
+      item("Standby", saving(it) ? "ends Power Save" : "", () => (saving(it) ? stopSaving(it) : set(it, "power", { value: 1 })), {
+        className: "stop",
+      }),
     ];
   },
+  powerSave: (it) => [
+    make("h3", "Transmit (amount of scans)"),
+    ...SAVE_SCANS.map((scans) =>
+      item(String(scans), "", () => set(it, "timedIdleScans", { value: scans }), {
+        className: value(it, "timedIdleScans") === scans ? "half chosen" : "half",
+      }),
+    ),
+    make("h3", "Standby period"),
+    ...SAVE_STANDBY.map((minutes) =>
+      item(`${minutes} min`, "", () => set(it, "timedIdleStandby", { value: minutes * 60 }), {
+        className: value(it, "timedIdleStandby") === minutes * 60 ? "half chosen" : "half",
+      }),
+    ),
+  ],
   setting(it, id) {
     return names(it, id) ? options(it, id) : [slider(it, id)];
   },
@@ -659,7 +726,7 @@ const PAGES = {
       }, { className: (it.controls.sea?.auto ? it.seaMode : "Manual") === mode ? "chosen" : "" });
     return [
       slider(it, "sea"),
-      ...(it.halo ? [auto(it, "sea", "Auto sea clutter")] : ["Manual", "Harbour", "Offshore"].map(harbour)),
+      ...(it.halo ? [auto(it, "sea", "Auto sea clutter"), ...seaOffset(it)] : ["Manual", "Harbour", "Offshore"].map(harbour)),
       // the panel on the picture has no further pages: the sea state's choices are in it
       ...(onPicture && it.definitions.seaState && it.controls.seaState?.allowed !== false
         ? [make("h2", NAMES.seaState), ...options(it, "seaState")]
@@ -682,13 +749,23 @@ const PAGES = {
       it.halo ? null : setting(it, "targetBoost"),
     ];
   },
-  more: () => [
+  more: (it) => [
+    setting(it, "doppler"),
     to("Palette", "palette", PALETTES[view.palette].name),
     absent("Orientation", "Heading up"),
     item("Position", view.lookAhead ? "Look ahead" : "Centre", () => (view.lookAhead = !view.lookAhead)),
     absent("Symbology"),
     absent("Target trails"),
     absent("EBL/VRM"),
+  ],
+  doppler: (it) => [
+    ...options(it, "doppler"),
+    value(it, "doppler") ? to("Settings", "dopplerSettings") : absent("Settings", "VelocityTrack is off"),
+  ],
+  // the radar takes metres a second; a plotter shows knots
+  dopplerSettings: (it) => [
+    bar("Speed threshold", 0, 30, 0.1, Math.round((value(it, "dopplerSpeedThreshold") / KNOT) * 10) / 10 || 0, " kn",
+      (v) => set(it, "dopplerSpeedThreshold", { value: Math.round(v * KNOT * 100) / 100 })),
   ],
   palette: () =>
     PALETTES.map((palette, i) =>
@@ -756,6 +833,9 @@ const PAGES = {
 /* The name shown above an opened page; a setting's own page is named after the setting */
 const MENU_TITLES = {
   advanced: "Advanced",
+  doppler: "VelocityTrack",
+  dopplerSettings: "VelocityTrack settings",
+  powerSave: "Power Save settings",
   antenna: "Antenna setup",
   gain: "Gain",
   installation: "Installation",
@@ -808,6 +888,8 @@ function showRadar(it) {
 }
 
 async function start() {
+  fit();
+  addEventListener("resize", fit);
   const list = await api("");
   for (const id of Object.keys(list.radars || list).sort()) {
     const capabilities = await api(`/${id}/capabilities`);

@@ -26,9 +26,10 @@ main { position: relative; flex: 1; display: flex; min-height: 0; }
 .zoom { position: absolute; left: 50%; bottom: 0; transform: translateX(-50%); display: none; }
 .pane.active .zoom { display: flex; }
 .zoom button { width: 96px; height: 48px; font-size: 30px; border-left: 1px solid #222; }
-.standby { position: absolute; left: 0; right: 0; top: 45%; text-align: center; font-size: 30px; pointer-events: none; }
+.standby { position: absolute; left: 0; right: 0; top: 45%; text-align: center; font-size: 30px; white-space: pre-line; pointer-events: none; }
 #menu { width: 280px; flex: none; min-height: 0; background: #101418; overflow-y: auto; }
-#menu[hidden] { display: none; }
+/* the menu's room is kept while it is closed: the picture keeps its size and place */
+#menu[hidden] { display: block; visibility: hidden; }
 #menu:not([hidden]) ~ * { display: none; }
 :is(#menu, .quick) button { display: block; width: 100%; min-height: 52px; padding: 6px 14px; text-align: right; font-size: 19px; background: none; border-bottom: 1px solid #444; }
 :is(#menu, .quick) button:disabled { color: #666; cursor: default; }
@@ -45,6 +46,8 @@ main { position: relative; flex: 1; display: flex; min-height: 0; }
 :is(#menu, .quick) button.tick.on::after { background: #8ab000; border-color: #8ab000; }
 :is(#menu, .quick) button.stop { background: #b42318; }
 #menu button.back { background-color: #232b31; }
+/* many short choices stand two in a row, so the page fits without scrolling */
+#menu button.half { display: inline-block; width: calc(50% - 12px); margin: 0 0 9px 8px; text-align: center; }
 /* Raised 3D on the menu only: keys stand up and go down when pressed; the menu's name is pressed in, so it is no key */
 #menu { padding: 4px 0; }
 #menu .head { display: flex; margin: 4px 8px 12px; }
