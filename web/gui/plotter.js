@@ -719,11 +719,36 @@ const PAGES = {
   },
 };
 
+/* The name shown above an opened page; a setting's own page is named after the setting */
+const MENU_TITLES = {
+  advanced: "Advanced",
+  antenna: "Antenna setup",
+  gain: "Gain",
+  installation: "Installation",
+  more: "More",
+  palette: "Palette",
+  sea: "Sea clutter",
+  sectors: "Sector blanking",
+  settings: "Settings",
+  sidelobe: "Sidelobe suppression",
+  sources: "Radar source",
+  status: "Radar status",
+};
+
+function menuTitle(it, page, id) {
+  if (page === "setting") return it.definitions[id].name;
+  if (page === "sector") return `Sector ${SECTORS.indexOf(id) + 1}`;
+  return MENU_TITLES[page];
+}
+
 function menu() {
   const it = panes[active];
   const [page, id] = (path[path.length - 1] || "main").split(":");
   const items = PAGES[page](it, id).filter(Boolean);
-  if (path.length) items.unshift(item("Back", "", () => path.pop(), { className: "back" }));
+  if (path.length) {
+    const back = item("Back", "", () => path.pop(), { className: "back" });
+    items.unshift(back, make("h2", menuTitle(it, page, id)));
+  }
   const scrolled = $("menu").dataset.page === path.join() ? $("menu").scrollTop : 0;
   $("menu").dataset.page = path.join();
   $("menu").replaceChildren(...items);
