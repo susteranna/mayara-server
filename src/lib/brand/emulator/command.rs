@@ -24,7 +24,10 @@ impl Command {
 }
 
 /// Settings of the antenna itself, which both ranges of a radar share
-const OF_THE_ANTENNA: [ControlId; 9] = [
+const OF_THE_ANTENNA: [ControlId; 12] = [
+    ControlId::TimedIdle,
+    ControlId::TimedIdleScans,
+    ControlId::TimedIdleStandby,
     ControlId::AntennaForward,
     ControlId::AntennaStarboard,
     ControlId::AntennaHeight,

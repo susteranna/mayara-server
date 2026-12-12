@@ -174,6 +174,29 @@ fn timed_state(controls: &SharedControls) -> u8 {
         .unwrap_or(0.) as u8
 }
 
+/// The frames of a timed transmit request. Switching it off goes with a standby, as a Zeus3 does it.
+fn timed_frames(id: ControlId, value: f64, controls: &SharedControls) -> Vec<ControlCommand> {
+    match id {
+        ControlId::TimedIdleScans => vec![timed_settings(
+            value,
+            timed_value(controls, ControlId::TimedIdleStandby, TIMED_STANDBY),
+        )],
+        ControlId::TimedIdleStandby => vec![timed_settings(
+            timed_value(controls, ControlId::TimedIdleScans, TIMED_SCANS),
+            value,
+        )],
+        _ => match value as u8 {
+            0 => vec![
+                ControlCommand::PowerOn { on: 1 },
+                ControlCommand::Transmit { transmit: 0 },
+                TIMED_OFF,
+            ],
+            2 => vec![TIMED_PAUSE],
+            _ => vec![TIMED_RUN],
+        },
+    }
+}
+
 fn timed_settings(scans: f64, standby_seconds: f64) -> ControlCommand {
     ControlCommand::TimedSettings {
         scans: scans as u32,
@@ -572,46 +595,17 @@ impl CommandSender for Command {
             ControlId::AccentLight => {
                 cmd = ControlCommand::AccentLight { level: value as u8 }.to_bytes()?;
             }
-            ControlId::TimedIdleScans => {
-                cmd = timed_settings(
-                    value,
-                    timed_value(controls, ControlId::TimedIdleStandby, TIMED_STANDBY),
-                )
-                .to_bytes()?;
-            }
-            ControlId::TimedIdleStandby => {
-                cmd = timed_settings(
-                    timed_value(controls, ControlId::TimedIdleScans, TIMED_SCANS),
-                    value,
-                )
-                .to_bytes()?;
-            }
-            ControlId::TimedIdle => {
-                cmd = match value as u8 {
-                    0 => {
-                        self.send(&ControlCommand::PowerOn { on: 1 }.to_bytes()?)
-                            .await?;
-                        self.send(&ControlCommand::Transmit { transmit: 0 }.to_bytes()?)
-                            .await?;
-                        TIMED_OFF.to_bytes()?
-                    }
-                    2 => TIMED_PAUSE.to_bytes()?,
-                    _ => {
-                        // from standby with the settings, unless it only resumes after a pause
-                        if timed_state(controls) != 2 {
-                            let settings = timed_settings(
-                                timed_value(controls, ControlId::TimedIdleScans, TIMED_SCANS),
-                                timed_value(controls, ControlId::TimedIdleStandby, TIMED_STANDBY),
-                            );
-                            self.send(&ControlCommand::PowerOn { on: 1 }.to_bytes()?)
-                                .await?;
-                            self.send(&ControlCommand::Transmit { transmit: 0 }.to_bytes()?)
-                                .await?;
-                            self.send(&settings.to_bytes()?).await?;
-                        }
-                        TIMED_RUN.to_bytes()?
-                    }
-                };
+            // as a Zeus3: one settings frame, and a start, pause or resume is one frame on its own
+            ControlId::TimedIdleScans | ControlId::TimedIdleStandby | ControlId::TimedIdle => {
+                let mut frames = timed_frames(cv.id, value, controls);
+                cmd = frames.pop().unwrap_or(TIMED_OFF).to_bytes()?;
+                for frame in frames {
+                    self.send(&frame.to_bytes()?).await?;
+                }
+                // the next setting is sent together with this one, before the radar has reported it
+                if cv.id != ControlId::TimedIdle {
+                    let _ = controls.set_value(&cv.id, value.into());
+                }
             }
             // RangeUnits is a client-side display preference on Navico:
             // the radar always reports distances in meters and the unit
@@ -641,7 +635,8 @@ impl CommandSender for Command {
 #[cfg(test)]
 mod tests {
     use super::{Command, ControlCommand, GainCommand, InstallCommand};
-    use super::{TIMED_OFF, TIMED_PAUSE, TIMED_RUN, timed_settings};
+    use super::{TIMED_OFF, TIMED_PAUSE, TIMED_RUN, timed_frames, timed_settings};
+    use crate::radar::settings::ControlId;
     use deku::DekuContainerWrite;
 
     fn encoded(frames: &[ControlCommand]) -> Vec<Vec<u8>> {
@@ -714,6 +709,54 @@ mod tests {
         assert_eq!(bytes(TIMED_RUN), [0xb3, 0xc1, 0x01, 0x02]);
         assert_eq!(bytes(TIMED_PAUSE), [0xb3, 0xc1, 0x02, 0x02]);
         assert_eq!(bytes(TIMED_OFF), [0xb3, 0xc1, 0x00, 0x01]);
+    }
+
+    fn halo_controls() -> crate::radar::settings::SharedControls {
+        use clap::Parser;
+        let args = crate::Cli::parse_from(["mayara-server"]);
+        let info = crate::radar::ui_strings::radar_info(crate::Brand::Navico, &args, |id, tx| {
+            crate::brand::navico::settings::new(id, tx, &args, None)
+        });
+        let mut controls = info.controls.clone();
+        crate::brand::navico::settings::update_when_model_known(
+            &mut controls,
+            crate::brand::navico::Model::Halo20Plus,
+            &info,
+        );
+        controls
+    }
+
+    #[test]
+    fn timed_transmit_is_asked_as_a_zeus3_was_recorded_asking_it() {
+        // a HALO20+'s Power Save from a Zeus3, 2026-12-11: start, menu opened (pause), menu closed (resume) and Set
+        let controls = halo_controls();
+        let sent = |id, value| {
+            timed_frames(id, value, &controls)
+                .iter()
+                .map(|f| f.to_bytes().unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            sent(ControlId::TimedIdle, 1.),
+            [vec![0xb3, 0xc1, 0x01, 0x02]]
+        );
+        assert_eq!(
+            sent(ControlId::TimedIdle, 2.),
+            [vec![0xb3, 0xc1, 0x02, 0x02]]
+        );
+        assert_eq!(
+            sent(ControlId::TimedIdle, 0.),
+            [
+                vec![0x00, 0xc1, 0x01],
+                vec![0x01, 0xc1, 0x00],
+                vec![0xb3, 0xc1, 0x00, 0x01]
+            ]
+        );
+        // 20 scans, and 180 s as long as the radar has not said otherwise
+        assert_eq!(
+            sent(ControlId::TimedIdleScans, 20.),
+            [vec![0xb0, 0xc1, 0x14, 0, 0, 0, 0xb4, 0, 0, 0]]
+        );
     }
 
     #[test]

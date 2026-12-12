@@ -101,6 +101,8 @@ pub(crate) struct EmulatorReportReceiver {
     halo: bool,
     last_update: Instant,
     rotation_count: u32,
+    /// Timed transmit runs or is paused
+    saving: bool,
 }
 
 impl EmulatorReportReceiver {
@@ -194,6 +196,7 @@ impl EmulatorReportReceiver {
             halo,
             last_update: Instant::now(),
             rotation_count: 0,
+            saving: false,
         }
     }
 
@@ -215,6 +218,17 @@ impl EmulatorReportReceiver {
                 &ControlId::DopplerSpeedThreshold,
                 self.doppler_threshold * CM_PER_M,
             );
+        }
+        if self
+            .common
+            .info
+            .controls
+            .contains_key(&ControlId::TimedIdle)
+        {
+            self.common.set_value(&ControlId::TimedIdle, 0.);
+            self.common.set_value(&ControlId::TimedIdleScans, 20.);
+            self.common.set_value(&ControlId::TimedIdleStandby, 180.);
+            self.common.set_value(&ControlId::TimedIdleCountdown, 0.);
         }
         self.report_receiver();
         // The antenna is mounted straight ahead until a client says otherwise
@@ -261,7 +275,9 @@ impl EmulatorReportReceiver {
                         self.common
                             .set_value(&ControlId::Power, Power::Transmit as i32 as f64);
                     }
-                    if self.stay_on.lapsed(
+                    self.run_timed_transmit(now);
+                    // in timed transmit the radar holds itself
+                    if !self.saving && self.stay_on.lapsed(
                         self.spin_up.is_transmitting(),
                         self.common.info.stand_down(),
                         now,
@@ -329,6 +345,57 @@ impl EmulatorReportReceiver {
         rotation_ended
     }
 
+    fn timed_value(&self, id: ControlId) -> f64 {
+        self.common
+            .info
+            .controls
+            .get(&id)
+            .and_then(|c| c.value)
+            .unwrap_or_default()
+    }
+
+    /// Timed transmit, as the radar runs it by itself
+    fn run_timed_transmit(&mut self, now: Instant) {
+        let asked = self.timed_value(ControlId::TimedIdle) as u8;
+        if asked == 0 && !self.saving {
+            return;
+        }
+        let scans = self.timed_value(ControlId::TimedIdleScans);
+        let standby = Duration::from_secs_f64(self.timed_value(ControlId::TimedIdleStandby));
+        let cycle = self
+            .channel
+            .antenna
+            .lock()
+            .unwrap()
+            .timed_transmit(asked, scans, standby, now);
+        self.saving = cycle.is_some();
+        let (transmit, count) = cycle.unwrap_or((false, 0));
+        self.common
+            .set_value(&ControlId::TimedIdleCountdown, count as f64);
+        if transmit && self.spin_up == SpinUp::Standby {
+            self.start_transmission();
+        } else if !transmit && self.spin_up != SpinUp::Standby {
+            self.stop_transmission(Power::Standby);
+        }
+    }
+
+    /// A power request from a client ends timed transmit, as on the radar
+    fn end_timed_transmit(&mut self) {
+        if self.timed_value(ControlId::TimedIdle) == 0. {
+            return;
+        }
+        self.common.set_value(&ControlId::TimedIdle, 0.);
+        if let Some(twin) = &self.channel.twin {
+            let _ = twin.set_value(&ControlId::TimedIdle, 0.0.into());
+        }
+        self.channel
+            .antenna
+            .lock()
+            .unwrap()
+            .timed_transmit(0, 0., Duration::ZERO, Instant::now());
+        self.saving = false;
+    }
+
     fn start_transmission(&mut self) {
         let now = Instant::now();
         let joins = self
@@ -365,6 +432,7 @@ impl EmulatorReportReceiver {
 
         match cv.id {
             ControlId::Power => {
+                self.end_timed_transmit();
                 if let Some(ref value) = cv.value {
                     match Power::from_value(value) {
                         Ok(Power::Transmit) => {

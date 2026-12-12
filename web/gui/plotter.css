@@ -46,8 +46,6 @@ main { position: relative; flex: 1; display: flex; min-height: 0; }
 :is(#menu, .quick) button.tick.on::after { background: #8ab000; border-color: #8ab000; }
 :is(#menu, .quick) button.stop { background: #b42318; }
 #menu button.back { background-color: #232b31; }
-/* many short choices stand two in a row, so the page fits without scrolling */
-#menu button.half { display: inline-block; width: calc(50% - 12px); margin: 0 0 9px 8px; text-align: center; }
 /* Raised 3D on the menu only: keys stand up and go down when pressed; the menu's name is pressed in, so it is no key */
 #menu { padding: 4px 0; }
 #menu .head { display: flex; margin: 4px 8px 12px; }
@@ -62,3 +60,19 @@ main { position: relative; flex: 1; display: flex; min-height: 0; }
 #menu .slider { margin: 0 8px 9px; padding-bottom: 4px; border: 0; border-radius: 8px;
   background-image: linear-gradient(rgba(255, 255, 255, 0.035), rgba(0, 0, 0, 0.12)); background-color: #1a2127;
   box-shadow: 0 6px 14px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.06); }
+/* Power Save: the clock in the top bar, the frozen grey picture, the timer beside the gain, and its settings window */
+#saving { margin-right: 8px; }
+#saving[hidden] { display: none; }
+.pane canvas.frozen { filter: grayscale(1) brightness(1.5); }
+.timer { position: absolute; right: 92px; top: 6px; display: flex; align-items: center; font-size: 22px; pointer-events: none;
+  transform: scale(var(--k, 1)); transform-origin: top right; }
+.timer span { margin-right: 10px; }
+.window { position: fixed; left: 0; top: 0; right: 0; bottom: 0; display: flex; justify-content: center; align-items: center; z-index: 5; }
+.window .box { width: 520px; background: #000; border: 1px solid #555; font-size: 20px; }
+.window .head { display: flex; justify-content: space-between; align-items: center; background: #1a2127; padding-left: 16px; }
+.window h2 { font-size: 19px; font-weight: 400; text-transform: uppercase; }
+.window .head button { width: 56px; height: 48px; font-size: 30px; background: none; }
+.window p, .window label { display: block; padding: 12px 16px 0; }
+.window select { display: block; width: calc(100% - 32px); height: 48px; margin: 6px 16px 0; font: inherit; color: #fff; background: #000; border: 1px solid #666; }
+.window .keys { display: flex; margin-top: 16px; }
+.window .keys button { flex: 1; height: 56px; border-right: 1px solid #222; }

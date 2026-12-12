@@ -1,6 +1,7 @@
 //! The antenna, which the two ranges of a dual-range radar share: it turns at
 //! one speed, and both pictures are drawn where it points.
 
+use std::time::Duration;
 use tokio::time::Instant;
 
 use super::EMULATOR_SPOKES;
@@ -44,6 +45,24 @@ pub(super) struct Antenna {
     /// Where it points, in spokes since it started, never wrapped
     position: f64,
     at: Instant,
+    /// Timed transmit is the antenna's: both ranges go together
+    timed: Option<Timed>,
+}
+
+/// Where a timed transmit cycle is, as a HALO20+ was recorded doing it
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Timed {
+    /// Transmitting its number of scans, counted from where the antenna first turned
+    Scanning {
+        from: Option<f64>,
+    },
+    Resting {
+        until: Instant,
+    },
+    /// Held by an open radar menu: transmitting, the count stands still
+    Paused {
+        count: u32,
+    },
 }
 
 impl Antenna {
@@ -53,6 +72,7 @@ impl Antenna {
             ranges: [None; 2],
             position: 0.0,
             at: now,
+            timed: None,
         }
     }
 
@@ -84,6 +104,54 @@ impl Antenna {
             (Some(_), Some(_)) => GEN4_DUAL_RPM,
             (Some(a), None) => GEN4_SINGLE_RPM[a.scan_speed.min(GEN4_SINGLE_RPM.len() - 1)],
         }
+    }
+
+    /// Carry the timed transmit cycle on. `asked` is what was last asked: 0 off, 1 run, 2 pause. Returns whether to
+    /// transmit now and the count the radar reports (scans left, plus one; seconds in standby), or `None` when off.
+    pub(super) fn timed_transmit(
+        &mut self,
+        asked: u8,
+        scans: f64,
+        standby: Duration,
+        now: Instant,
+    ) -> Option<(bool, u32)> {
+        let position = self.position(now);
+        let turning = self.rpm() > 0.0;
+        let whole = scans as u32 + 1;
+        let left = |from: Option<f64>| {
+            let turned = from.map_or(0.0, |from| (position - from) / EMULATOR_SPOKES as f64);
+            whole.saturating_sub(turned.max(0.0) as u32)
+        };
+        let next = match (asked, self.timed) {
+            (0, _) => None,
+            (2, Some(Timed::Paused { count })) => Some(Timed::Paused { count }),
+            (2, Some(Timed::Scanning { from })) => Some(Timed::Paused { count: left(from) }),
+            (2, Some(Timed::Resting { until })) => Some(Timed::Paused {
+                count: until.saturating_duration_since(now).as_secs_f64().ceil() as u32,
+            }),
+            (2, None) => None,
+            // a start, or a resume, which begins the transmit part again
+            (_, None | Some(Timed::Paused { .. })) => Some(Timed::Scanning { from: None }),
+            (_, Some(Timed::Scanning { from: None })) => Some(Timed::Scanning {
+                from: turning.then_some(position),
+            }),
+            (_, Some(Timed::Scanning { from })) if left(from) <= 1 => Some(Timed::Resting {
+                until: now + standby,
+            }),
+            (_, Some(Timed::Resting { until })) if now >= until => {
+                Some(Timed::Scanning { from: None })
+            }
+            (_, timed) => timed,
+        };
+        self.timed = next;
+        next.map(|timed| match timed {
+            Timed::Scanning { from } => (true, left(from)),
+            Timed::Resting { until } => (
+                false,
+                until.saturating_duration_since(now).as_secs_f64().ceil() as u32,
+            ),
+            Timed::Paused { count } => (true, count),
+        })
     }
 
     /// Where it points now, in spokes since it started.
@@ -173,5 +241,35 @@ mod tests {
 
         assert!(antenna.turns_for_another(1));
         assert!(!antenna.turns_for_another(0));
+    }
+
+    /// The cycle of a HALO20+ as recorded: 20 scans and one more in the count, standby in seconds, a pause that holds
+    /// the count and a resume that starts the scans again.
+    #[test]
+    fn timed_transmit_goes_round_and_a_pause_starts_the_scans_again() {
+        let start = Instant::now();
+        let at = |seconds: f64| start + Duration::from_secs_f64(seconds);
+        let standby = Duration::from_secs(180);
+        let mut antenna = Antenna::new(AntennaKind::Halo, start);
+        let mut run = |asked, seconds| {
+            let turning = Turning {
+                range: 926,
+                scan_speed: 0,
+            };
+            antenna.set(0, Some(turning), at(seconds));
+            antenna.timed_transmit(asked, 20.0, standby, at(seconds))
+        };
+        // 22 turns a minute: 30 s is 11 turns
+        assert_eq!(run(1, 0.0), Some((true, 21)));
+        assert_eq!(run(1, 0.0), Some((true, 21)));
+        assert_eq!(run(1, 30.0), Some((true, 10)));
+        assert_eq!(run(2, 30.0), Some((true, 10)));
+        assert_eq!(run(2, 90.0), Some((true, 10)));
+        assert_eq!(run(1, 90.0), Some((true, 21)));
+        assert_eq!(run(1, 90.0), Some((true, 21)));
+        assert_eq!(run(1, 150.0), Some((false, 180)));
+        assert_eq!(run(1, 250.0), Some((false, 80)));
+        assert_eq!(run(1, 331.0), Some((true, 21)));
+        assert_eq!(run(0, 332.0), None);
     }
 }

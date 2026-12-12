@@ -266,7 +266,7 @@ function pane(id, name, type) {
   element.className = "pane";
   element.innerHTML = `<canvas class="echoes"></canvas><canvas class="scale"></canvas>
     <div class="title"><div class="name"></div><div class="range"></div><div class="mode">HU<br>RM</div></div>
-    <div class="dials"></div><div class="quick" hidden></div><div class="standby"></div>
+    <div class="dials"></div><div class="timer"></div><div class="quick" hidden></div><div class="standby"></div>
     <div class="zoom"><button type="button" data-step="-1" aria-label="Range in">−</button>
     <button type="button" data-step="1" aria-label="Range out">+</button></div>`;
   $("panes").append(element);
@@ -379,7 +379,9 @@ function frame() {
       it.drawn = key;
     }
     const transmitting = value(it, "power") === 2;
-    if (!transmitting) it.picture?.clear();
+    // in Power Save the last picture stays on the screen, grey, until the radar transmits again
+    if (!transmitting && !saving(it)) it.picture?.clear();
+    it.echoes.classList.toggle("frozen", !transmitting && saving(it));
     it.picture?.draw(x, y, pixels * ((it.spokeRange || range) / range));
   }
   requestAnimationFrame(frame);
@@ -441,28 +443,80 @@ function show() {
     if (dials !== it.dialsShown) it.element.querySelector(".dials").innerHTML = it.dialsShown = dials;
     const power = value(it, "power");
     it.element.querySelector(".standby").textContent =
-      power === 2 ? "" : power === 3 ? "Radar is starting" : power === 1 ? "Radar is in Standby" + countdown(it) : power === 0 ? "Radar is off" : "no data from the radar";
+      power === 2 ? "" : power === 3 ? "Radar is starting" : power === 1 ? "Radar is in Standby" : power === 0 ? "Radar is off" : "no data from the radar";
+    const ring = timer(it);
+    if (ring !== it.ringShown) it.element.querySelector(".timer").innerHTML = it.ringShown = ring;
   }
+  // an SVG element has no `hidden` property: the attribute itself is set
+  $("saving").toggleAttribute("hidden", !panes.some(saving));
   size();
 }
 
-/* While Power Save stands by: how long until the radar transmits again */
-function countdown(it) {
+/* While Power Save stands by: the time until the radar transmits again, and a ring that fills as it passes */
+function timer(it) {
   const seconds = value(it, "timedIdleCountdown");
-  if (value(it, "timedIdle") !== 1) return "";
-  if (!(seconds > 0)) return "\nPower Save";
-  return `\nPower Save ${Math.floor(seconds / 60)}:${String(Math.round(seconds % 60)).padStart(2, "0")}`;
+  const whole = value(it, "timedIdleStandby");
+  if (value(it, "timedIdle") !== 1 || value(it, "power") !== 1 || !(seconds > 0) || !whole) return "";
+  const two = (n) => String(Math.floor(n)).padStart(2, "0");
+  const gone = Math.max(0, Math.min(1, 1 - seconds / whole));
+  const round = 2 * Math.PI * 18;
+  return (
+    `<span>${two(seconds / 60)}:${two(seconds % 60)}</span>` +
+    '<svg viewBox="0 0 56 56" width="56" height="56" fill="none" stroke-width="16">' +
+    '<circle cx="28" cy="28" r="18" stroke="#023a7a"/>' +
+    `<circle cx="28" cy="28" r="18" stroke="#1585ff" stroke-dasharray="${gone * round} ${round}" transform="rotate(-90 28 28)"/></svg>`
+  );
 }
 
-/* Power Save on the Standby menu: start it, and what it is set to */
+/* Power Save on the Standby menu: what it is set to, and start it */
 function powerSave(it) {
   if (!it.definitions.timedIdle) return [it.halo ? absent("Power Save", "not offered by the radar") : null];
-  const scans = value(it, "timedIdleScans");
-  const minutes = value(it, "timedIdleStandby") / 60;
   return [
-    item("Power Save", "", () => set(it, "timedIdle", { value: 1 })),
-    to("Power Save settings", "powerSave", scans && minutes ? `${scans} scans, ${minutes} min` : "not set"),
+    item("Power Save settings", "", () => {
+      $("menu").hidden = true;
+      powerSaveSettings(it);
+    }),
+    // starting closes the menu: with it open the radar would be paused at once
+    item("Power Save", "", () => {
+      $("menu").hidden = true;
+      return set(it, "timedIdle", { value: 1 });
+    }),
   ];
+}
+
+/* The plotter's own window for the two settings; nothing is sent before Set */
+function powerSaveSettings(it) {
+  const window_ = make("div", "", { className: "window" });
+  const close = () => window_.remove();
+  const choose = (label, id, choices, factor, unit) => {
+    const select = make("select");
+    for (const choice of choices) select.append(make("option", `${choice} ${unit}`, { value: choice * factor }));
+    select.value = value(it, id) || choices[0] * factor;
+    select.setAttribute("aria-label", label);
+    return [make("label", label), select];
+  };
+  const scans = choose("Transmit (amount of scans)", "timedIdleScans", SAVE_SCANS, 1, "scans");
+  const standby = choose("Standby period", "timedIdleStandby", SAVE_STANDBY, 60, "mins");
+  const head = make("div", "", { className: "head" });
+  head.append(make("h2", "Power Save settings"), make("button", "\u00d7", { type: "button", title: "Close", onclick: close }));
+  const keys = make("div", "", { className: "keys" });
+  keys.append(
+    make("button", "Cancel", { type: "button", onclick: close }),
+    make("button", "Set", {
+      type: "button",
+      onclick: async () => {
+        close();
+        for (const [id, select] of [["timedIdleScans", scans[1]], ["timedIdleStandby", standby[1]]]) {
+          if (Number(select.value) !== value(it, id)) await set(it, id, { value: Number(select.value) });
+        }
+        refresh();
+      },
+    }),
+  );
+  const box = make("div", "", { className: "box" });
+  box.append(head, make("p", "Power Save transmission information"), ...scans, ...standby, keys);
+  window_.append(box);
+  document.body.append(window_);
 }
 
 async function poll(it) {
@@ -509,10 +563,25 @@ const SAVE_SCANS = [20, 30, 40, 50];
 const SAVE_STANDBY = [3, 5, 10, 15, 30, 60];
 // running or paused; the radar then changes between transmit and standby by itself
 const saving = (it) => value(it, "timedIdle") > 0;
-const stopSaving = async (it) => {
-  await set(it, "timedIdle", { value: 0 });
-  await set(it, "power", { value: 1 });
+const stopSaving = (it) => {
+  it.paused = false;
+  return set(it, "timedIdle", { value: 0 });
 };
+
+/* As a Zeus3: Power Save pauses while the radar menu is open and goes on when it closes. Called where the menu opens or
+   closes, never from the poll, and it only resumes a pause of its own. */
+function pauseWithMenu() {
+  const open = !$("menu").hidden && !FROM_HEADER.includes(path[0]);
+  const it = panes[active];
+  if (!it) return;
+  if (open && !it.paused && value(it, "timedIdle") === 1) {
+    it.paused = true;
+    set(it, "timedIdle", { value: 2 });
+  } else if (!open && it.paused) {
+    it.paused = false;
+    if (saving(it)) set(it, "timedIdle", { value: 1 });
+  }
+}
 const POWERS = { 2: "Transmit", 3: "Starting", 1: "Standby", 0: "Off" };
 
 // the way from the main menu to the page on show
@@ -525,6 +594,7 @@ function make(tag, text, properties) {
 }
 
 function refresh() {
+  pauseWithMenu();
   show();
   panes.forEach(popup);
   if (!$("menu").hidden) menu();
@@ -677,12 +747,11 @@ const PAGES = {
   view: views,
   main(it) {
     const power = value(it, "power");
-    if (power !== 2 && power !== 3) {
+    // while Power Save runs an open menu has paused it: the menu is the one of a transmitting radar
+    if (power !== 2 && power !== 3 && !saving(it)) {
       return [
         item("Transmit", "", () => set(it, "power", { value: 2 })),
-        ...(saving(it)
-          ? [item("Standby", "ends Power Save", () => stopSaving(it), { className: "stop" })]
-          : powerSave(it)),
+        ...powerSave(it),
         to("Sources", "sources", it.name),
         power === 1 ? item("Power off", "", () => set(it, "power", { value: 0 }), { className: "stop" }) : null,
       ];
@@ -695,25 +764,9 @@ const PAGES = {
       it.halo ? absent("Target tracking", "not recorded yet") : absent("Guard zones", "not simulated yet"),
       to("Advanced", "advanced"),
       to("More", "more"),
-      item("Standby", saving(it) ? "ends Power Save" : "", () => (saving(it) ? stopSaving(it) : set(it, "power", { value: 1 })), {
-        className: "stop",
-      }),
+      item("Standby", "", () => (saving(it) ? stopSaving(it) : set(it, "power", { value: 1 })), { className: "stop" }),
     ];
   },
-  powerSave: (it) => [
-    make("h3", "Transmit (amount of scans)"),
-    ...SAVE_SCANS.map((scans) =>
-      item(String(scans), "", () => set(it, "timedIdleScans", { value: scans }), {
-        className: value(it, "timedIdleScans") === scans ? "half chosen" : "half",
-      }),
-    ),
-    make("h3", "Standby period"),
-    ...SAVE_STANDBY.map((minutes) =>
-      item(`${minutes} min`, "", () => set(it, "timedIdleStandby", { value: minutes * 60 }), {
-        className: value(it, "timedIdleStandby") === minutes * 60 ? "half chosen" : "half",
-      }),
-    ),
-  ],
   setting(it, id) {
     return names(it, id) ? options(it, id) : [slider(it, id)];
   },
@@ -835,7 +888,6 @@ const MENU_TITLES = {
   advanced: "Advanced",
   doppler: "VelocityTrack",
   dopplerSettings: "VelocityTrack settings",
-  powerSave: "Power Save settings",
   antenna: "Antenna setup",
   gain: "Gain",
   installation: "Installation",
@@ -915,6 +967,7 @@ async function start() {
     const same = !$("menu").hidden && (FROM_HEADER.includes(path[0]) ? path[0] : undefined) === page;
     $("menu").hidden = same;
     path = page ? [page] : [];
+    pauseWithMenu();
     if (!same && panes.length) menu();
   };
   $("menu-button").onclick = () => open();
