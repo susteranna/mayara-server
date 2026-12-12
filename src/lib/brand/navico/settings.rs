@@ -228,6 +228,13 @@ pub(crate) fn update_from_capabilities(
     caps: &super::capabilities::NavicoCapabilities,
 ) {
     controls.set_valid_values_bitmask(&ControlId::ScanSpeed, caps.scan_speed_mask);
+    // The use mode mask has one bit for each `HaloMode` value
+    if caps.supported_modes_mask != 0 {
+        let modes = (0..HaloMode::VARIANTS.len() as i32)
+            .filter(|mode| caps.supported_modes_mask & (1 << mode) != 0)
+            .collect();
+        controls.set_requestable_values(&ControlId::Mode, modes);
+    }
     controls.set_valid_values_bitmask(&ControlId::TargetExpansion, caps.target_boost_mask);
     controls.set_valid_values_bitmask(&ControlId::NoiseRejection, caps.noise_reject_mask);
     controls.set_valid_values_bitmask(&ControlId::TargetSeparation, caps.beam_sharpening_mask);
@@ -267,6 +274,25 @@ mod tests {
     use super::*;
     use clap::Parser;
     use std::time::Duration;
+
+    #[test]
+    fn halo_offers_only_the_modes_it_has() {
+        let args = Cli::parse_from(["mayara-server"]);
+        let model = Model::Halo20Plus;
+        let info = crate::radar::ui_strings::radar_info(crate::Brand::Navico, &args, |id, tx| {
+            new(id, tx, &args, None)
+        });
+        let mut controls = info.controls.clone();
+        update_when_model_known(&mut controls, model, &info);
+        // Use modes 0x37, as a HALO20+ declares them
+        let caps = super::super::capabilities::NavicoCapabilities::parse(&[
+            0x02, 0x00, 0x04, 0x37, 0x00, 0x00, 0x00,
+        ]);
+        update_from_capabilities(&mut controls, &caps);
+
+        let offered = |id| controls.get(&id).unwrap().item().valid_values.clone();
+        assert_eq!(offered(ControlId::Mode), Some(vec![0, 1, 2, 4, 5]));
+    }
 
     /// Navico is a brand whose receiver honours stand-down, so it must offer
     /// the control, enabled at its default.
