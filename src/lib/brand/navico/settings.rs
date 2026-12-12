@@ -131,6 +131,16 @@ pub(crate) fn update_when_model_known(
             &["Off", "Low", "Medium", "High"],
         ));
 
+        // timed transmit, run by the radar itself (B&G: Power Save)
+        if model.has_timed_transmit() {
+            controls.add(new_list(ControlId::TimedIdle, &["Off", "On", "Paused"]));
+            controls.add(new_numeric(ControlId::TimedIdleScans, 20., 50.));
+            controls.add(
+                new_numeric(ControlId::TimedIdleStandby, 180., 3600.).wire_units(Units::Seconds),
+            );
+            controls.add(new_numeric(ControlId::TimedIdleCountdown, 0., 65535.).read_only(true));
+        }
+
         for (_, sector) in super::BLANKING_SECTORS {
             controls.add(
                 new_sector(sector, -180., 180.)
@@ -292,6 +302,28 @@ mod tests {
 
         let offered = |id| controls.get(&id).unwrap().item().valid_values.clone();
         assert_eq!(offered(ControlId::Mode), Some(vec![0, 1, 2, 4, 5]));
+    }
+
+    #[test]
+    fn timed_transmit_is_offered_only_where_the_model_has_it() {
+        let args = Cli::parse_from(["mayara-server"]);
+        for (model, offered) in [
+            (Model::Halo20Plus, true),
+            (Model::Halo3000, false),
+            (Model::Gen4, false),
+        ] {
+            let info =
+                crate::radar::ui_strings::radar_info(crate::Brand::Navico, &args, |id, tx| {
+                    new(id, tx, &args, None)
+                });
+            let mut controls = info.controls.clone();
+            update_when_model_known(&mut controls, model, &info);
+            assert_eq!(
+                controls.get(&ControlId::TimedIdle).is_some(),
+                offered,
+                "{model}"
+            );
+        }
     }
 
     /// Navico is a brand whose receiver honours stand-down, so it must offer

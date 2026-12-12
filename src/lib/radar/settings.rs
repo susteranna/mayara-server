@@ -176,6 +176,9 @@ pub enum ControlId {
     AutoStandby,
     Supply12Voltage,
     Supply5Voltage,
+    TimedIdleScans,
+    TimedIdleStandby,
+    TimedIdleCountdown,
 }
 
 impl Display for ControlId {
@@ -285,6 +288,9 @@ impl ControlId {
             | ControlId::DopplerSpeedThreshold
             | ControlId::TimedIdle
             | ControlId::TimedRun
+            | ControlId::TimedIdleScans
+            | ControlId::TimedIdleStandby
+            | ControlId::TimedIdleCountdown
             | ControlId::NearStcCurve
             | ControlId::MiddleStcCurve
             | ControlId::FarStcCurve
@@ -375,6 +381,11 @@ impl ControlId {
             ControlId::SpokeProcessing => "How to process spoke data for display",
             ControlId::TimedIdle => "Periodically switch between transmit and standby",
             ControlId::TimedRun => "How long the radar transmits during timed idle",
+            ControlId::TimedIdleScans => "How many scans the radar transmits during timed idle",
+            ControlId::TimedIdleStandby => "How long the radar stands by during timed idle",
+            ControlId::TimedIdleCountdown => {
+                "What is left of the current part of timed idle: scans or seconds"
+            }
             ControlId::PulseWidth => "Current transmit pulse width selected by the radar",
             ControlId::UserName => "User defined name for the radar",
             ControlId::SupplyVoltage => "DC supply voltage at the radar",
@@ -468,6 +479,9 @@ impl ControlId {
             ControlId::TargetTrails => "Target trails",
             ControlId::TimedIdle => "Timed idle",
             ControlId::TimedRun => "Timed idle transmit",
+            ControlId::TimedIdleScans => "Timed idle scans",
+            ControlId::TimedIdleStandby => "Timed idle standby",
+            ControlId::TimedIdleCountdown => "Timed idle count-down",
             // ControlId::TimedRun => "Timed run",
             ControlId::TrailsMotion => "Target trails motion",
             ControlId::Tune => "Tune",
@@ -566,6 +580,9 @@ impl ControlId {
             ControlId::PulseWidth => ControlDestination::ReadOnly,
             ControlId::TimedIdle => ControlDestination::Command,
             ControlId::TimedRun => ControlDestination::Command,
+            ControlId::TimedIdleScans => ControlDestination::Command,
+            ControlId::TimedIdleStandby => ControlDestination::Command,
+            ControlId::TimedIdleCountdown => ControlDestination::Command,
             ControlId::RangeUnits => ControlDestination::Command,
             ControlId::UserName => ControlDestination::Internal,
             ControlId::SupplyVoltage => ControlDestination::ReadOnly,

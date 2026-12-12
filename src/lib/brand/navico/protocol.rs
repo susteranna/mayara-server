@@ -278,6 +278,10 @@ pub(crate) const CMD_INSTALLATION: u8 = 0x30;
 
 /// `0xC131` — Accent light level.
 pub(crate) const CMD_ACCENT_LIGHT: u8 = 0x31;
+/// HALO timed transmit (B&G: Power Save): the number of scans and the standby time
+pub(crate) const CMD_TIMED_SETTINGS: u8 = 0xb0;
+/// HALO timed transmit: start or resume, pause, off
+pub(crate) const CMD_TIMED_TRANSMIT: u8 = 0xb3;
 
 /// `0xC1A0` — "Stay on scanner A" ping (keeps the MFD as the active client).
 pub(crate) const CMD_STAY_ON_A: u8 = 0xA0;

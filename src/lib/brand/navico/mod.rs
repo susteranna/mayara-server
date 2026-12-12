@@ -117,6 +117,11 @@ impl Model {
     }
 
     /// Returns true for all HALO variants (dome and open array).
+    /// Timed transmit (B&G: Power Save): only the models known to have it
+    pub(crate) fn has_timed_transmit(&self) -> bool {
+        matches!(self, Model::Halo20Plus | Model::Halo24)
+    }
+
     pub(crate) fn is_halo(&self) -> bool {
         let v = *self as u32;
         (14..=23).contains(&v)

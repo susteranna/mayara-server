@@ -225,10 +225,14 @@ const INFO_BY_US_INTERVAL: Duration = Duration::from_millis(100);
 
 /// 0xC401 StateMode — fixed 18 bytes.
 #[derive(DekuRead, Debug)]
-#[deku(magic = b"\x01\xc4")]
+#[deku(endian = "little", magic = b"\x01\xc4")]
 struct StateMode {
     status: u8,     // 2
-    _u00: [u8; 15], // 3..18
+    _u00: [u8; 3],  // 3..6
+    timed: u8,      // 6 = HALO timed transmit: 0 off, 1 running, 2 paused
+    _u01: [u8; 7],  // 7..14
+    countdown: u16, // 14..16 = scans left while transmitting, seconds left in standby
+    _u02: [u8; 2],  // 16..18
 }
 
 /// 0xC402 StateSetup — fixed 99 bytes.
@@ -292,7 +296,9 @@ struct StateConfig {
     antenna_forward: i16,                // 20..22 = Antenna forward offset in mm
     _u03a: u8,                           // 22
     antenna_starboard: i16,              // 23..25 = Antenna starboard offset in mm
-    _u03b: [u8; 9],                      // 25..34
+    _u03b: u8,                           // 25
+    timed_scans: u32,                    // 26..30 = HALO timed transmit: scans
+    timed_standby: u32,                  // 30..34 = HALO timed transmit: standby seconds
     blanking: [SectorBlankingReport; 4], // 34..54
     _u04: [u8; 12],                      // 54..66
 }
@@ -843,6 +849,13 @@ impl NavicoReportReceiver {
 
         log::debug!("{}: report {:?}", self.common.key, report);
 
+        if self.model.has_timed_transmit() {
+            self.common
+                .set_value(&ControlId::TimedIdle, report.timed as f64);
+            self.common
+                .set_value(&ControlId::TimedIdleCountdown, report.countdown as f64);
+        }
+
         self.set_status(report.status)
     }
 
@@ -1114,6 +1127,13 @@ impl NavicoReportReceiver {
         if self.model.is_halo() {
             self.common
                 .set_value(&ControlId::AccentLight, report.accent_light as f64);
+            if self.model.has_timed_transmit() && report.timed_scans > 0 && report.timed_standby > 0
+            {
+                self.common
+                    .set_value(&ControlId::TimedIdleScans, report.timed_scans as f64);
+                self.common
+                    .set_value(&ControlId::TimedIdleStandby, report.timed_standby as f64);
+            }
         }
 
         self.common
@@ -1652,6 +1672,17 @@ mod tests {
     fn captured_halo24_state_mode_is_standby() {
         let report: StateMode = decode_exact(&HALO24_STATE_MODE).unwrap();
         assert_eq!(report.status, 1);
+        assert_eq!(report.timed, 0);
+
+        // in the standby part of timed transmit, 600 seconds to go
+        let mut bytes = HALO24_STATE_MODE.to_vec();
+        bytes[6] = 1;
+        bytes[14..16].copy_from_slice(&600_u16.to_le_bytes());
+        let report: StateMode = decode_exact(&bytes).unwrap();
+        assert_eq!((report.timed, report.countdown), (1, 600));
+
+        let report: StateConfig = decode_exact(&HALO24_STATE_CONFIG).unwrap();
+        assert_eq!((report.timed_scans, report.timed_standby), (20, 180));
     }
 
     #[test]

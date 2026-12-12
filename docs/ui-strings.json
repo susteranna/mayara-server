@@ -381,6 +381,21 @@
       "description": "Periodically switch between transmit and standby"
     },
     {
+      "id": "timedIdleCountdown",
+      "name": "Timed idle count-down",
+      "description": "What is left of the current part of timed idle: scans or seconds"
+    },
+    {
+      "id": "timedIdleScans",
+      "name": "Timed idle scans",
+      "description": "How many scans the radar transmits during timed idle"
+    },
+    {
+      "id": "timedIdleStandby",
+      "name": "Timed idle standby",
+      "description": "How long the radar stands by during timed idle"
+    },
+    {
       "id": "timedRun",
       "name": "Timed idle transmit",
       "description": "How long the radar transmits during timed idle"
@@ -667,7 +682,8 @@
       "control": "timedIdle",
       "labels": [
         "Off",
-        "On"
+        "On",
+        "Paused"
       ]
     },
     {

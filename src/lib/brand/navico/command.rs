@@ -13,10 +13,11 @@ use super::protocol::{
     CMD_GAIN_VARIANT, CMD_HALO_SEA, CMD_HALO_TARGET_EXPANSION, CMD_INSTALLATION,
     CMD_INTERFERENCE_REJECTION, CMD_LOCAL_INTERFERENCE_REJECTION, CMD_NOISE_REJECTION,
     CMD_NOTRANSMIT_ENABLE, CMD_NOTRANSMIT_SECTOR, CMD_POWER_ON, CMD_RANGE, CMD_SCAN_SPEED,
-    CMD_SEA_STATE, CMD_TARGET_BOOST, CMD_TARGET_EXPANSION, CMD_TARGET_SEPARATION, CMD_TRANSMIT,
-    CMD_USE_MODE, COMMAND_STAY_ON_A, GAIN_VARIANT_GAIN, GAIN_VARIANT_RAIN, GAIN_VARIANT_SEA,
-    GAIN_VARIANT_SIDELOBE, INSTALL_TAG_ANTENNA_HEIGHT, INSTALL_TAG_ANTENNA_OFFSET,
-    REQUEST_STATE_BATCH, REQUEST_STATE_PROPERTIES, control_opcode,
+    CMD_SEA_STATE, CMD_TARGET_BOOST, CMD_TARGET_EXPANSION, CMD_TARGET_SEPARATION,
+    CMD_TIMED_SETTINGS, CMD_TIMED_TRANSMIT, CMD_TRANSMIT, CMD_USE_MODE, COMMAND_STAY_ON_A,
+    GAIN_VARIANT_GAIN, GAIN_VARIANT_RAIN, GAIN_VARIANT_SEA, GAIN_VARIANT_SIDELOBE,
+    INSTALL_TAG_ANTENNA_HEIGHT, INSTALL_TAG_ANTENNA_OFFSET, REQUEST_STATE_BATCH,
+    REQUEST_STATE_PROPERTIES, control_opcode,
 };
 
 // Last byte of the HALO sea clutter command: which of the three things the
@@ -92,7 +93,28 @@ pub(super) enum ControlCommand {
     Installation(InstallCommand),
     #[deku(id = "control_opcode(CMD_ACCENT_LIGHT)")]
     AccentLight { level: u8 },
+    #[deku(id = "control_opcode(CMD_TIMED_SETTINGS)")]
+    TimedSettings { scans: u32, standby_seconds: u32 },
+    /// `01 02` starts or resumes, `02 02` pauses, `00 01` switches off; the second byte's meaning is not known
+    #[deku(id = "control_opcode(CMD_TIMED_TRANSMIT)")]
+    TimedTransmit { state: u8, unknown: u8 },
 }
+
+const TIMED_OFF: ControlCommand = ControlCommand::TimedTransmit {
+    state: 0,
+    unknown: 1,
+};
+const TIMED_RUN: ControlCommand = ControlCommand::TimedTransmit {
+    state: 1,
+    unknown: 2,
+};
+const TIMED_PAUSE: ControlCommand = ControlCommand::TimedTransmit {
+    state: 2,
+    unknown: 2,
+};
+/// What a Zeus3 offers first; used until the radar has reported its own
+const TIMED_SCANS: f64 = 20.;
+const TIMED_STANDBY: f64 = 180.;
 
 /// The `0xC106` commands, told apart by the variant byte that follows the
 /// opcode.
@@ -134,6 +156,29 @@ pub(super) enum InstallCommand {
     AntennaHeight { height_mm: i32 },
     #[deku(id = "INSTALL_TAG_ANTENNA_OFFSET as u32")]
     AntennaOffset { ahead_mm: i32, starboard_mm: i32 },
+}
+
+fn timed_value(controls: &SharedControls, id: ControlId, unset: f64) -> f64 {
+    controls
+        .get(&id)
+        .and_then(|c| c.as_f64())
+        .filter(|v| *v > 0.)
+        .unwrap_or(unset)
+}
+
+/// 0 off, 1 running, 2 paused
+fn timed_state(controls: &SharedControls) -> u8 {
+    controls
+        .get(&ControlId::TimedIdle)
+        .and_then(|c| c.as_f64())
+        .unwrap_or(0.) as u8
+}
+
+fn timed_settings(scans: f64, standby_seconds: f64) -> ControlCommand {
+    ControlCommand::TimedSettings {
+        scans: scans as u32,
+        standby_seconds: standby_seconds as u32,
+    }
 }
 
 pub(crate) struct Command {
@@ -327,7 +372,7 @@ impl CommandSender for Command {
         cv: &ControlValue,
         controls: &SharedControls,
     ) -> Result<(), RadarError> {
-        let cmd: Vec<u8>;
+        let mut cmd: Vec<u8>;
 
         log::debug!("Command handling request {:?}", cv);
 
@@ -360,6 +405,12 @@ impl CommandSender for Command {
                 let power_on = ControlCommand::PowerOn { on: 0x01 }.to_bytes()?;
                 self.send(&power_on).await?;
                 cmd = ControlCommand::Transmit { transmit: value }.to_bytes()?;
+
+                // As a Zeus does: standby ends timed transmit, the radar would go on with it otherwise
+                if timed_state(controls) != 0 {
+                    self.send(&cmd).await?;
+                    cmd = TIMED_OFF.to_bytes()?;
+                }
             }
 
             ControlId::Range => {
@@ -521,6 +572,47 @@ impl CommandSender for Command {
             ControlId::AccentLight => {
                 cmd = ControlCommand::AccentLight { level: value as u8 }.to_bytes()?;
             }
+            ControlId::TimedIdleScans => {
+                cmd = timed_settings(
+                    value,
+                    timed_value(controls, ControlId::TimedIdleStandby, TIMED_STANDBY),
+                )
+                .to_bytes()?;
+            }
+            ControlId::TimedIdleStandby => {
+                cmd = timed_settings(
+                    timed_value(controls, ControlId::TimedIdleScans, TIMED_SCANS),
+                    value,
+                )
+                .to_bytes()?;
+            }
+            ControlId::TimedIdle => {
+                cmd = match value as u8 {
+                    0 => {
+                        self.send(&ControlCommand::PowerOn { on: 1 }.to_bytes()?)
+                            .await?;
+                        self.send(&ControlCommand::Transmit { transmit: 0 }.to_bytes()?)
+                            .await?;
+                        TIMED_OFF.to_bytes()?
+                    }
+                    2 => TIMED_PAUSE.to_bytes()?,
+                    _ => {
+                        // from standby with the settings, unless it only resumes after a pause
+                        if timed_state(controls) != 2 {
+                            let settings = timed_settings(
+                                timed_value(controls, ControlId::TimedIdleScans, TIMED_SCANS),
+                                timed_value(controls, ControlId::TimedIdleStandby, TIMED_STANDBY),
+                            );
+                            self.send(&ControlCommand::PowerOn { on: 1 }.to_bytes()?)
+                                .await?;
+                            self.send(&ControlCommand::Transmit { transmit: 0 }.to_bytes()?)
+                                .await?;
+                            self.send(&settings.to_bytes()?).await?;
+                        }
+                        TIMED_RUN.to_bytes()?
+                    }
+                };
+            }
             // RangeUnits is a client-side display preference on Navico:
             // the radar always reports distances in meters and the unit
             // choice only affects how the GUI labels them. Persist the
@@ -549,6 +641,7 @@ impl CommandSender for Command {
 #[cfg(test)]
 mod tests {
     use super::{Command, ControlCommand, GainCommand, InstallCommand};
+    use super::{TIMED_OFF, TIMED_PAUSE, TIMED_RUN, timed_settings};
     use deku::DekuContainerWrite;
 
     fn encoded(frames: &[ControlCommand]) -> Vec<Vec<u8>> {
@@ -611,6 +704,18 @@ mod tests {
     /// Every control command's bytes, so a layout change shows up here rather
     /// than on the water. The expected bytes are what the hand-built frames
     /// carried before deku.
+    #[test]
+    fn timed_transmit_frames_are_as_a_zeus3_sends_them() {
+        let bytes = |c: ControlCommand| c.to_bytes().unwrap();
+        assert_eq!(
+            bytes(timed_settings(30., 600.)),
+            [0xb0, 0xc1, 0x1e, 0, 0, 0, 0x58, 0x02, 0, 0]
+        );
+        assert_eq!(bytes(TIMED_RUN), [0xb3, 0xc1, 0x01, 0x02]);
+        assert_eq!(bytes(TIMED_PAUSE), [0xb3, 0xc1, 0x02, 0x02]);
+        assert_eq!(bytes(TIMED_OFF), [0xb3, 0xc1, 0x00, 0x01]);
+    }
+
     #[test]
     fn control_commands_encode_to_their_wire_frames() {
         let cases: [(ControlCommand, &[u8]); 11] = [

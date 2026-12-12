@@ -117,6 +117,13 @@ pub(crate) fn new(
         .wire_units(Units::MetersPerSecond)
         .build(&mut controls);
 
+    // Timed transmit: kept and shown, the cycle itself is not played
+    new_list(ControlId::TimedIdle, &["Off", "On", "Paused"]).build(&mut controls);
+    new_numeric(ControlId::TimedIdleScans, 20., 50.).build(&mut controls);
+    new_numeric(ControlId::TimedIdleStandby, 180., 3600.)
+        .wire_units(Units::Seconds)
+        .build(&mut controls);
+
     // Antenna height
     new_numeric(ControlId::AntennaHeight, 0., 60.)
         .wire_scale_factor(1000., false)
