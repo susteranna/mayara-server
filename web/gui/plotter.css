@@ -4,6 +4,8 @@ body { display: flex; flex-direction: column; user-select: none; }
 button { font: inherit; color: inherit; background: #3a444d; border: 0; cursor: pointer; }
 header { position: relative; height: 40px; flex: none; display: flex; justify-content: center; align-items: center; background: #101418; }
 header button { position: absolute; right: 0; top: 0; height: 40px; width: 120px; }
+#settings-button { left: 0; right: auto; }
+#view-button { left: 121px; right: auto; }
 main { position: relative; flex: 1; display: flex; min-height: 0; }
 #panes { flex: 1; display: flex; justify-content: center; align-items: center; min-width: 0; min-height: 0; overflow: hidden; }
 .pane { position: relative; flex: none; overflow: hidden; border: 3px solid #666; }
@@ -27,7 +29,6 @@ main { position: relative; flex: 1; display: flex; min-height: 0; }
 .standby { position: absolute; left: 0; right: 0; top: 45%; text-align: center; font-size: 30px; pointer-events: none; }
 #menu { width: 280px; flex: none; min-height: 0; background: #101418; overflow-y: auto; }
 #menu[hidden] { display: none; }
-#menu h2 { font-size: 20px; font-weight: 700; color: #f08c00; text-align: right; padding: 10px 14px; border-bottom: 1px solid #444; }
 #menu:not([hidden]) ~ * { display: none; }
 :is(#menu, .quick) button { display: block; width: 100%; min-height: 52px; padding: 6px 14px; text-align: right; font-size: 19px; background: none; border-bottom: 1px solid #444; }
 :is(#menu, .quick) button:disabled { color: #666; cursor: default; }
@@ -43,4 +44,18 @@ main { position: relative; flex: 1; display: flex; min-height: 0; }
 :is(#menu, .quick) button.tick::after { content: ""; display: inline-block; width: 20px; height: 20px; margin-left: 10px; border: 2px solid #999; vertical-align: -4px; }
 :is(#menu, .quick) button.tick.on::after { background: #8ab000; border-color: #8ab000; }
 :is(#menu, .quick) button.stop { background: #b42318; }
-#menu button.back { background: #232b31; }
+#menu button.back { background-color: #232b31; }
+/* Raised 3D on the menu only: keys stand up and go down when pressed; the menu's name is pressed in, so it is no key */
+#menu { padding: 4px 0; }
+#menu .head { display: flex; margin: 4px 8px 12px; }
+#menu .head button.back { display: flex; flex: none; justify-content: center; align-items: center; width: 56px; margin: 0 8px 0 0; padding: 0; }
+#menu h2 { display: flex; flex: 1; min-width: 0; justify-content: center; align-items: center; padding: 8px 4px; text-align: center; font-size: 17px; font-weight: 700; letter-spacing: 1.5px;
+  text-transform: uppercase; color: #f08c00; background: #070a0d; border-radius: 6px; box-shadow: inset 0 2px 6px rgba(0, 0, 0, 0.9), 0 1px 0 rgba(255, 255, 255, 0.12); }
+#menu button { width: calc(100% - 16px); margin: 0 8px 9px; border: 0; border-radius: 8px; background-color: #2b343b;
+  background-image: linear-gradient(rgba(255, 255, 255, 0.13), rgba(0, 0, 0, 0.14));
+  box-shadow: 0 3px 0 #05080b, 0 5px 10px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.22); }
+#menu button:active:not(:disabled) { transform: translateY(2px); box-shadow: 0 1px 0 #05080b, inset 0 2px 3px rgba(0, 0, 0, 0.45); }
+#menu button:disabled { background-image: none; box-shadow: inset 0 0 0 1px #2b343b; background-color: transparent; }
+#menu .slider { margin: 0 8px 9px; padding-bottom: 4px; border: 0; border-radius: 8px;
+  background-image: linear-gradient(rgba(255, 255, 255, 0.035), rgba(0, 0, 0, 0.12)); background-color: #1a2127;
+  box-shadow: 0 6px 14px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.06); }

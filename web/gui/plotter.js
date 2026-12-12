@@ -284,6 +284,8 @@ function pane(id, name, type) {
     seaMode: "Harbour",
     seen: "",
     controls: {},
+    // choices sent and not yet reported back
+    pending: {},
     definitions: {},
     ranges: [],
     labels: {},
@@ -327,9 +329,17 @@ function zoom(it, step) {
 }
 
 async function set(it, control, body) {
+  // a radar reports a change up to a second later: show the choice at once, so that one click is seen to work.
+  // Not for power, which passes through states of its own.
+  if (control !== "power") {
+    it.pending[control] = { body, until: Date.now() + 2500 };
+    it.controls[control] = { ...it.controls[control], ...body };
+    refresh();
+  }
   try {
     await api(`/${it.id}/controls/${control}`, body);
   } catch (error) {
+    delete it.pending[control];
     console.error(error);
   }
   await poll(it);
@@ -380,7 +390,7 @@ function popup(it) {
   const box = it.element.querySelector(".quick");
   const definition = it.definitions[it.quick];
   box.hidden = !definition || value(it, "power") !== 2;
-  if (!box.hidden) box.replaceChildren(make("h2", definition.name), ...(PAGES[it.quick] || PAGES.setting)(it, it.quick));
+  if (!box.hidden) box.replaceChildren(make("h2", definition.name), ...(PAGES[it.quick] || PAGES.setting)(it, it.quick, true));
 }
 
 function level(it, id) {
@@ -432,6 +442,13 @@ async function poll(it) {
     it.controls = controls.controls || controls;
   } catch (error) {
     it.controls = {};
+    it.pending = {};
+  }
+  // what was just chosen stays until the radar reports it, or has had time to and did not
+  for (const [id, { body, until }] of Object.entries(it.pending)) {
+    const reported = Object.entries(body).every(([key, wanted]) => it.controls[id]?.[key] === wanted);
+    if (reported || Date.now() > until) delete it.pending[id];
+    else it.controls[id] = { ...it.controls[id], ...body };
   }
   show();
   // an open menu follows the radar, which another screen may also set; never under a held mouse button
@@ -442,6 +459,8 @@ async function poll(it) {
 
 /* ---------- the menus, as a Zeus has them ---------- */
 
+// the menus with their own button on the header bar
+const FROM_HEADER = ["settings", "view"];
 const SECTORS = [1, 2, 3, 4].map((n) => `noTransmitSector${n}`);
 const MODE_SHORT = { 0: "Cus", 1: "Hbr", 2: "OfSh", 4: "Wthr", 5: "Bird" };
 // names the plotter uses where the radar's differ
@@ -591,7 +610,22 @@ function sources() {
   );
 }
 
+/* One picture (A or B) or both side by side */
+function views() {
+  const choice = (text, chosen, act) => item(text, "", act, { className: chosen ? "chosen" : "" });
+  return [
+    ...panes.map((it, i) =>
+      choice(`Single ${it.id.slice(-1)}`, single && i === active, () => {
+        single = true;
+        active = i;
+      }),
+    ),
+    panes.length > 1 ? choice("Dual A and B", !single, () => (single = false)) : null,
+  ];
+}
+
 const PAGES = {
+  view: views,
   main(it) {
     const power = value(it, "power");
     if (power !== 2 && power !== 3) {
@@ -599,7 +633,6 @@ const PAGES = {
         item("Transmit", "", () => set(it, "power", { value: 2 })),
         it.halo ? absent("Power Save", "not simulated yet") : null,
         to("Sources", "sources", it.name),
-        to("Settings", "settings"),
         power === 1 ? item("Power off", "", () => set(it, "power", { value: 0 }), { className: "stop" }) : null,
       ];
     }
@@ -611,7 +644,6 @@ const PAGES = {
       it.halo ? absent("Target tracking", "not recorded yet") : absent("Guard zones", "not simulated yet"),
       to("Advanced", "advanced"),
       to("More", "more"),
-      to("Settings", "settings"),
       item("Standby", "", () => set(it, "power", { value: 1 }), { className: "stop" }),
     ];
   },
@@ -619,7 +651,7 @@ const PAGES = {
     return names(it, id) ? options(it, id) : [slider(it, id)];
   },
   gain: (it) => [slider(it, "gain"), auto(it, "gain", "Auto gain")],
-  sea(it) {
+  sea(it, id, onPicture) {
     const harbour = (mode) =>
       item(mode, "", () => {
         it.seaMode = mode;
@@ -628,7 +660,10 @@ const PAGES = {
     return [
       slider(it, "sea"),
       ...(it.halo ? [auto(it, "sea", "Auto sea clutter")] : ["Manual", "Harbour", "Offshore"].map(harbour)),
-      setting(it, "seaState"),
+      // the panel on the picture has no further pages: the sea state's choices are in it
+      ...(onPicture && it.definitions.seaState && it.controls.seaState?.allowed !== false
+        ? [make("h2", NAMES.seaState), ...options(it, "seaState")]
+        : [setting(it, "seaState")]),
     ];
   },
   advanced(it) {
@@ -654,7 +689,6 @@ const PAGES = {
     absent("Symbology"),
     absent("Target trails"),
     absent("EBL/VRM"),
-    item("Panels", single ? "One radar" : "A and B", () => (single = !single)),
   ],
   palette: () =>
     PALETTES.map((palette, i) =>
@@ -730,6 +764,7 @@ const MENU_TITLES = {
   sea: "Sea clutter",
   sectors: "Sector blanking",
   settings: "Settings",
+  view: "View",
   sidelobe: "Sidelobe suppression",
   sources: "Radar source",
   status: "Radar status",
@@ -746,8 +781,18 @@ function menu() {
   const [page, id] = (path[path.length - 1] || "main").split(":");
   const items = PAGES[page](it, id).filter(Boolean);
   if (path.length) {
-    const back = item("Back", "", () => path.pop(), { className: "back" });
-    items.unshift(back, make("h2", menuTitle(it, page, id)));
+    // Settings and View are opened from the header bar, so Back from their first page closes the menu
+    const leave = () => {
+      if (FROM_HEADER.includes(path.pop()) && !path.length) $("menu").hidden = true;
+    };
+    const back = item("", "", leave, { className: "back", title: "Back" });
+    back.setAttribute("aria-label", "Back");
+    // drawn, not a font sign: every browser shows it
+    back.innerHTML =
+      '<svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 12H5M11 5l-7 7 7 7"/></svg>';
+    const head = make("div", "", { className: "head" });
+    head.append(back, make("h2", menuTitle(it, page, id)));
+    items.unshift(head);
   }
   const scrolled = $("menu").dataset.page === path.join() ? $("menu").scrollTop : 0;
   $("menu").dataset.page = path.join();
@@ -783,11 +828,15 @@ async function start() {
     listen(it);
     setInterval(() => poll(it), 1000);
   }
-  $("menu-button").onclick = () => {
-    $("menu").hidden = !$("menu").hidden;
-    path = [];
-    if (!$("menu").hidden && panes.length) menu();
+  // each header button opens its own menu, and closes it when that one is already open
+  const open = (page) => {
+    const same = !$("menu").hidden && (FROM_HEADER.includes(path[0]) ? path[0] : undefined) === page;
+    $("menu").hidden = same;
+    path = page ? [page] : [];
+    if (!same && panes.length) menu();
   };
+  $("menu-button").onclick = () => open();
+  for (const page of FROM_HEADER) $(`${page}-button`).onclick = () => open(page);
   addEventListener("pointerdown", () => (held = true), true);
   for (const end of ["pointerup", "pointercancel"]) addEventListener(end, () => (held = false), true);
   // the room changes with the window, and when the menu opens or closes
