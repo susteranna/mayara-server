@@ -16,6 +16,14 @@ const COLOURS = [
   [0, 0, 0, 0], [0, 60, 120, 110], [0, 110, 170, 140], [0, 160, 160, 180], [0, 200, 90, 255], [60, 220, 30, 255],
   [200, 220, 0, 255], [240, 140, 0, 255], ...Array(8).fill([225, 22, 8, 255]),
 ];
+// past the strengths: 16 to 18 as the strongest, then the 32 ages of a target trail in mayara's grey, newest first
+const SHADES = 64;
+const shades = (colours) => [
+  ...colours,
+  ...Array(3).fill(colours[15]),
+  ...Array.from({ length: 32 }, (_, age) => [255 - 6 * age, 255 - 6 * age, 255 - 6 * age, 255]),
+  ...Array(SHADES - 51).fill([0, 0, 0, 0]),
+];
 
 const $ = (id) => document.getElementById(id);
 // every range of every radar, and those of the radar on show
@@ -24,7 +32,7 @@ let panes = [];
 let active = 0;
 let single = true;
 // what the plotter itself remembers, for every radar
-const view = { rings: true, markers: true, compass: true, headingLine: true, lookAhead: false, palette: 0, plotter: "Zeus3" };
+const view = { rings: true, markers: true, compass: true, headingLine: true, lookAhead: false, palette: 0, plotter: "Zeus3", zoneTrack: false };
 
 async function api(path, body) {
   const response = await fetch(apiBase(RADARS + path), body === undefined ? undefined : {
@@ -101,7 +109,7 @@ void main() {
   if (r >= 1.0) discard;
   float turn = fract(atan(d.x, d.y) / 6.28318530718);
   float strength = texture2D(picture, vec2(r, turn)).r * 255.0;
-  gl_FragColor = texture2D(colours, vec2((strength + 0.5) / 16.0, 0.5));
+  gl_FragColor = texture2D(colours, vec2((strength + 0.5) / 64.0, 0.5));
 }`;
 
 // the plotter's palettes: red on black, red on white, green, yellow
@@ -140,7 +148,7 @@ function renderer(canvas) {
   };
   gl.enable(gl.BLEND);
   gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-  texture(1, gl.RGBA, 16, 1, new Uint8Array(PALETTES[view.palette].colours.flat()));
+  texture(1, gl.RGBA, SHADES, 1, new Uint8Array(shades(PALETTES[view.palette].colours).flat()));
   const empty = new Uint8Array(SAMPLES * SPOKES);
   texture(0, gl.LUMINANCE, SAMPLES, SPOKES, empty);
   gl.uniform1i(gl.getUniformLocation(program, "picture"), 0);
@@ -151,7 +159,7 @@ function renderer(canvas) {
   return {
     paint(colours) {
       gl.activeTexture(gl.TEXTURE1);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 16, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(colours.flat()));
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, SHADES, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(shades(colours).flat()));
       gl.activeTexture(gl.TEXTURE0);
     },
     put(angle, data) {
@@ -226,6 +234,7 @@ function scale(pane, width, height, x, y, pixels, range) {
     c.stroke();
     if (long) c.fillText(String(degrees).padStart(3, "0"), x + (r + 15) * sin, y - (r + 13) * cos);
   }
+  drawZones(c, pane, x, y, pixels / range);
   // the sectors that are not transmitted, while their menu is open
   if (!$("menu").hidden && path[path.length - 1]?.startsWith("sector")) {
     c.strokeStyle = "#e6e";
@@ -372,7 +381,8 @@ function frame() {
     const y = view.lookAhead ? h * 0.83 : h / 2 + 6;
     const pixels = Math.min((h / 2) * RANGE_SHARE, (w / 2) * 1.2);
     const sectors = JSON.stringify(SECTORS.map((id) => it.controls[id]));
-    const key = `${w} ${h} ${y} ${range} ${Object.values(view)} ${path} ${$("menu").hidden} ${sectors}`;
+    const zones = JSON.stringify([...ZONES.map((id) => it.controls[id]), it.draft]);
+    const key = `${w} ${h} ${y} ${range} ${Object.values(view)} ${path} ${$("menu").hidden} ${sectors} ${zones}`;
     if (key !== it.drawn) {
       for (const canvas of [it.echoes, it.overlay]) [canvas.width, canvas.height] = [w, h];
       scale(it, w, h, x, y, pixels, range);
@@ -411,7 +421,7 @@ function fit() {
   Object.assign(document.body.style, { zoom: scale, width: `${innerWidth / scale}px`, height: `${innerHeight / scale}px` });
 }
 
-/* Each radar picture is a square, as large as the room beside the menu or the data bar allows */
+/* Each radar picture is a square, as large as the room beside the menu or the data bar allows, and the menu is as high */
 function size() {
   const room = $("panes");
   const side = Math.floor(Math.min(room.clientHeight, room.clientWidth / (single ? 1 : panes.length || 1)));
@@ -420,6 +430,7 @@ function size() {
     // the corner texts shrink with a small picture
     it.element.style.setProperty("--k", Math.max(0.5, Math.min(1, side / 750)));
   }
+  if (panes.length) $("menu").style.height = `${side}px`;
 }
 
 function show() {
@@ -560,6 +571,7 @@ const NAMES = {
   antennaStarboard: "X-axis (starboard)", antennaHeight: "Height", doppler: "VelocityTrack",
 };
 const SCAN_SPEEDS = { 4: ["Off", "Medium", "Medium-High"], halo: { 0: "Off", 1: "Medium", 2: "Medium-High", 3: "High" } };
+const TRAILS = { 0: "Off", 1: "15 s", 2: "30 s", 3: "1 min", 4: "3 min" };
 const VELOCITY_TRACK = { 0: "Off", 1: "Normal", 2: "Approaching only" };
 const KNOT = NM / 3600;
 // HALO timed transmit, which a B&G plotter calls Power Save: its choices on a Zeus
@@ -737,6 +749,81 @@ function setSector(it, id, change) {
   return set(it, id, { value: radians(bearing - width / 2), endValue: radians(bearing + width / 2), enabled });
 }
 
+/* The plotter's zones, kept in mayara's guard zones: two radii and two angles. A circle is all the way round; mayara takes
+   two equal angles for that too, so a sector of no width is stored a tenth of a degree wide */
+const ZONES = ["guardZone1", "guardZone2"];
+const ZONE_COLOURS = ["#1bc4c4", "#3a6fe0"];
+const ZONE_REACH = 1.8; // the outer edge goes to this many times the range of the picture
+
+function zoneOf(it, id) {
+  const { value: start = 0, endValue: end = 0, startDistance = 0, endDistance = 0, enabled = false } = it.controls[id] || {};
+  const circle = end - start > 2 * Math.PI - 0.01;
+  const width = circle ? 0 : Math.round(((((end - start) * 180) / Math.PI) % 360 + 360) % 360);
+  const bearing = circle ? 0 : Math.round(((((start * 180) / Math.PI + width / 2) % 360) + 360) % 360) % 360;
+  const range = Math.round(endDistance);
+  return { id, circle, bearing, width, range, depth: Math.max(0, range - Math.round(startDistance)), enabled };
+}
+
+function zoneBody({ circle, bearing, width, range, depth, enabled }) {
+  const radians = (degrees) => wrap((degrees * Math.PI) / 180);
+  const half = Math.max(0.1, width) / 2;
+  const [value, endValue] = circle ? [-Math.PI, Math.PI] : [radians(bearing - half), radians(bearing + half)];
+  return { value, endValue, startDistance: range - depth, endDistance: range, enabled };
+}
+
+const writeZone = (it, zone) => set(it, zone.id, zoneBody(zone));
+
+/* What is being adjusted is drawn filled, a saved zone as its two edges */
+function drawZones(c, pane, x, y, perMetre) {
+  const open = !$("menu").hidden && path[path.length - 1] === `adjust:${pane.draft?.id}`;
+  c.save();
+  c.lineWidth = 1.5;
+  for (const [i, id] of ZONES.entries()) {
+    const draft = open && pane.draft.id === id;
+    const zone = draft ? pane.draft : zoneOf(pane, id);
+    if (!zone.enabled || !zone.range) continue;
+    const outer = zone.range * perMetre;
+    const inner = (zone.range - zone.depth) * perMetre;
+    // a bearing is clockwise from the bow, a canvas angle from the right
+    const half = zone.circle ? 180 : zone.width / 2;
+    const [from, to] = [zone.bearing - half - 90, zone.bearing + half - 90].map((d) => (d * Math.PI) / 180);
+    c.strokeStyle = c.fillStyle = ZONE_COLOURS[i];
+    c.beginPath();
+    c.arc(x, y, outer, from, to);
+    if (zone.circle) c.moveTo(x + inner * Math.cos(to), y + inner * Math.sin(to));
+    c.arc(x, y, inner, to, from, true);
+    if (!zone.circle) c.closePath();
+    if (draft) {
+      c.globalAlpha = 0.3;
+      c.fill("evenodd");
+      c.globalAlpha = 1;
+    }
+    c.stroke();
+  }
+  c.restore();
+}
+
+/* A zone's rows on a menu: its shape changes at once, its measures only with Save */
+function zoneRows(it, id) {
+  const zone = zoneOf(it, id);
+  if (!zone.enabled) return [absent("Shape", zone.circle ? "Circle" : "Sector"), absent("Adjust", "the zone is off")];
+  return [
+    item("Shape", zone.circle ? "Circle" : "Sector", () => {
+      // a circle has no bearing or width: the sector's are kept for the way back
+      it.sectorShape ??= {};
+      if (!zone.circle) it.sectorShape[id] = { bearing: zone.bearing, width: zone.width };
+      return writeZone(it, { ...zone, ...(zone.circle ? it.sectorShape[id] : {}), circle: !zone.circle });
+    }),
+    to("Adjust", `adjust:${id}`),
+  ];
+}
+
+function zoneTick(it, id, text) {
+  if (!it.definitions[id]) return absent(text, "no zones in this mayara");
+  const zone = zoneOf(it, id);
+  return tick(text, zone.enabled, () => writeZone(it, { ...zone, enabled: !zone.enabled }));
+}
+
 function sources() {
   return all.map((it) =>
     item(it.name, "", () => {
@@ -797,11 +884,43 @@ const PAGES = {
   // the rows as the plotter lists them; the first depends on the plotter
   tracking: (it) => [
     view.plotter === "Zeus3" ? setting(it, "doppler") : absent("AutoTrack", "not simulated yet"),
-    ...["ZoneTrack", "Zone 1", "Zone 2", "Settings"].map((row) => absent(row, "not simulated yet")),
+    tick("ZoneTrack", view.zoneTrack, () => (view.zoneTrack = !view.zoneTrack)),
+    ...ZONES.map((id, i) =>
+      view.zoneTrack && it.definitions[id] ? to(`Zone ${i + 1}`, `zone:${id}`) : absent(`Zone ${i + 1}`, "ZoneTrack is off"),
+    ),
+    absent("Settings", "not simulated yet"),
   ],
-  guardZones: () => {
-    const zone = (n) => [`Guard zone ${n}`, "Shape", "Adjust", "Alarm when"];
-    return ["Sensitivity", ...zone(1), ...zone(2)].map((row) => absent(row, "not simulated yet"));
+  zone: (it, id) => [
+    zoneTick(it, id, "Show if in zone"),
+    ...zoneRows(it, id),
+    absent("Raise alarm", "not in mayara"),
+    absent("Alarm if", "not in mayara"),
+  ],
+  guardZones: (it) => [
+    absent("Sensitivity", "not in mayara"),
+    ...ZONES.flatMap((id, i) => [zoneTick(it, id, `Guard zone ${i + 1}`), ...zoneRows(it, id), absent("Alarm when", "not in mayara")]),
+  ],
+  // kept aside until Save; leaving the page any other way stores nothing
+  adjust(it, id) {
+    if (it.draft?.id !== id) it.draft = zoneOf(it, id);
+    const zone = it.draft;
+    const top = Math.round(ZONE_REACH * value(it, "range"));
+    const metres = (v) => (Number(v) < NM ? `${v} m` : `${Math.round((v / NM) * 10) / 10} NM`);
+    const change = (change) => Object.assign(zone, change);
+    return [
+      item(it.halo ? "Save zone" : "Save guard zone", "", () => {
+        writeZone(it, zone);
+        it.draft = null;
+        path.pop();
+      }),
+      // the outer edge never comes inside the inner one
+      bar("Range", 0, Math.max(top, zone.range), 1, zone.range, "", (v) => change({ range: Math.max(v, zone.depth) }), metres),
+      zone.range
+        ? bar("Depth", 0, zone.range, 1, zone.depth, "", (v) => change({ depth: v }), metres)
+        : absent("Depth", "set the range first"),
+      zone.circle ? null : bar("Bearing", 0, 359, 1, zone.bearing, "°", (v) => change({ bearing: v })),
+      zone.circle ? null : bar("Width", 0, 359, 1, zone.width, "°", (v) => change({ width: v })),
+    ];
   },
   setting(it, id) {
     return names(it, id) ? options(it, id) : [slider(it, id)];
@@ -841,8 +960,17 @@ const PAGES = {
     absent("Orientation", "Heading up"),
     item("Position", view.lookAhead ? "Look ahead" : "Centre", () => (view.lookAhead = !view.lookAhead)),
     absent("Symbology"),
-    absent("Target trails"),
+    it.definitions.targetTrails ? to("Target trails", "trails", TRAILS[value(it, "targetTrails")] ?? now(it, "targetTrails"))
+      : absent("Target trails", "not in this mayara"),
     absent("EBL/VRM"),
+  ],
+  // the plotter's list; mayara has no continuous trails
+  trails: (it) => [
+    ...Object.entries(TRAILS).map(([v, text]) =>
+      item(text, "", () => set(it, "targetTrails", { value: Number(v) }),
+        { className: value(it, "targetTrails") === Number(v) ? "chosen" : "" }),
+    ),
+    absent("Continuous", "not in mayara"),
   ],
   doppler: (it) => [
     ...options(it, "doppler"),
@@ -936,18 +1064,22 @@ const MENU_TITLES = {
   sidelobe: "Sidelobe suppression",
   sources: "Radar source",
   tracking: "Target tracking",
+  trails: "Target trails",
+  adjust: "Adjust",
   status: "Radar status",
 };
 
 function menuTitle(it, page, id) {
   if (page === "setting") return it.definitions[id].name;
   if (page === "sector") return `Sector ${SECTORS.indexOf(id) + 1}`;
+  if (page === "zone") return `Zone ${ZONES.indexOf(id) + 1}`;
   return MENU_TITLES[page];
 }
 
 function menu() {
   const it = panes[active];
   const [page, id] = (path[path.length - 1] || "main").split(":");
+  if (page !== "adjust") it.draft = null;
   const items = PAGES[page](it, id).filter(Boolean);
   if (path.length) {
     // Settings and View are opened from the header bar, so Back from their first page closes the menu
