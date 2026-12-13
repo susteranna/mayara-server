@@ -16,13 +16,14 @@ const COLOURS = [
   [0, 0, 0, 0], [0, 60, 120, 110], [0, 110, 170, 140], [0, 160, 160, 180], [0, 200, 90, 255], [60, 220, 30, 255],
   [200, 220, 0, 255], [240, 140, 0, 255], ...Array(8).fill([225, 22, 8, 255]),
 ];
-// past the strengths: 16 to 18 as the strongest, then the 32 ages of a target trail in mayara's grey, newest first
+// past the strengths: as the strongest up to where this radar's legend starts its trails (a Halo's Doppler values are
+// there), then the 32 ages of a target trail in mayara's grey, newest first
 const SHADES = 64;
-const shades = (colours) => [
+const shades = (colours, trails) => [
   ...colours,
-  ...Array(3).fill(colours[15]),
+  ...Array(trails - colours.length).fill(colours[15]),
   ...Array.from({ length: 32 }, (_, age) => [255 - 6 * age, 255 - 6 * age, 255 - 6 * age, 255]),
-  ...Array(SHADES - 51).fill([0, 0, 0, 0]),
+  ...Array(SHADES - trails - 32).fill([0, 0, 0, 0]),
 ];
 
 const $ = (id) => document.getElementById(id);
@@ -148,7 +149,8 @@ function renderer(canvas) {
   };
   gl.enable(gl.BLEND);
   gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-  texture(1, gl.RGBA, SHADES, 1, new Uint8Array(shades(PALETTES[view.palette].colours).flat()));
+  let trails = 19;
+  texture(1, gl.RGBA, SHADES, 1, new Uint8Array(shades(PALETTES[view.palette].colours, trails).flat()));
   const empty = new Uint8Array(SAMPLES * SPOKES);
   texture(0, gl.LUMINANCE, SAMPLES, SPOKES, empty);
   gl.uniform1i(gl.getUniformLocation(program, "picture"), 0);
@@ -157,9 +159,10 @@ function renderer(canvas) {
   const reach = gl.getUniformLocation(program, "reach");
   gl.activeTexture(gl.TEXTURE0);
   return {
-    paint(colours) {
+    paint(colours, from = trails) {
+      trails = from;
       gl.activeTexture(gl.TEXTURE1);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, SHADES, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(shades(colours).flat()));
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, SHADES, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(shades(colours, trails).flat()));
       gl.activeTexture(gl.TEXTURE0);
     },
     put(angle, data) {
@@ -1122,6 +1125,7 @@ async function start() {
     it.ranges = range.validValues || capabilities.supportedRanges;
     it.labels = range.descriptions || {};
     it.definitions = capabilities.controls;
+    it.picture?.paint(PALETTES[view.palette].colours, capabilities.legend?.historyStart);
     all.push(it);
   }
   if (!all.length) $("panes").textContent = "No radar found";
