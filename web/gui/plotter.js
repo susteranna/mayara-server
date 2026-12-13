@@ -24,7 +24,7 @@ let panes = [];
 let active = 0;
 let single = true;
 // what the plotter itself remembers, for every radar
-const view = { rings: true, markers: true, compass: true, headingLine: true, lookAhead: false, palette: 0 };
+const view = { rings: true, markers: true, compass: true, headingLine: true, lookAhead: false, palette: 0, plotter: "Zeus3" };
 
 async function api(path, body) {
   const response = await fetch(apiBase(RADARS + path), body === undefined ? undefined : {
@@ -543,7 +543,11 @@ async function poll(it) {
 /* ---------- the menus, as a Zeus has them ---------- */
 
 // the menus with their own button on the header bar
-const FROM_HEADER = ["settings", "view"];
+const FROM_HEADER = ["settings", "view", "plotter"];
+// whose menus the page shows. A Zeus3 lists VelocityTrack where a Zeus3S or Zeus S has AutoTrack
+const PLOTTERS = ["Zeus3", "Zeus3S", "Zeus S"];
+// not offered yet
+const LATER = ["Zeus S"];
 const SECTORS = [1, 2, 3, 4].map((n) => `noTransmitSector${n}`);
 const MODE_SHORT = { 0: "Cus", 1: "Hbr", 2: "OfSh", 4: "Wthr", 5: "Bird" };
 // names the plotter uses where the radar's differ
@@ -758,6 +762,15 @@ function views() {
 
 const PAGES = {
   view: views,
+  plotter: () =>
+    PLOTTERS.map((name) =>
+      LATER.includes(name)
+        ? absent(name, "not yet")
+        : item(name, "", () => {
+            view.plotter = name;
+            $("plotter-button").textContent = name;
+          }, { className: view.plotter === name ? "chosen" : "" }),
+    ),
   main(it) {
     const power = value(it, "power");
     // while Power Save runs an open menu has paused it: the menu is the one of a transmitting radar
@@ -781,9 +794,9 @@ const PAGES = {
       item("Standby", "", () => (saving(it) ? stopSaving(it) : set(it, "power", { value: 1 })), { className: "stop" }),
     ];
   },
-  // the rows as the Zeus3 lists them. Its first is VelocityTrack; a radar that offers AutoTrack has that there instead
+  // the rows as the plotter lists them; the first depends on the plotter
   tracking: (it) => [
-    setting(it, "doppler"),
+    view.plotter === "Zeus3" ? setting(it, "doppler") : absent("AutoTrack", "not simulated yet"),
     ...["ZoneTrack", "Zone 1", "Zone 2", "Settings"].map((row) => absent(row, "not simulated yet")),
   ],
   guardZones: () => {
@@ -919,6 +932,7 @@ const MENU_TITLES = {
   sectors: "Sector blanking",
   settings: "Settings",
   view: "View",
+  plotter: "Plotter",
   sidelobe: "Sidelobe suppression",
   sources: "Radar source",
   tracking: "Target tracking",

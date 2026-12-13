@@ -6,6 +6,7 @@ header { position: relative; height: 40px; flex: none; display: flex; justify-co
 header button { position: absolute; right: 0; top: 0; height: 40px; width: 120px; }
 #settings-button { left: 0; right: auto; }
 #view-button { left: 121px; right: auto; }
+#plotter-button { left: 242px; right: auto; }
 /* Raised 3D keys, as on the menu; the one whose menu is open stays pressed in. The key is drawn inside the button, so the
    button stays as high as the header to the finger. */
 header button { background: none; z-index: 0; }
