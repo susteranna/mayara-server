@@ -781,8 +781,11 @@ const PAGES = {
       item("Standby", "", () => (saving(it) ? stopSaving(it) : set(it, "power", { value: 1 })), { className: "stop" }),
     ];
   },
-  // the rows as the Zeus3 lists them; none of them works here yet
-  tracking: () => ["AutoTrack", "ZoneTrack", "Zone 1", "Zone 2", "Settings"].map((row) => absent(row, "not simulated yet")),
+  // the rows as the Zeus3 lists them. Its first is VelocityTrack; a radar that offers AutoTrack has that there instead
+  tracking: (it) => [
+    setting(it, "doppler"),
+    ...["ZoneTrack", "Zone 1", "Zone 2", "Settings"].map((row) => absent(row, "not simulated yet")),
+  ],
   guardZones: () => {
     const zone = (n) => [`Guard zone ${n}`, "Shape", "Adjust", "Alarm when"];
     return ["Sensitivity", ...zone(1), ...zone(2)].map((row) => absent(row, "not simulated yet"));
@@ -821,7 +824,6 @@ const PAGES = {
     ];
   },
   more: (it) => [
-    setting(it, "doppler"),
     to("Palette", "palette", PALETTES[view.palette].name),
     absent("Orientation", "Heading up"),
     item("Position", view.lookAhead ? "Look ahead" : "Centre", () => (view.lookAhead = !view.lookAhead)),
