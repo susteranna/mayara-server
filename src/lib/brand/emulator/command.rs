@@ -257,6 +257,7 @@ mod tests {
         request.auto = Some(true);
         let mut command = Command {
             key: "emu1234".to_string(),
+            twin: None,
         };
 
         command.set_control(&request, &controls).await.unwrap();
