@@ -660,13 +660,13 @@ function options(it, id) {
 }
 
 /* A slider with its figure; `act` gets the number when the slider is let go */
-function bar(label, low, high, step, at, unit, act) {
+function bar(label, low, high, step, at, unit, act, show = (v) => `${v}${unit}`) {
   const box = make("div", "", { className: "slider" });
-  const figure = make("output", `${at}${unit}`);
+  const figure = make("output", show(at));
   const slider = make("input", "", { type: "range", min: low, max: high, step });
   slider.value = at;
   slider.setAttribute("aria-label", label);
-  slider.oninput = () => (figure.textContent = `${slider.value}${unit}`);
+  slider.oninput = () => (figure.textContent = show(slider.value));
   slider.onchange = async () => {
     await act(Number(slider.value));
     refresh();
@@ -696,12 +696,25 @@ function auto(it, id, text) {
   return tick(text, on, () => set(it, id, { auto: !on }));
 }
 
-/* How far a HALO's automatic sea clutter is set below or above what it finds itself */
-function seaOffset(it) {
+/* One sea clutter slider, as on the plotter: while a HALO is on auto it sets how far below or above what it finds itself */
+function seaSlider(it) {
   const definition = it.definitions.sea;
-  if (!definition.hasAutoAdjustable || !it.controls.sea?.auto) return [];
-  return [bar("Auto offset", definition.autoAdjustMinValue, definition.autoAdjustMaxValue, 1,
-    Math.round(it.controls.sea.autoValue ?? 0), "", (v) => set(it, "sea", { auto: true, autoValue: v }))];
+  if (!definition.hasAutoAdjustable || !it.controls.sea?.auto) return slider(it, "sea");
+  return bar(NAMES.sea || definition.name, definition.autoAdjustMinValue, definition.autoAdjustMaxValue, 1,
+    Math.round(it.controls.sea.autoValue ?? 0), "", (v) => set(it, "sea", { auto: true, autoValue: v }),
+    (v) => (Number(v) ? `A${v > 0 ? "+" : ""}${v}` : "Auto"));
+}
+
+/* Manual, harbour or offshore: the 4G's kinds of sea clutter */
+const seaModeNow = (it) => (it.controls.sea?.auto ? it.seaMode : "Manual");
+
+function seaModes(it) {
+  return ["Manual", "Harbour", "Offshore"].map((mode) =>
+    item(mode, "", () => {
+      it.seaMode = mode;
+      return set(it, "sea", { auto: mode !== "Manual" });
+    }, { className: seaModeNow(it) === mode ? "chosen" : "" }),
+  );
 }
 
 const wrap = (a) => a - 2 * Math.PI * Math.floor((a + Math.PI) / (2 * Math.PI));
@@ -771,16 +784,14 @@ const PAGES = {
     return names(it, id) ? options(it, id) : [slider(it, id)];
   },
   gain: (it) => [slider(it, "gain"), auto(it, "gain", "Auto gain")],
+  seaMode: seaModes,
   sea(it, id, onPicture) {
-    const harbour = (mode) =>
-      item(mode, "", () => {
-        it.seaMode = mode;
-        return set(it, "sea", { auto: mode !== "Manual" });
-      }, { className: (it.controls.sea?.auto ? it.seaMode : "Manual") === mode ? "chosen" : "" });
+    // the panel on the picture has no further pages
+    const kind = () => (onPicture ? seaModes(it) : [to(NAMES.sea, "seaMode", seaModeNow(it))]);
     return [
-      slider(it, "sea"),
-      ...(it.halo ? [auto(it, "sea", "Auto sea clutter"), ...seaOffset(it)] : ["Manual", "Harbour", "Offshore"].map(harbour)),
-      // the panel on the picture has no further pages: the sea state's choices are in it
+      seaSlider(it),
+      ...(it.halo ? [auto(it, "sea", "Auto sea clutter")] : kind()),
+      // the sea state's choices are in the panel on the picture too
       ...(onPicture && it.definitions.seaState && it.controls.seaState?.allowed !== false
         ? [make("h2", NAMES.seaState), ...options(it, "seaState")]
         : [setting(it, "seaState")]),
@@ -864,8 +875,8 @@ const PAGES = {
     return [
       line("Type", it.type),
       line("Software version", it.controls.firmwareVersion?.value || "simulated"),
-      line("Serial number", it.controls.serialNumber?.value),
       line("Operating hours", Math.round((value(it, "transmitTime") || 0) / 3600)),
+      line("Serial number", it.controls.serialNumber?.value),
       line("Error codes", "none"),
     ];
   },
@@ -894,6 +905,7 @@ const MENU_TITLES = {
   more: "More",
   palette: "Palette",
   sea: "Sea clutter",
+  seaMode: "Sea clutter",
   sectors: "Sector blanking",
   settings: "Settings",
   view: "View",
