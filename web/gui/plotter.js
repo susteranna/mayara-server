@@ -419,21 +419,33 @@ function level(it, id) {
 const DESIGN_WIDTH = 1120;
 const DESIGN_HEIGHT = 880;
 
+/* A window taller than it is wide (an iPad held upright) has the menu under the picture */
+const TALL_WIDTH = 834;
+const TALL_HEIGHT = 1112;
+const MENU_UNDER = 270; // the least height the menu keeps there
+
+const tall = () => innerHeight > innerWidth;
+
 function fit() {
-  const scale = Math.min(innerWidth / DESIGN_WIDTH, innerHeight / DESIGN_HEIGHT) || 1;
+  document.body.classList.toggle("tall", tall());
+  const [width, height] = tall() ? [TALL_WIDTH, TALL_HEIGHT] : [DESIGN_WIDTH, DESIGN_HEIGHT];
+  const scale = Math.min(innerWidth / width, innerHeight / height) || 1;
   Object.assign(document.body.style, { zoom: scale, width: `${innerWidth / scale}px`, height: `${innerHeight / scale}px` });
 }
 
 /* Each radar picture is a square, as large as the room beside the menu or the data bar allows, and the menu is as high */
 function size() {
   const room = $("panes");
-  const side = Math.floor(Math.min(room.clientHeight, room.clientWidth / (single ? 1 : panes.length || 1)));
+  const under = tall();
+  const height = under ? room.parentElement.clientHeight - MENU_UNDER : room.clientHeight;
+  const side = Math.floor(Math.min(height, room.clientWidth / (single ? 1 : panes.length || 1)));
+  room.style.height = under ? `${side}px` : "";
   for (const it of panes) {
     it.element.style.width = it.element.style.height = `${side}px`;
     // the corner texts shrink with a small picture
     it.element.style.setProperty("--k", Math.max(0.5, Math.min(1, side / 750)));
   }
-  if (panes.length) $("menu").style.height = `${side}px`;
+  if (panes.length) $("menu").style.height = under ? "" : `${side}px`;
 }
 
 function show() {

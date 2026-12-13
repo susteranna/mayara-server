@@ -87,3 +87,16 @@ main { position: relative; flex: 1; display: flex; min-height: 0; }
 .window select { display: block; width: calc(100% - 32px); height: 48px; margin: 6px 16px 0; font: inherit; color: #fff; background: #000; border: 1px solid #666; }
 .window .keys { display: flex; margin-top: 16px; }
 .window .keys button { flex: 1; height: 56px; border-right: 1px solid #222; }
+
+/* Upright (plotter.js, fit()): the picture fills the width, the menu lies under it with its rows in two columns */
+body.tall main { flex-direction: column; }
+body.tall #panes { flex: none; }
+body.tall #menu { width: auto; flex: 1; display: grid; grid-template-columns: 1fr 1fr; align-content: start; }
+body.tall #menu > :not(button) { grid-column: 1 / -1; }
+body.tall #menu[hidden] { display: grid; }
+
+/* A finger: no pinch or double tap that zooms the page by accident, no text selection bubble, a header high enough to hit */
+html, body { touch-action: pan-x pan-y; -webkit-user-select: none; -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent; }
+@media (pointer: coarse) {
+  header, header button { height: 48px; }
+}
