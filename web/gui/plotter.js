@@ -982,6 +982,13 @@ async function start() {
     pauseWithMenu();
     if (!same && panes.length) menu();
   };
+  // the header button whose menu is open stays pressed, however the menu was opened or closed
+  const press = () => {
+    const shown = $("menu").hidden ? "" : FROM_HEADER.includes(path[0]) ? path[0] : "menu";
+    for (const name of ["menu", ...FROM_HEADER]) $(`${name}-button`).setAttribute("aria-expanded", name === shown);
+  };
+  new MutationObserver(press).observe($("menu"), { attributes: true });
+  press();
   $("menu-button").onclick = () => open();
   for (const page of FROM_HEADER) $(`${page}-button`).onclick = () => open(page);
   addEventListener("pointerdown", () => (held = true), true);

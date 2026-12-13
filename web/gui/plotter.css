@@ -6,6 +6,15 @@ header { position: relative; height: 40px; flex: none; display: flex; justify-co
 header button { position: absolute; right: 0; top: 0; height: 40px; width: 120px; }
 #settings-button { left: 0; right: auto; }
 #view-button { left: 121px; right: auto; }
+/* Raised 3D keys, as on the menu; the one whose menu is open stays pressed in. The key is drawn inside the button, so the
+   button stays as high as the header to the finger. */
+header button { background: none; z-index: 0; }
+header button::before { content: ""; position: absolute; inset: 3px 4px 6px; z-index: -1; border-radius: 8px; background-color: #2b343b;
+  background-image: linear-gradient(rgba(255, 255, 255, 0.13), rgba(0, 0, 0, 0.14));
+  box-shadow: 0 3px 0 #05080b, 0 4px 8px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.22); }
+header button[aria-expanded="true"] { padding-top: 3px; color: #f08c00; font-weight: 700; }
+header button[aria-expanded="true"]::before { top: 5px; bottom: 4px; background-color: #070a0d; background-image: none;
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.12), inset 0 3px 7px rgba(0, 0, 0, 0.9), inset 0 0 0 1px #f08c00; }
 main { position: relative; flex: 1; display: flex; min-height: 0; }
 #panes { flex: 1; display: flex; justify-content: center; align-items: center; min-width: 0; min-height: 0; overflow: hidden; }
 .pane { position: relative; flex: none; overflow: hidden; border: 3px solid #666; }
