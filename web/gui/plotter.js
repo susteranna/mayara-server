@@ -472,14 +472,14 @@ function timer(it) {
 function powerSave(it) {
   if (!it.definitions.timedIdle) return [it.halo ? absent("Power Save", "not offered by the radar") : null];
   return [
-    item("Power Save settings", "", () => {
-      $("menu").hidden = true;
-      powerSaveSettings(it);
-    }),
     // starting closes the menu: with it open the radar would be paused at once
     item("Power Save", "", () => {
       $("menu").hidden = true;
       return set(it, "timedIdle", { value: 1 });
+    }),
+    item("Power Save options", "", () => {
+      $("menu").hidden = true;
+      powerSaveSettings(it);
     }),
   ];
 }
@@ -764,9 +764,10 @@ const PAGES = {
     if (power !== 2 && power !== 3 && !saving(it)) {
       return [
         item("Transmit", "", () => set(it, "power", { value: 2 })),
-        ...powerSave(it),
         to("Sources", "sources", it.name),
-        power === 1 ? item("Power off", "", () => set(it, "power", { value: 0 }), { className: "stop" }) : null,
+        ...powerSave(it),
+        // a HALO has no power off on the plotter
+        power === 1 && !it.halo ? item("Power off", "", () => set(it, "power", { value: 0 }), { className: "stop" }) : null,
       ];
     }
     return [
@@ -774,11 +775,17 @@ const PAGES = {
       setting(it, "gain", "gain"),
       setting(it, "sea", "sea"),
       setting(it, "rain"),
-      it.halo ? absent("Target tracking", "not recorded yet") : absent("Guard zones", "not simulated yet"),
+      it.halo ? to("Target tracking", "tracking") : to("Guard zones", "guardZones"),
       to("Advanced", "advanced"),
       to("More", "more"),
       item("Standby", "", () => (saving(it) ? stopSaving(it) : set(it, "power", { value: 1 })), { className: "stop" }),
     ];
+  },
+  // the rows as the Zeus3 lists them; none of them works here yet
+  tracking: () => ["AutoTrack", "ZoneTrack", "Zone 1", "Zone 2", "Settings"].map((row) => absent(row, "not simulated yet")),
+  guardZones: () => {
+    const zone = (n) => [`Guard zone ${n}`, "Shape", "Adjust", "Alarm when"];
+    return ["Sensitivity", ...zone(1), ...zone(2)].map((row) => absent(row, "not simulated yet"));
   },
   setting(it, id) {
     return names(it, id) ? options(it, id) : [slider(it, id)];
@@ -901,6 +908,7 @@ const MENU_TITLES = {
   dopplerSettings: "VelocityTrack settings",
   antenna: "Antenna setup",
   gain: "Gain",
+  guardZones: "Guard zones",
   installation: "Installation",
   more: "More",
   palette: "Palette",
@@ -911,6 +919,7 @@ const MENU_TITLES = {
   view: "View",
   sidelobe: "Sidelobe suppression",
   sources: "Radar source",
+  tracking: "Target tracking",
   status: "Radar status",
 };
 
