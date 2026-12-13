@@ -385,7 +385,7 @@ function frame() {
     const pixels = Math.min((h / 2) * RANGE_SHARE, (w / 2) * 1.2);
     const sectors = JSON.stringify(SECTORS.map((id) => it.controls[id]));
     const zones = JSON.stringify([...ZONES.map((id) => it.controls[id]), it.draft]);
-    const key = `${w} ${h} ${y} ${range} ${Object.values(view)} ${path} ${$("menu").hidden} ${sectors} ${zones}`;
+    const key = `${w} ${h} ${y} ${range} ${Object.values(view)} ${path} ${$("menu").hidden} ${sectors} ${zones} ${lost(it)}`;
     if (key !== it.drawn) {
       for (const canvas of [it.echoes, it.overlay]) [canvas.width, canvas.height] = [w, h];
       scale(it, w, h, x, y, pixels, range);
@@ -449,16 +449,15 @@ function show() {
     const dials = ["gain", "sea", "rain", ...(it.halo ? ["mode"] : [])]
       .map((id) => {
         const full = id === "mode" ? 5 : 100;
-        const share = it.controls[id]?.auto ? 0.75 : (value(it, id) || 0) / full;
+        const share = lost(it) ? 0 : it.controls[id]?.auto ? 0.75 : (value(it, id) || 0) / full;
         const letter = id === "mode" ? "M" : id[0].toUpperCase();
-        return `<button type="button" data-dial="${id}" aria-label="${id}">${dial(letter, level(it, id), share)}</button>`;
+        return `<button type="button" data-dial="${id}" aria-label="${id}">${dial(letter, lost(it) ? "0" : level(it, id), share)}</button>`;
       })
       .join("");
     // only on a change: a button replaced under the finger loses the tap
     if (dials !== it.dialsShown) it.element.querySelector(".dials").innerHTML = it.dialsShown = dials;
     const power = value(it, "power");
-    it.element.querySelector(".standby").textContent =
-      power === 2 ? "" : power === 3 ? "Radar is starting" : power === 1 ? "Radar is in Standby" : power === 0 ? "Radar is off" : "no data from the radar";
+    it.element.querySelector(".standby").textContent = message(it);
     const ring = timer(it);
     if (ring !== it.ringShown) it.element.querySelector(".timer").innerHTML = it.ringShown = ring;
   }
@@ -782,6 +781,7 @@ const writeZone = (it, zone) => set(it, zone.id, zoneBody(zone));
 
 /* What is being adjusted is drawn filled, a saved zone as its two edges */
 function drawZones(c, pane, x, y, perMetre) {
+  if (lost(pane)) return;
   const open = !$("menu").hidden && path[path.length - 1] === `adjust:${pane.draft?.id}`;
   c.save();
   c.lineWidth = 1.5;
@@ -851,7 +851,28 @@ function views() {
       }),
     ),
     panes.length > 1 ? choice("Dual A and B", !single, () => (single = false)) : null,
+    tick("Radar power", !panes.every(lost), () => supply(panes.every(lost))),
   ];
+}
+
+/* The radar with no supply, as the simulator has it: power off on both channels of the one antenna. The picture then says
+   "No Radar" at once; "No Spoke Data" is an error of the radar, not a state (owner 2026-12-13). */
+const lost = (it) => value(it, "power") === 0;
+
+async function supply(on) {
+  for (const it of panes) {
+    if (!on && saving(it)) await stopSaving(it);
+    await set(it, "power", { value: on ? 1 : 0 });
+  }
+}
+
+/* What the plotter writes across the picture */
+function message(it) {
+  const power = value(it, "power");
+  if (power === 2) return "";
+  if (power === 1) return "Radar is in Standby";
+  // not yet seen on a Zeus3: what it writes while a radar starts
+  return power === 3 ? "Radar is starting" : "No Radar";
 }
 
 const PAGES = {
@@ -867,6 +888,8 @@ const PAGES = {
     ),
   main(it) {
     const power = value(it, "power");
+    // as the Zeus3 has it for a radar that is gone: Transmit does nothing, the source is marked
+    if (power === 0) return [item("Transmit", "", () => {}), to("Sources", "sources", `(Invalid) ${it.name}`)];
     // while Power Save runs an open menu has paused it: the menu is the one of a transmitting radar
     if (power !== 2 && power !== 3 && !saving(it)) {
       return [
@@ -1151,7 +1174,7 @@ async function start() {
     it.picture?.paint(PALETTES[view.palette].colours, capabilities.legend?.historyStart);
     all.push(it);
   }
-  if (!all.length) $("panes").textContent = "No radar found";
+  if (!all.length) $("panes").textContent = "No Radar";
   else showRadar(all.find((it) => it.id === remembered()) || all[0]);
   for (const it of all) {
     await poll(it);
