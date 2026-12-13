@@ -537,7 +537,10 @@ async function poll(it) {
   try {
     const controls = await api(`/${it.id}/controls`);
     it.controls = controls.controls || controls;
+    // the simulator was away and is back: it may be a newer one, with other controls
+    if (it.lost) location.reload();
   } catch (error) {
+    it.lost = true;
     it.controls = {};
     it.pending = {};
   }
