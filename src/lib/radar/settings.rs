@@ -4069,6 +4069,12 @@ fn is_false(v: &bool) -> bool {
 }
 
 impl ControlDefinition {
+    /// The bounds of what can be set beside automatic, for a control that has that
+    pub(crate) fn auto_adjust_bounds(&self) -> Option<(f64, f64)> {
+        let auto = self.automatic.as_ref().filter(|a| a.has_auto_adjustable)?;
+        Some((auto.auto_adjust_min_value?, auto.auto_adjust_max_value?))
+    }
+
     #[cfg(test)]
     pub(crate) fn is_read_only(&self) -> bool {
         self.is_read_only

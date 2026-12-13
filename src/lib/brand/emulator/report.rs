@@ -12,7 +12,7 @@ use super::command::Command;
 use super::land::{Coast, LAND_DEPTH};
 use super::marks;
 use super::processing::{EXPANSION_BEAMS, Processing, SIDE_LOBE_BEAMS, halo_preset};
-use super::receiver::Receiver;
+use super::receiver::{PERCENT_TO_WIRE, Receiver};
 use super::spin_up::SpinUp;
 use super::stay_on::StayOn;
 use super::world::{Echo, EmulatorWorld, TURN_RADIUS, TurnProgress};
@@ -496,6 +496,11 @@ impl EmulatorReportReceiver {
                                 .set_rain(value, cv.auto.filter(|_| self.rain_has_auto)),
                         }
                         self.report_receiver();
+                        if cv.id == ControlId::Sea
+                            && let Ok(offset) = cv.auto_as_f64()
+                        {
+                            self.set_sea_offset(offset);
+                        }
                     }
                     Err(e) => {
                         let e = RadarError::ControlError(e);
@@ -889,6 +894,24 @@ impl EmulatorReportReceiver {
             (Some(start), Some(end)) => in_sector(angle, start, end),
             _ => false,
         })
+    }
+
+    /// The offset on automatic sea clutter, for a model that has one. The
+    /// picture does not use it: it is kept as the radar reports it.
+    fn set_sea_offset(&self, offset: f64) {
+        let controls = &self.common.info.controls;
+        let Some((min, max)) = controls
+            .get(&ControlId::Sea)
+            .and_then(|c| c.item().auto_adjust_bounds())
+        else {
+            return;
+        };
+        // both numbers go in as the wire has them
+        let (sea, _) = self.receiver.sea_on_wire();
+        let offset = offset.clamp(min, max) * PERCENT_TO_WIRE;
+        if let Err(e) = controls.set_value_with_many_auto(&ControlId::Sea, sea, offset) {
+            log::warn!("{}: {}", self.common.key, e);
+        }
     }
 
     /// Report the gain, sea and rain settings the picture is drawn with

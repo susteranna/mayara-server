@@ -9,9 +9,7 @@ use crate::Cli;
 use crate::brand::navico::{self, Model};
 use crate::radar::RadarInfo;
 use crate::radar::range::Ranges;
-use crate::radar::settings::{
-    ControlId, HAS_AUTO_NOT_ADJUSTABLE, SharedControls, new_auto, new_list,
-};
+use crate::radar::settings::{AutomaticValue, ControlId, SharedControls, new_auto, new_list};
 use crate::stream::SignalKDelta;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -122,10 +120,21 @@ impl EmulatedModel {
             // What a plotter offers on a HALO20+, which is less than the
             // radar's protocol knows
             Self::Halo20Plus => {
-                // the emulated receiver takes sea control as the 4G's
+                // the emulated receiver takes sea control as the 4G's, with
+                // the Halo's offset on automatic sea clutter beside it
                 info.controls.add(
-                    new_auto(ControlId::Sea, 0., 100., HAS_AUTO_NOT_ADJUSTABLE)
-                        .wire_scale_factor(2.55, false),
+                    new_auto(
+                        ControlId::Sea,
+                        0.,
+                        100.,
+                        AutomaticValue {
+                            has_auto: true,
+                            has_auto_adjustable: true,
+                            auto_adjust_min_value: Some(-50.),
+                            auto_adjust_max_value: Some(50.),
+                        },
+                    )
+                    .wire_scale_factor(2.55, false),
                 );
                 info.controls
                     .set_requestable_values(&ControlId::Mode, vec![0, 1, 2, 4, 5]);

@@ -56,7 +56,7 @@ const AUTO_SEA_BY_STATE: [f64; 3] = [30.0, AUTO_SEA, 65.0];
 const SEA_STATE: f64 = 0.35;
 
 /// Gain and sea travel as 0 to 255 on the wire, and are set as 0 to 100
-const PERCENT_TO_WIRE: f64 = 2.55;
+pub(super) const PERCENT_TO_WIRE: f64 = 2.55;
 
 const CLUTTER_SEED: u64 = 0xc1a7_0001;
 const NOISE_SEED: u64 = 0xc1a7_0002;
