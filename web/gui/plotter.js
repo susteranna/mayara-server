@@ -437,6 +437,7 @@ function size() {
 }
 
 function show() {
+  remember(panes[active]?.id);
   for (const [i, it] of panes.entries()) {
     it.element.classList.toggle("active", i === active);
     it.element.style.display = single && i !== active ? "none" : "";
@@ -1107,6 +1108,25 @@ function menu() {
   $("menu").scrollTop = scrolled;
 }
 
+/* The radar last on the screen, kept in the browser for the next start; storage may be absent or refuse */
+const LAST_RADAR = "plotter.radar";
+
+function remember(id) {
+  try {
+    if (id && localStorage.getItem(LAST_RADAR) !== id) localStorage.setItem(LAST_RADAR, id);
+  } catch (error) {
+    // not remembered: the next start takes the first radar
+  }
+}
+
+function remembered() {
+  try {
+    return localStorage.getItem(LAST_RADAR);
+  } catch (error) {
+    return null;
+  }
+}
+
 /* Put the radar of `it` on the screen, with that range selected */
 function showRadar(it) {
   panes = all.filter((other) => other.type === it.type);
@@ -1132,7 +1152,7 @@ async function start() {
     all.push(it);
   }
   if (!all.length) $("panes").textContent = "No radar found";
-  else showRadar(all[0]);
+  else showRadar(all.find((it) => it.id === remembered()) || all[0]);
   for (const it of all) {
     await poll(it);
     listen(it);
