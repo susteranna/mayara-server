@@ -16,15 +16,23 @@ const COLOURS = [
   [0, 0, 0, 0], [0, 60, 120, 110], [0, 110, 170, 140], [0, 160, 160, 180], [0, 200, 90, 255], [60, 220, 30, 255],
   [200, 220, 0, 255], [240, 140, 0, 255], ...Array(8).fill([225, 22, 8, 255]),
 ];
-// past the strengths: as the strongest up to where this radar's legend starts its trails (a Halo's Doppler values are
-// there), then the 32 ages of a target trail in mayara's grey, newest first
+// past the strengths: as the strongest up to where this radar's legend starts its trails, but VelocityTrack's two kinds
+// in the plotter's colours (yellow approaching, purple going away; red stays what is still or moves with us), then the
+// 32 ages of a target trail in mayara's grey, newest first
 const SHADES = 64;
-const shades = (colours, trails) => [
-  ...colours,
-  ...Array(trails - colours.length).fill(colours[15]),
-  ...Array.from({ length: 32 }, (_, age) => [255 - 6 * age, 255 - 6 * age, 255 - 6 * age, 255]),
-  ...Array(SHADES - trails - 32).fill([0, 0, 0, 0]),
-];
+const APPROACHING = [255, 216, 0, 255];
+const RECEDING = [170, 40, 220, 255];
+const shades = (colours, trails, legend = {}) => {
+  const list = [...colours, ...Array(trails - colours.length).fill(colours[15])];
+  for (const [range, colour] of [[legend.dopplerApproaching, APPROACHING], [legend.dopplerReceding, RECEDING]]) {
+    for (let i = 0; range && i < range[1]; i++) list[range[0] + i] = colour;
+  }
+  return [
+    ...list,
+    ...Array.from({ length: 32 }, (_, age) => [255 - 6 * age, 255 - 6 * age, 255 - 6 * age, 255]),
+    ...Array(SHADES - trails - 32).fill([0, 0, 0, 0]),
+  ];
+};
 
 const $ = (id) => document.getElementById(id);
 // every range of every radar, and those of the radar on show
@@ -33,7 +41,11 @@ let panes = [];
 let active = 0;
 let single = true;
 // what the plotter itself remembers, for every radar
-const view = { rings: true, markers: true, compass: true, headingLine: true, lookAhead: false, palette: 0, plotter: "Zeus3", zoneTrack: false };
+const view = {
+  rings: true, markers: true, compass: true, headingLine: true, lookAhead: false, palette: 0, plotter: "Zeus3", zoneTrack: false,
+  // 0 heading up, 1 north up, 2 course up
+  orientation: 0, thresholdForAll: true, symbology: true, northIndicator: true, relativeBearings: false,
+};
 
 async function api(path, body) {
   const response = await fetch(apiBase(RADARS + path), body === undefined ? undefined : {
@@ -104,12 +116,15 @@ precision highp float;
 uniform sampler2D picture, colours;
 uniform vec2 boat;          // pixels from the bottom left
 uniform float reach;        // pixels to the last sample of a spoke
+uniform float turned;       // how far the picture is turned clockwise, in turns
+uniform float cut;          // strengths up to this are not shown (the plotter's threshold)
 void main() {
   vec2 d = gl_FragCoord.xy - boat;
   float r = length(d) / reach;
   if (r >= 1.0) discard;
-  float turn = fract(atan(d.x, d.y) / 6.28318530718);
+  float turn = fract(atan(d.x, d.y) / 6.28318530718 - turned);
   float strength = texture2D(picture, vec2(r, turn)).r * 255.0;
+  if (strength < cut + 0.5) discard;
   gl_FragColor = texture2D(colours, vec2((strength + 0.5) / 64.0, 0.5));
 }`;
 
@@ -150,6 +165,7 @@ function renderer(canvas) {
   gl.enable(gl.BLEND);
   gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
   let trails = 19;
+  let marks = {};
   texture(1, gl.RGBA, SHADES, 1, new Uint8Array(shades(PALETTES[view.palette].colours, trails).flat()));
   const empty = new Uint8Array(SAMPLES * SPOKES);
   texture(0, gl.LUMINANCE, SAMPLES, SPOKES, empty);
@@ -157,12 +173,15 @@ function renderer(canvas) {
   gl.uniform1i(gl.getUniformLocation(program, "colours"), 1);
   const boat = gl.getUniformLocation(program, "boat");
   const reach = gl.getUniformLocation(program, "reach");
+  const turned = gl.getUniformLocation(program, "turned");
+  const cut = gl.getUniformLocation(program, "cut");
   gl.activeTexture(gl.TEXTURE0);
   return {
-    paint(colours, from = trails) {
+    paint(colours, from = trails, legend = marks) {
       trails = from;
+      marks = legend;
       gl.activeTexture(gl.TEXTURE1);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, SHADES, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(shades(colours, trails).flat()));
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, SHADES, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(shades(colours, trails, marks).flat()));
       gl.activeTexture(gl.TEXTURE0);
     },
     put(angle, data) {
@@ -172,11 +191,13 @@ function renderer(canvas) {
     clear() {
       gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, SAMPLES, SPOKES, gl.LUMINANCE, gl.UNSIGNED_BYTE, empty);
     },
-    draw(x, y, pixels) {
+    draw(x, y, pixels, turns = 0, weakest = 0) {
       gl.viewport(0, 0, canvas.width, canvas.height);
       gl.clear(gl.COLOR_BUFFER_BIT);
       gl.uniform2f(boat, x, canvas.height - y);
       gl.uniform1f(reach, pixels);
+      gl.uniform1f(turned, turns);
+      gl.uniform1f(cut, weakest);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
     },
   };
@@ -203,6 +224,8 @@ function scale(pane, width, height, x, y, pixels, range) {
   c.font = "20px Open Sans, Segoe UI, sans-serif";
   c.textAlign = "center";
   c.textBaseline = "middle";
+  // Symbology off leaves the echoes only
+  if (!view.symbology) return;
   const rings = range <= NM / 4 + 1 ? 2 : 4;
   const beyond = Math.floor((Math.hypot(width, height) / pixels) * rings);
   for (let i = 1; i <= beyond; i++) {
@@ -222,8 +245,13 @@ function scale(pane, width, height, x, y, pixels, range) {
   c.strokeStyle = "#ccc";
   c.fillStyle = "#fff";
   c.font = "16px Open Sans, Segoe UI, sans-serif";
+  // where the bow and north stand on the screen, in degrees clockwise from the top
+  const bow = turned(pane) * 360;
+  const north = bow - (pane.heading || 0);
+  // the scale reads true bearings, or bearings from the bow
+  const zero = view.relativeBearings || pane.heading === null ? bow : north;
   for (let degrees = 0; view.compass && degrees < 360; degrees += 15) {
-    const a = (degrees * Math.PI) / 180;
+    const a = ((degrees + zero) * Math.PI) / 180;
     const [sin, cos] = [Math.sin(a), Math.cos(a)];
     // from the boat to the scale, wherever the boat is in the pane
     const up = y - middle;
@@ -237,7 +265,13 @@ function scale(pane, width, height, x, y, pixels, range) {
     c.stroke();
     if (long) c.fillText(String(degrees).padStart(3, "0"), x + (r + 15) * sin, y - (r + 13) * cos);
   }
+  if (view.northIndicator && pane.heading !== null) {
+    const a = (north * Math.PI) / 180;
+    const r = radius - 34;
+    c.fillText("N", x + r * Math.sin(a), y - r * Math.cos(a));
+  }
   drawZones(c, pane, x, y, pixels / range);
+  drawAis(c, pane, x, y, pixels / range);
   // the sectors that are not transmitted, while their menu is open
   if (!$("menu").hidden && path[path.length - 1]?.startsWith("sector")) {
     c.strokeStyle = "#e6e";
@@ -247,7 +281,8 @@ function scale(pane, width, height, x, y, pixels, range) {
       for (const angle of [sector.value, sector.endValue]) {
         c.beginPath();
         c.moveTo(x, y);
-        c.lineTo(x + height * Math.sin(angle), y - height * Math.cos(angle));
+        const shown = angle + (bow * Math.PI) / 180;
+        c.lineTo(x + height * Math.sin(shown), y - height * Math.cos(shown));
         c.stroke();
       }
     }
@@ -257,7 +292,8 @@ function scale(pane, width, height, x, y, pixels, range) {
   c.lineWidth = 1.5;
   c.beginPath();
   c.moveTo(x, y);
-  c.lineTo(x, y - (y - middle + radius));
+  const long = y - middle + radius;
+  c.lineTo(x + long * Math.sin((bow * Math.PI) / 180), y - long * Math.cos((bow * Math.PI) / 180));
   c.stroke();
 }
 
@@ -277,7 +313,7 @@ function pane(id, name, type) {
   const element = document.createElement("section");
   element.className = "pane";
   element.innerHTML = `<canvas class="echoes"></canvas><canvas class="scale"></canvas>
-    <div class="title"><div class="name"></div><div class="range"></div><div class="mode">HU<br>RM</div></div>
+    <div class="title"><div class="name"></div><div class="range"></div><div class="mode">HU<br>RM</div><div class="scene"></div></div>
     <div class="dials"></div><div class="timer"></div><div class="quick" hidden></div><div class="standby"></div>
     <div class="zoom"><button type="button" data-step="-1" aria-label="Range in">−</button>
     <button type="button" data-step="1" aria-label="Range out">+</button></div>`;
@@ -293,7 +329,13 @@ function pane(id, name, type) {
     name,
     type,
     halo: type !== "4G",
-    seaMode: "Harbour",
+    // true heading in degrees as the spokes give it, and the course held for course up
+    heading: null,
+    course: 0,
+    // the plotter's own, per radar source
+    threshold: 30,
+    // switched off from the Standby menu (a 4G)
+    switchedOff: false,
     seen: "",
     controls: {},
     // choices sent and not yet reported back
@@ -366,12 +408,30 @@ function listen(it) {
         it.picture?.clear();
         it.spokeRange = spoke.range;
       }
+      // every spoke with a heading says where the bow points
+      if (scenes?.noHeading) it.heading = null;
+      else if (spoke.bearing !== undefined) {
+        const first = it.heading === null;
+        it.heading = (((spoke.bearing - spoke.angle + SPOKES) % SPOKES) * 360) / SPOKES;
+        // the menu offers the orientations once there is a heading
+        if (first) refresh();
+      }
       if (spoke.data) it.picture?.put(spoke.angle, spoke.data);
     });
   };
   socket.onclose = () => setTimeout(() => listen(it), 2000);
 }
 
+
+/* How far the picture stands turned from heading up, in turns */
+function turned(it) {
+  if (it.heading === null || !view.orientation) return 0;
+  const up = view.orientation === 1 ? 0 : it.course;
+  return (((it.heading - up + 360) % 360) / 360);
+}
+
+/* Weather and Bird show everything; else the plotter's threshold, in the radar's strengths */
+const threshold = (it) => (it.halo && [4, 5].includes(value(it, "mode")) ? 0 : it.threshold);
 
 function frame() {
   for (const it of panes) {
@@ -385,7 +445,7 @@ function frame() {
     const pixels = Math.min((h / 2) * RANGE_SHARE, (w / 2) * 1.2);
     const sectors = JSON.stringify(SECTORS.map((id) => it.controls[id]));
     const zones = JSON.stringify([...ZONES.map((id) => it.controls[id]), it.draft]);
-    const key = `${w} ${h} ${y} ${range} ${Object.values(view)} ${path} ${$("menu").hidden} ${sectors} ${zones} ${lost(it)}`;
+    const key = `${w} ${h} ${y} ${range} ${Object.values(view)} ${path} ${$("menu").hidden} ${sectors} ${zones} ${lost(it)} ${Math.round(turned(it) * 720)} ${it.heading === null ? "" : Math.round(it.heading)} ${JSON.stringify(scenes?.ais)}`;
     if (key !== it.drawn) {
       for (const canvas of [it.echoes, it.overlay]) [canvas.width, canvas.height] = [w, h];
       scale(it, w, h, x, y, pixels, range);
@@ -393,9 +453,9 @@ function frame() {
     }
     const transmitting = value(it, "power") === 2;
     // in Power Save the last picture stays on the screen, grey, until the radar transmits again
-    if (!transmitting && !saving(it)) it.picture?.clear();
+    if ((!transmitting && !saving(it)) || scenes?.radarLost) it.picture?.clear();
     it.echoes.classList.toggle("frozen", !transmitting && saving(it));
-    it.picture?.draw(x, y, pixels * ((it.spokeRange || range) / range));
+    it.picture?.draw(x, y, pixels * ((it.spokeRange || range) / range), turned(it), Math.round(threshold(it) * 0.08));
   }
   requestAnimationFrame(frame);
 }
@@ -411,6 +471,7 @@ function popup(it) {
 function level(it, id) {
   const control = it.controls[id] || {};
   if (id === "mode") return MODE_SHORT[control.value] ?? "";
+  if (id === "sea" && control.auto && !it.halo) return control.autoValue >= 1 ? "Ofsh" : "Hrbr";
   return control.auto ? "AUTO" : String(Math.round(control.value ?? 0));
 }
 
@@ -457,6 +518,7 @@ function show() {
     const metric = range < NM / 8 - 1;
     const label = range ? (metric ? `${range} m` : it.labels[range] || `${range} m`) : "";
     const [figure, unit] = label.split(" ");
+    it.element.querySelector(".mode").innerHTML = `${["HU", "NU", "CU"][it.heading === null ? 0 : view.orientation]}<br>RM`;
     it.element.querySelector(".range").innerHTML = figure ? `${figure}<small>${(unit || "").toUpperCase()}</small>` : "";
     const dials = ["gain", "sea", "rain", ...(it.halo ? ["mode"] : [])]
       .map((id) => {
@@ -572,7 +634,95 @@ async function poll(it) {
 /* ---------- the menus, as a Zeus has them ---------- */
 
 // the menus with their own button on the header bar
-const FROM_HEADER = ["settings", "view", "plotter"];
+const FROM_HEADER = ["settings", "view", "plotter", "scenario"];
+
+/* Training scenarios: the boat simulator (`serve-radar`, started with the desktop icon) holds them and says what AIS
+   hears; its answer is kept here. Null while it is not running. */
+const SCENARIOS = "http://localhost:3042/scenes";
+const OWN_BOATS = ["No scenario", "Moored in harbour", "At anchor", "Under way at 6 kn"];
+let scenes = null;
+let scenesShown = "";
+
+async function askScenes(choice) {
+  try {
+    // text, so the browser sends it without asking first
+    const options = choice ? { method: "POST", headers: { "Content-Type": "text/plain" }, body: JSON.stringify(choice) } : {};
+    const answer = await fetch(SCENARIOS, options);
+    scenes = answer.ok ? await answer.json() : null;
+  } catch (error) {
+    scenes = null;
+  }
+  // the menu is built again on a change of the choice only: a button replaced under the finger loses the tap
+  const shown = scenes ? `${scenes.own} ${scenes.on}` : "none";
+  if (shown !== scenesShown) {
+    scenesShown = shown;
+    refresh();
+  }
+  for (const it of panes) {
+    it.element.querySelector(".scene").textContent = scenes?.status || "";
+    it.element.querySelector(".standby").textContent = message(it);
+  }
+}
+
+function scenarioMenu(it) {
+  if (!scenes) return [absent("Scenarios", "start the simulator with its desktop icon")];
+  const { own, on, list } = scenes;
+  const head = (text) => make("h3", text, { className: "group" });
+  const items = [head("Our own boat")];
+  OWN_BOATS.forEach((name, i) =>
+    items.push(item(name, "", () => askScenes({ own: i, on }), { className: own === i ? "chosen" : "" })),
+  );
+  let group = "";
+  for (const s of list) {
+    if (s.group !== group) items.push(head((group = s.group)));
+    const ticked = on.includes(s.n);
+    const toggle = () => askScenes({ own: own || s.needs || 1, on: ticked ? on.filter((n) => n !== s.n) : [...on, s.n] });
+    const only = s.halo && !it.halo ? " (HALO only)" : "";
+    const button = item(`S${s.n} ${s.name}`, s.why + only, toggle, { className: ticked ? "tick on" : "tick" });
+    button.disabled = Boolean(only);
+    items.push(button);
+  }
+  items.push(head("Recordings"), absent("M9 Replay a recording", "tools\\replay-radar.ps1 in radar-simulator"));
+  return items;
+}
+
+/* What AIS says is about: a triangle where the last report put her, pointing where it says, two minutes of speed ahead */
+function drawAis(c, pane, x, y, perMetre) {
+  if (!view.symbology || pane.heading === null || !scenes?.ais?.length) return;
+  const bow = turned(pane) * 360;
+  const north = bow - pane.heading;
+  const rad = (degrees) => ((degrees + north) * Math.PI) / 180;
+  c.save();
+  c.strokeStyle = "#4ec3ff";
+  c.fillStyle = "#4ec3ff";
+  c.lineWidth = 2;
+  c.font = "14px sans-serif";
+  c.textAlign = "left";
+  for (const boat of scenes.ais) {
+    const at = rad(boat.bearing);
+    const [px, py] = [x + boat.range * perMetre * Math.sin(at), y - boat.range * perMetre * Math.cos(at)];
+    const course = rad(boat.cog);
+    const ahead = boat.sog * 120 * perMetre;
+    c.globalAlpha = scenes.status.includes("AIS lost") && boat.age > 20 ? 0.4 : 1;
+    c.setLineDash([6, 4]);
+    c.beginPath();
+    c.moveTo(px, py);
+    c.lineTo(px + ahead * Math.sin(course), py - ahead * Math.cos(course));
+    c.stroke();
+    c.setLineDash([]);
+    // without a heading the symbol points north, whatever she does
+    const nose = rad(boat.heading ?? 0);
+    const corner = (turn, length) => [px + length * Math.sin(nose + turn), py - length * Math.cos(nose + turn)];
+    c.beginPath();
+    c.moveTo(...corner(0, 13));
+    c.lineTo(...corner(2.5, 9));
+    c.lineTo(...corner(-2.5, 9));
+    c.closePath();
+    c.stroke();
+    c.fillText(boat.name, px + 12, py - 6);
+  }
+  c.restore();
+}
 // whose menus the page shows. A Zeus3 lists VelocityTrack where a Zeus3S or Zeus S has AutoTrack
 const PLOTTERS = ["Zeus3", "Zeus3S", "Zeus S"];
 // not offered yet
@@ -589,7 +739,9 @@ const NAMES = {
   antennaStarboard: "X-axis (starboard)", antennaHeight: "Height", doppler: "VelocityTrack",
 };
 const SCAN_SPEEDS = { 4: ["Off", "Medium", "Medium-High"], halo: { 0: "Off", 1: "Medium", 2: "Medium-High", 3: "High" } };
-const TRAILS = { 0: "Off", 1: "15 s", 2: "30 s", 3: "1 min", 4: "3 min" };
+// 6 is mayara's longest (10 minutes); it stands for the plotter's Continuous
+const TRAILS = { 0: "Off", 1: "15 s", 2: "30 s", 3: "1 min", 4: "3 min", 6: "Continuous" };
+const ORIENTATIONS = ["Heading up", "North up", "Course up"];
 const VELOCITY_TRACK = { 0: "Off", 1: "Normal", 2: "Approaching only" };
 const KNOT = NM / 3600;
 // HALO timed transmit, which a B&G plotter calls Power Save: its choices on a Zeus
@@ -625,6 +777,17 @@ let held = false;
 
 function make(tag, text, properties) {
   return Object.assign(document.createElement(tag), { textContent: text }, properties);
+}
+
+/* A message of the plotter, closed with OK */
+function warn(text) {
+  const window_ = make("div", "", { className: "window" });
+  const keys = make("div", "", { className: "keys" });
+  keys.append(make("button", "OK", { type: "button", onclick: () => window_.remove() }));
+  const box = make("div", "", { className: "box" });
+  box.append(make("p", text), keys);
+  window_.append(box);
+  document.body.append(window_);
 }
 
 function refresh() {
@@ -733,21 +896,19 @@ function auto(it, id, text) {
 /* One sea clutter slider, as on the plotter: while a HALO is on auto it sets how far below or above what it finds itself */
 function seaSlider(it) {
   const definition = it.definitions.sea;
-  if (!definition.hasAutoAdjustable || !it.controls.sea?.auto) return slider(it, "sea");
+  if (!it.halo || !definition.hasAutoAdjustable || !it.controls.sea?.auto) return slider(it, "sea");
   return bar(NAMES.sea || definition.name, definition.autoAdjustMinValue, definition.autoAdjustMaxValue, 1,
     Math.round(it.controls.sea.autoValue ?? 0), "", (v) => set(it, "sea", { auto: true, autoValue: v }),
     (v) => (Number(v) ? `A${v > 0 ? "+" : ""}${v}` : "Auto"));
 }
 
 /* Manual, harbour or offshore: the 4G's kinds of sea clutter */
-const seaModeNow = (it) => (it.controls.sea?.auto ? it.seaMode : "Manual");
+const seaModeNow = (it) => (!it.controls.sea?.auto ? "Manual" : it.controls.sea.autoValue >= 1 ? "Offshore" : "Harbour");
 
 function seaModes(it) {
   return ["Manual", "Harbour", "Offshore"].map((mode) =>
-    item(mode, "", () => {
-      it.seaMode = mode;
-      return set(it, "sea", { auto: mode !== "Manual" });
-    }, { className: seaModeNow(it) === mode ? "chosen" : "" }),
+    item(mode, "", () => set(it, "sea", mode === "Manual" ? { auto: false } : { auto: true, autoValue: mode === "Offshore" ? 1 : 0 }),
+      { className: seaModeNow(it) === mode ? "chosen" : "" }),
   );
 }
 
@@ -803,9 +964,9 @@ function drawZones(c, pane, x, y, perMetre) {
     if (!zone.enabled || !zone.range) continue;
     const outer = zone.range * perMetre;
     const inner = (zone.range - zone.depth) * perMetre;
-    // a bearing is clockwise from the bow, a canvas angle from the right
+    // a bearing is clockwise from the bow (which may stand turned on the screen), a canvas angle from the right
     const half = zone.circle ? 180 : zone.width / 2;
-    const [from, to] = [zone.bearing - half - 90, zone.bearing + half - 90].map((d) => (d * Math.PI) / 180);
+    const [from, to] = [zone.bearing - half - 90, zone.bearing + half - 90].map((d) => ((d + turned(pane) * 360) * Math.PI) / 180);
     c.strokeStyle = c.fillStyle = ZONE_COLOURS[i];
     c.beginPath();
     c.arc(x, y, outer, from, to);
@@ -871,6 +1032,35 @@ function views() {
    "No Radar" at once; "No Spoke Data" is an error of the radar, not a state (owner 2026-12-13). */
 const lost = (it) => value(it, "power") === 0;
 
+/* The question a Zeus3 asks before it turns a 4G off */
+function askPowerOff(it) {
+  const window_ = make("div", "", { className: "window" });
+  const close = () => window_.remove();
+  const keys = make("div", "", { className: "keys" });
+  keys.append(
+    make("button", "Cancel", { type: "button", onclick: close }),
+    make("button", "OK", {
+      type: "button",
+      onclick: async () => {
+        close();
+        it.switchedOff = true;
+        await set(it, "power", { value: 0 });
+        refresh();
+      },
+    }),
+  );
+  const box = make("div", "", { className: "box" });
+  box.append(make("p", "Are you sure you want to turn off radar power?"), keys);
+  window_.append(box);
+  document.body.append(window_);
+}
+
+async function powerOnAndTransmit(it) {
+  it.switchedOff = false;
+  await set(it, "power", { value: 1 });
+  await set(it, "power", { value: 2 });
+}
+
 async function supply(on) {
   for (const it of panes) {
     if (!on && saving(it)) await stopSaving(it);
@@ -881,13 +1071,16 @@ async function supply(on) {
 /* What the plotter writes across the picture */
 function message(it) {
   const power = value(it, "power");
+  if (scenes?.radarLost) return "No Radar";
   if (power === 2) return "";
   if (power === 1) return "Radar is in Standby";
+  if (power === 0 && it.switchedOff) return "Radar is Off";
   // not yet seen on a Zeus3: what it writes while a radar starts
   return power === 3 ? "Radar is starting" : "No Radar";
 }
 
 const PAGES = {
+  scenario: scenarioMenu,
   view: views,
   plotter: () =>
     PLOTTERS.map((name) =>
@@ -900,6 +1093,7 @@ const PAGES = {
     ),
   main(it) {
     const power = value(it, "power");
+    if (power === 0 && it.switchedOff) return [item("Transmit", "", () => powerOnAndTransmit(it)), to("Sources", "sources", it.name)];
     // as the Zeus3 has it for a radar that is gone: Transmit does nothing, the source is marked
     if (power === 0) return [item("Transmit", "", () => {}), to("Sources", "sources", `(Invalid) ${it.name}`)];
     // while Power Save runs an open menu has paused it: the menu is the one of a transmitting radar
@@ -909,7 +1103,7 @@ const PAGES = {
         to("Sources", "sources", it.name),
         ...powerSave(it),
         // a HALO has no power off on the plotter
-        power === 1 && !it.halo ? item("Power off", "", () => set(it, "power", { value: 0 }), { className: "stop" }) : null,
+        power === 1 && !it.halo ? item("Power off", "", () => askPowerOff(it), { className: "stop" }) : null,
       ];
     }
     return [
@@ -925,7 +1119,7 @@ const PAGES = {
   },
   // the rows as the plotter lists them; the first depends on the plotter
   tracking: (it) => [
-    view.plotter === "Zeus3" ? setting(it, "doppler") : absent("AutoTrack", "not simulated yet"),
+    absent("AutoTrack", "not simulated yet"),
     tick("ZoneTrack", view.zoneTrack, () => (view.zoneTrack = !view.zoneTrack)),
     ...ZONES.map((id, i) =>
       view.zoneTrack && it.definitions[id] ? to(`Zone ${i + 1}`, `zone:${id}`) : absent(`Zone ${i + 1}`, "ZoneTrack is off"),
@@ -989,7 +1183,10 @@ const PAGES = {
     };
     return [
       setting(it, "noiseRejection"),
-      absent("Threshold", "30% (the plotter's own)"),
+      it.halo && [4, 5].includes(value(it, "mode"))
+        ? absent("Threshold", "0% (set by the mode)")
+        : it.halo && value(it, "mode") !== 0 ? absent("Threshold", `${it.threshold}% (set by the mode)`)
+        : to("Threshold", "threshold", `${it.threshold}%`),
       expansion(),
       setting(it, "interferenceRejection"),
       setting(it, "targetSeparation"),
@@ -998,21 +1195,39 @@ const PAGES = {
     ];
   },
   more: (it) => [
+    view.plotter === "Zeus3" && it.definitions.doppler ? setting(it, "doppler") : null,
     to("Palette", "palette", PALETTES[view.palette].name),
-    absent("Orientation", "Heading up"),
-    item("Position", view.lookAhead ? "Look ahead" : "Centre", () => (view.lookAhead = !view.lookAhead)),
-    absent("Symbology"),
+    it.heading === null ? absent("Orientation", "Heading up (no heading)") : to("Orientation", "orientation", ORIENTATIONS[view.orientation]),
+    to("Position", "position", view.lookAhead ? "Look ahead" : "Centre"),
+    tick("Symbology", view.symbology, () => (view.symbology = !view.symbology)),
     it.definitions.targetTrails ? to("Target trails", "trails", TRAILS[value(it, "targetTrails")] ?? now(it, "targetTrails"))
       : absent("Target trails", "not in this mayara"),
     absent("EBL/VRM"),
   ],
-  // the plotter's list; mayara has no continuous trails
+  orientation: (it) =>
+    ORIENTATIONS.map((name, i) =>
+      item(name, "", () => {
+        view.orientation = i;
+        for (const other of all) other.course = other.heading || 0;
+      }, { className: view.orientation === i ? "chosen" : "" }),
+    ),
+  position: () => [
+    item("Centre", "", () => (view.lookAhead = false), { className: view.lookAhead ? "" : "chosen" }),
+    item("Look ahead", "", () => (view.lookAhead = true), { className: view.lookAhead ? "chosen" : "" }),
+    absent("Offset..."),
+    view.orientation === 0
+      ? item("True motion", "", () => warn("True motion mode is not allowed under Head-up mode"))
+      : absent("True motion", "not simulated yet"),
+  ],
+  threshold: (it) => [
+    bar("Threshold", 0, 100, 10, it.threshold, "%", (v) => (it.threshold = v)),
+  ],
+  // the plotter's list
   trails: (it) => [
     ...Object.entries(TRAILS).map(([v, text]) =>
       item(text, "", () => set(it, "targetTrails", { value: Number(v) }),
         { className: value(it, "targetTrails") === Number(v) ? "chosen" : "" }),
     ),
-    absent("Continuous", "not in mayara"),
   ],
   doppler: (it) => [
     ...options(it, "doppler"),
@@ -1021,7 +1236,13 @@ const PAGES = {
   // the radar takes metres a second; a plotter shows knots
   dopplerSettings: (it) => [
     bar("Speed threshold", 0, 30, 0.1, Math.round((value(it, "dopplerSpeedThreshold") / KNOT) * 10) / 10 || 0, " kn",
-      (v) => set(it, "dopplerSpeedThreshold", { value: Math.round(v * KNOT * 100) / 100 })),
+      async (v) => {
+        const body = { value: Math.round(v * KNOT * 100) / 100 };
+        for (const other of view.thresholdForAll ? all.filter((o) => o.definitions.dopplerSpeedThreshold) : [it]) {
+          await set(other, "dopplerSpeedThreshold", body);
+        }
+      }),
+    tick("Use this speed threshold for all radar sources", view.thresholdForAll, () => (view.thresholdForAll = !view.thresholdForAll)),
   ],
   palette: () =>
     PALETTES.map((palette, i) =>
@@ -1037,13 +1258,13 @@ const PAGES = {
   settings() {
     const shows = (text, key) => tick(text, view[key], () => (view[key] = !view[key]));
     return [
-      absent("North indicator"),
+      shows("North indicator", "northIndicator"),
       shows("Range rings", "rings"),
       shows("Range markers", "markers"),
       shows("Compass", "compass"),
       shows("Heading line", "headingLine"),
       absent("Active route"),
-      absent("Bearings"),
+      item("Bearings", view.relativeBearings ? "°R" : "°T", () => (view.relativeBearings = !view.relativeBearings)),
       absent("Data bar"),
       absent("Vessels and Tracked Targets"),
       absent("Safe ring"),
@@ -1069,6 +1290,16 @@ const PAGES = {
       line("Software version", it.controls.firmwareVersion?.value || "simulated"),
       line("Operating hours", Math.round((value(it, "transmitTime") || 0) / 3600)),
       line("Serial number", it.controls.serialNumber?.value),
+      // the features of the radar, as read on a 4G; a HALO's status page was not read
+      ...(it.halo ? [] : [
+        line("Target boost", "yes"),
+        line("Sea state", "yes"),
+        line("Target tracking", "yes"),
+        line("Local interference rejection", "yes"),
+        line("Fast scan", "Off / Medium / Medium-High"),
+        line("Sidelobe suppression", "yes"),
+        line("Multiradar", "yes"),
+      ]),
       line("Error codes", "none"),
     ];
   },
@@ -1088,6 +1319,7 @@ const PAGES = {
 
 /* The name shown above an opened page; a setting's own page is named after the setting */
 const MENU_TITLES = {
+  scenario: "Scenario",
   advanced: "Advanced",
   doppler: "VelocityTrack",
   dopplerSettings: "VelocityTrack settings",
@@ -1105,6 +1337,9 @@ const MENU_TITLES = {
   plotter: "Plotter",
   sidelobe: "Sidelobe suppression",
   sources: "Radar source",
+  orientation: "Orientation",
+  position: "Position",
+  threshold: "Threshold",
   tracking: "Target tracking",
   trails: "Target trails",
   adjust: "Adjust",
@@ -1183,7 +1418,7 @@ async function start() {
     it.ranges = range.validValues || capabilities.supportedRanges;
     it.labels = range.descriptions || {};
     it.definitions = capabilities.controls;
-    it.picture?.paint(PALETTES[view.palette].colours, capabilities.legend?.historyStart);
+    it.picture?.paint(PALETTES[view.palette].colours, capabilities.legend?.historyStart, capabilities.legend || {});
     all.push(it);
   }
   if (!all.length) $("panes").textContent = "No Radar";
@@ -1216,6 +1451,8 @@ async function start() {
   new ResizeObserver(size).observe($("panes"));
   setInterval(() => ($("clock").textContent = new Date().toLocaleTimeString("en-GB")), 500);
   requestAnimationFrame(frame);
+  await askScenes();
+  setInterval(() => askScenes(), 1000);
   // a check of the layout opens a page of the menu by its address: ?radar=Halo20%2B&menu=settings,installation
   const asked = new URLSearchParams(location.search);
   const radar = all.find((it) => it.type === asked.get("radar"));

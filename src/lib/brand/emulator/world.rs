@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::f64::consts::{PI, TAU};
 
 use super::marks::Mark;
+use super::scene;
 use crate::ais::AisVesselApi;
 use crate::radar::{GeoPosition, KN_TO_MS};
 
@@ -395,6 +396,24 @@ pub(crate) struct LocalCache {
     boats: Vec<LocalBoat>,
     /// Buoy positions in local coords (with radius squared)
     buoys: Vec<(f64, f64, f64)>,
+    /// Land of a scene, as local outlines with their strength
+    shores: Vec<(Vec<(f64, f64)>, u8)>,
+    /// Rain and birds of a scene
+    weather: scene::Weather,
+    /// Which of the boats hide what lies behind them
+    blocking: Vec<bool>,
+}
+
+/// About how long one turn of the antenna takes, for echoes that come and go
+const SWEEP_S: f64 = 2.5;
+
+/// Seconds since the first call
+fn age_of_world() -> f64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_secs_f64()
 }
 
 /// The simulated world
@@ -667,6 +686,45 @@ impl EmulatorWorld {
                 intensity: BOAT_INTENSITY,
             }
         };
+        // a scene given from outside takes the place of everything else
+        if let Some((given, age)) = scene::current() {
+            let turn = (age_of_world() / SWEEP_S) as usize;
+            let (boats, blocking) = given
+                .boats
+                .iter()
+                .enumerate()
+                // a weak echo is there some turns and gone others
+                .filter(|(i, b)| b.strength > 0 && (!b.flickers || (turn + i) % 5 < 2))
+                .map(|(_, b)| {
+                    let (x, y) = to_local(&GeoPosition::new(b.lat, b.lon));
+                    let (vx, vy) = (b.speed * b.course.sin(), b.speed * b.course.cos());
+                    let local = LocalBoat {
+                        x: x + vx * age,
+                        y: y + vy * age,
+                        vx,
+                        vy,
+                        radius: b.radius.max(min_radius),
+                        intensity: b.strength,
+                    };
+                    (local, b.blocks)
+                })
+                .unzip();
+            let local = |lat, lon| to_local(&GeoPosition::new(lat, lon));
+            self.cache = Some(LocalCache {
+                land_center: None,
+                boats,
+                buoys: Vec::new(),
+                shores: given
+                    .land
+                    .iter()
+                    .map(|(outline, s)| (outline.iter().map(|&(a, o)| local(a, o)).collect(), *s))
+                    .collect(),
+                weather: scene::Weather::new(&given, age, local),
+                blocking,
+            });
+            return;
+        }
+
         let ais = self.ais.iter().map(|echo| {
             let t = &echo.target;
             boat(&t.position, t.heading, t.speed, echo.radius)
@@ -715,12 +773,18 @@ impl EmulatorWorld {
                         (x, y, b.radius * b.radius)
                     })
                     .collect(),
+                shores: Vec::new(),
+                weather: scene::Weather::default(),
+                blocking: Vec::new(),
             }
         } else {
             LocalCache {
                 land_center: None,
                 boats: ais.chain(marks).collect(),
                 buoys: Vec::new(),
+                shores: Vec::new(),
+                weather: scene::Weather::default(),
+                blocking: Vec::new(),
             }
         });
     }
@@ -735,22 +799,66 @@ impl EmulatorWorld {
         let Some(cache) = &self.cache else {
             return Vec::new();
         };
+        let in_beam = |boat: &LocalBoat| {
+            let along = boat.x * sin_b + boat.y * cos_b;
+            let across = boat.x * cos_b - boat.y * sin_b;
+            let across = (across.abs() - along.max(0.0) * half_beam).max(0.0);
+            (along > -boat.radius && across < boat.radius).then(|| SpokeBoat {
+                along,
+                across,
+                radius: boat.radius,
+                intensity: boat.intensity,
+                closing_speed: boat.closing_speed(),
+            })
+        };
+        // how far the beam gets before a big ship or the shore stops it
+        let mut reach = f64::INFINITY;
+        for (boat, blocks) in cache.boats.iter().zip(&cache.blocking) {
+            if *blocks && let Some(hit) = in_beam(boat) {
+                reach = reach.min(hit.along + hit.radius);
+            }
+        }
+        let mut shores = Vec::new();
+        for (outline, strength) in &cache.shores {
+            if let Some((enter, leave)) = scene::land_span(outline, sin_b, cos_b) {
+                reach = reach.min(leave);
+                // as a boat lying on the spoke, from the near edge to the far one
+                shores.push(SpokeBoat {
+                    along: (enter + leave) / 2.0,
+                    across: 0.0,
+                    radius: ((leave - enter) / 2.0).max(4.0),
+                    intensity: *strength,
+                    closing_speed: 0.0,
+                });
+            }
+        }
         cache
             .boats
             .iter()
-            .filter_map(|boat| {
-                let along = boat.x * sin_b + boat.y * cos_b;
-                let across = boat.x * cos_b - boat.y * sin_b;
-                let across = (across.abs() - along.max(0.0) * half_beam).max(0.0);
-                (along > -boat.radius && across < boat.radius).then(|| SpokeBoat {
-                    along,
-                    across,
-                    radius: boat.radius,
-                    intensity: boat.intensity,
-                    closing_speed: boat.closing_speed(),
-                })
+            .enumerate()
+            .filter_map(|(i, boat)| {
+                let hit = in_beam(boat)?;
+                let blocks = cache.blocking.get(i).copied().unwrap_or(false);
+                (blocks || hit.along - hit.radius <= reach).then_some(hit)
             })
+            .chain(shores.into_iter().filter(|s| s.along - s.radius <= reach))
             .collect()
+    }
+
+    /// The return of a scene's rain or birds at `distance` meters on a spoke
+    pub(crate) fn weather_at(
+        &self,
+        sin_b: f64,
+        cos_b: f64,
+        distance: f64,
+        spoke: u16,
+        pixel: usize,
+        rotation: u32,
+    ) -> u8 {
+        self.cache.as_ref().map_or(0, |c| {
+            c.weather
+                .at(distance * sin_b, distance * cos_b, spoke, pixel, rotation)
+        })
     }
 
     /// Get the radar return at a given position

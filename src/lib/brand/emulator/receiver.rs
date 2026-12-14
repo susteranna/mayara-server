@@ -77,6 +77,8 @@ pub(crate) struct Receiver {
     clean_auto: bool,
     /// What sea control auto settles on, which the sea state moves
     auto_sea: f64,
+    /// The sea a scene gives, in place of `sea_state` (scene.rs)
+    pub(super) world_sea: Option<f64>,
 }
 
 impl Default for Receiver {
@@ -91,6 +93,7 @@ impl Default for Receiver {
             sea_state: SEA_STATE,
             clean_auto: false,
             auto_sea: AUTO_SEA,
+            world_sea: None,
         }
     }
 }
@@ -209,10 +212,10 @@ impl Receiver {
 
         // Sea clutter flickers from sweep to sweep: an exponential speckle
         // around its mean, as the waves move
-        let sea_state = if self.clean_auto && self.sea_auto {
-            0.0
-        } else {
-            self.sea_state
+        let sea_state = match self.world_sea {
+            Some(sea) => sea,
+            None if self.clean_auto && self.sea_auto => 0.0,
+            None => self.sea_state,
         };
         let clutter =
             sea_state * SEA_CLUTTER_AT_BOAT * close_in * -(1.0 - speckle(CLUTTER_SEED)).ln();

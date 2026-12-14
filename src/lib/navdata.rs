@@ -2602,6 +2602,9 @@ fn apply_signalk_value(values_entry: &Value, source: &str) {
     let value = &values_entry["value"];
     log::trace!("parse_signalk: path = '{}', value = {:?}", path, value);
     match path {
+        // a training scenario for the emulated radar (brand/emulator/scene.rs)
+        #[cfg(feature = "emulator")]
+        "simulator.radarScene" => crate::brand::emulator::scene::set(value),
         "navigation.position" => {
             let lat = value["latitude"].as_f64();
             let lon = value["longitude"].as_f64();

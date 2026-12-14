@@ -7,6 +7,7 @@ header button { position: absolute; right: 0; top: 0; height: 40px; width: 120px
 #settings-button { left: 0; right: auto; }
 #view-button { left: 121px; right: auto; }
 #plotter-button { left: 242px; right: auto; }
+#scenario-button { left: 363px; right: auto; }
 /* Raised 3D keys, as on the menu; the one whose menu is open stays pressed in. The key is drawn inside the button, so the
    button stays as high as the header to the finger. */
 header button { background: none; z-index: 0; }
@@ -18,7 +19,9 @@ header button[aria-expanded="true"]::before { top: 5px; bottom: 4px; background-
   box-shadow: 0 1px 0 rgba(255, 255, 255, 0.12), inset 0 3px 7px rgba(0, 0, 0, 0.9), inset 0 0 0 1px #f08c00; }
 main { position: relative; flex: 1; display: flex; min-height: 0; }
 #panes { flex: 1; display: flex; justify-content: center; align-items: flex-start; min-width: 0; min-height: 0; overflow: hidden; }
-.pane { position: relative; flex: none; overflow: hidden; border: 3px solid #666; }
+/* As on a Zeus3: an orange edge around the radar picture in use, none around the other; the edge's room is always there */
+.pane { position: relative; flex: none; overflow: hidden; border: 3px solid transparent; }
+.pane.active { border-color: #f08c00; }
 .pane.active .title .name { color: #f08c00; font-weight: 700; }
 .pane canvas { position: absolute; left: 0; top: 0; width: 100%; height: 100%; }
 .title { position: absolute; left: 8px; top: 6px; line-height: 1.15; pointer-events: none; text-shadow: 0 0 3px #000; }
@@ -26,6 +29,7 @@ main { position: relative; flex: 1; display: flex; min-height: 0; }
 .title .range { font-size: 40px; }
 .title .range small { font-size: 28px; margin-left: 8px; }
 .title .mode { font-size: 28px; }
+.title .scene { font-size: 20px; color: #f08c00; }
 .dials { position: absolute; right: 8px; top: 6px; }
 .dials button { display: block; width: 76px; height: 48px; margin-left: auto; background: none; }
 .quick { position: absolute; right: 8px; top: calc(160px * var(--k, 1)); width: 230px; max-height: calc(100% - 170px * var(--k, 1)); overflow-y: auto; background: #101418; border: 1px solid #555; }
@@ -56,6 +60,7 @@ main { position: relative; flex: 1; display: flex; min-height: 0; }
 :is(#menu, .quick) button.tick::after { content: ""; display: inline-block; width: 20px; height: 20px; margin-left: 10px; border: 2px solid #999; vertical-align: -4px; }
 :is(#menu, .quick) button.tick.on::after { background: #8ab000; border-color: #8ab000; }
 :is(#menu, .quick) button.stop { background: #b42318; }
+#menu h3.group { margin: 6px 10px 8px; font-size: 15px; font-weight: 700; color: #f08c00; }
 #menu button.back { background-color: #232b31; }
 /* Raised 3D on the menu only: keys stand up and go down when pressed; the menu's name is pressed in, so it is no key */
 #menu { padding: 4px 0; }

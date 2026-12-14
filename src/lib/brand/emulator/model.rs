@@ -113,10 +113,28 @@ impl EmulatedModel {
             .expect("Range is mandatory");
         match self {
             // The plotter has a sea state for a 4G too
-            Self::Gen4 => info.controls.add(new_list(
-                ControlId::SeaState,
-                &["Calm", "Moderate", "Rough"],
-            )),
+            Self::Gen4 => {
+                info.controls.add(new_list(
+                    ControlId::SeaState,
+                    &["Calm", "Moderate", "Rough"],
+                ));
+                // Harbour (0) or Offshore (1), while sea clutter is on auto:
+                // kept as the offset of the sea control
+                info.controls.add(
+                    new_auto(
+                        ControlId::Sea,
+                        0.,
+                        100.,
+                        AutomaticValue {
+                            has_auto: true,
+                            has_auto_adjustable: true,
+                            auto_adjust_min_value: Some(0.),
+                            auto_adjust_max_value: Some(1.),
+                        },
+                    )
+                    .wire_scale_factor(2.55, false),
+                );
+            }
             // What a plotter offers on a HALO20+, which is less than the
             // radar's protocol knows
             Self::Halo20Plus => {

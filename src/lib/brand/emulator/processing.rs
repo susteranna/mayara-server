@@ -8,8 +8,16 @@
 use super::coast_echo::lattice;
 use crate::radar::settings::{ControlId, SharedControls};
 
-/// Rain control at its highest takes this many steps off every echo
+/// Rain control at its highest takes this many steps off every echo. A 4G at
+/// 100 was seen to lose every echo, a HALO20+ only its weak ones.
 const RAIN_CUT: f64 = 9.0;
+const RAIN_CUT_4G: f64 = 15.0;
+const RAIN_CUT_HALO: f64 = 6.0;
+/// A 4G's sea clutter Offshore clears more than Harbour: it drops echoes
+/// weaker than the first figure close in, and than the second further out
+const OFFSHORE_CUT: [u8; 2] = [9, 4];
+/// Close in: this many pixels from the boat
+const OFFSHORE_NEAR: usize = 340;
 /// Interference rejection, off and low: one spoke in so many carries dashes
 const INTERFERENCE_EVERY: [u16; 2] = [64, 256];
 const INTERFERENCE_STRENGTH: u8 = 9;
@@ -32,8 +40,10 @@ const MAX_STRENGTH: u8 = 15;
 
 /// Side lobes reach this many beam widths to either side
 pub(super) const SIDE_LOBE_BEAMS: f64 = 14.0;
-/// Target expansion widens the beam by this factor
-pub(super) const EXPANSION_BEAMS: f64 = 2.5;
+/// Target expansion widens the beam by this factor for each of its steps
+pub(super) fn expansion_beams(level: u8) -> f64 {
+    1.0 + 0.75 * f64::from(level.min(3))
+}
 
 const LOCAL_SEED: u64 = 0xc1a7_0010;
 const NOISE_SEED: u64 = 0xc1a7_0011;
@@ -68,8 +78,14 @@ pub(super) struct Processing {
     pub boost: u8,
     /// How much of the side lobes shows, 0 to 1
     pub side_lobes: f64,
+    /// Side lobe suppression is on auto
+    pub side_lobes_auto: bool,
     /// Rain control, 0 to 100
     pub rain: f64,
+    /// Steps rain control takes off at 100
+    pub rain_cut: f64,
+    /// A 4G's sea clutter on Offshore
+    pub offshore: bool,
 }
 
 impl Default for Processing {
@@ -82,7 +98,10 @@ impl Default for Processing {
             expansion: 0,
             boost: 0,
             side_lobes: 0.0,
+            side_lobes_auto: true,
             rain: 0.0,
+            rain_cut: RAIN_CUT,
+            offshore: false,
         }
     }
 }
@@ -106,6 +125,9 @@ impl Processing {
         step(ControlId::TargetSeparation, &mut p.separation);
         step(ControlId::TargetExpansion, &mut p.expansion);
         step(ControlId::TargetBoost, &mut p.boost);
+        if let Some(c) = controls.get(&ControlId::SideLobeSuppression) {
+            p.side_lobes_auto = c.auto == Some(true);
+        }
         if let Some(c) = controls.get(&ControlId::SideLobeSuppression)
             && c.auto != Some(true)
             && let Some(v) = c.value
@@ -114,6 +136,13 @@ impl Processing {
         }
         if let Some(c) = controls.get(&ControlId::Rain) {
             p.rain = c.value.unwrap_or(0.0);
+        }
+        // only a HALO has modes
+        let halo = controls.get(&ControlId::Mode).is_some();
+        p.rain_cut = if halo { RAIN_CUT_HALO } else { RAIN_CUT_4G };
+        // a 4G keeps Harbour (0) or Offshore (1) as its sea control's offset
+        if !halo && let Some(c) = controls.get(&ControlId::Sea) {
+            p.offshore = c.auto == Some(true) && c.auto_value.is_some_and(|v| v >= 1.0);
         }
         p
     }
@@ -125,10 +154,17 @@ impl Processing {
 
     /// Work on the echoes of spoke `spoke` in rotation `rotation`
     pub(super) fn apply(&self, pixels: &mut [u8], spoke: u16, rotation: u32) {
-        let rain = (self.rain / 100.0 * RAIN_CUT).floor() as u8;
+        let rain = (self.rain / 100.0 * self.rain_cut).floor() as u8;
         if rain > 0 {
             for p in pixels.iter_mut() {
                 *p = p.saturating_sub(rain);
+            }
+        }
+        if self.offshore {
+            for (i, p) in pixels.iter_mut().enumerate() {
+                if *p < OFFSHORE_CUT[usize::from(i >= OFFSHORE_NEAR)] {
+                    *p = 0;
+                }
             }
         }
         match self.separation {
@@ -258,6 +294,19 @@ mod tests {
     fn target_boost_makes_echoes_stronger_and_longer() {
         let s = shown(with(|p| p.boost = 2), 0);
         assert_eq!((s[405], lit(&s)), (14, 14));
+    }
+
+    #[test]
+    fn offshore_clears_weak_echoes_and_most_close_in() {
+        let mut s = vec![0; 1024];
+        (s[10], s[11], s[800], s[801]) = (8, 12, 3, 8);
+        with(|p| p.offshore = true).apply(&mut s, 0, 0);
+        assert_eq!((s[10], s[11], s[800], s[801]), (0, 12, 0, 8));
+    }
+
+    #[test]
+    fn each_expansion_step_is_wider() {
+        assert!(expansion_beams(1) < expansion_beams(2) && expansion_beams(2) < expansion_beams(3));
     }
 
     #[test]

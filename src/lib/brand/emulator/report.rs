@@ -11,8 +11,9 @@ use super::coast_echo::{COAST_FRAY, CoastEcho, widen_by_beam};
 use super::command::Command;
 use super::land::{Coast, LAND_DEPTH};
 use super::marks;
-use super::processing::{EXPANSION_BEAMS, Processing, SIDE_LOBE_BEAMS, halo_preset};
+use super::processing::{Processing, SIDE_LOBE_BEAMS, expansion_beams, halo_preset};
 use super::receiver::{PERCENT_TO_WIRE, Receiver};
+use super::scene;
 use super::spin_up::SpinUp;
 use super::stay_on::StayOn;
 use super::world::{Echo, EmulatorWorld, TURN_RADIUS, TurnProgress};
@@ -963,9 +964,16 @@ impl Sweep<'_> {
     /// boats, marks, land and the sea as the radar sees them, one byte each.
     fn spoke(&self, spoke: u16, bearing: f64) -> GenericSpoke {
         let (sin_b, cos_b) = bearing.sin_cos();
-        let processing = self.processing.unwrap_or_default();
+        let mut processing = self.processing.unwrap_or_default();
+        let given = scene::current().map(|(s, _)| s);
+        if given.as_ref().is_some_and(|s| s.lobes) && processing.side_lobes_auto {
+            processing.side_lobes = 0.6;
+        }
+        // the sea of a scene, in place of the emulator's own
+        let mut receiver = *self.receiver;
+        receiver.world_sea = given.as_ref().and_then(|s| s.sea);
         let beam = if processing.expansion > 0 {
-            HALF_BEAM_WIDTH * EXPANSION_BEAMS
+            HALF_BEAM_WIDTH * expansion_beams(processing.expansion)
         } else {
             HALF_BEAM_WIDTH
         };
@@ -982,9 +990,11 @@ impl Sweep<'_> {
                 let echo = self.world.echo_fast(sin_b, cos_b, distance, &boats);
                 let land_return = self.coast_echo.at(sin_b, cos_b, distance, land);
                 let echo = with_land(echo, land_return);
-                let shown = self
-                    .receiver
-                    .pixel(echo, distance, spoke, pixel, self.rotation);
+                let wet =
+                    self.world
+                        .weather_at(sin_b, cos_b, distance, spoke, pixel, self.rotation);
+                let echo = with_land(echo, wet);
+                let shown = receiver.pixel(echo, distance, spoke, pixel, self.rotation);
                 let shown = self.doppler.pixel(shown);
                 match &beside {
                     Some(boats)
@@ -1003,6 +1013,13 @@ impl Sweep<'_> {
             .collect();
         if self.processing.is_some() {
             processing.apply(&mut pixels, spoke, self.rotation);
+        }
+        if given.is_some_and(|s| s.interference) {
+            for (pixel, p) in pixels.iter_mut().enumerate() {
+                let other =
+                    scene::other_radar(spoke, pixel, self.rotation, processing.interference);
+                *p = (*p).max(other);
+            }
         }
         pixels
     }

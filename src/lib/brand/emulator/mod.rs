@@ -27,6 +27,7 @@ mod model;
 mod processing;
 mod receiver;
 mod report;
+pub(crate) mod scene;
 mod settings;
 mod spin_up;
 mod stay_on;
