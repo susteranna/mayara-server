@@ -94,6 +94,8 @@ main { position: relative; flex: 1; display: flex; min-height: 0; }
 .window .keys button { flex: 1; height: 56px; border-right: 1px solid #222; }
 
 /* Upright (plotter.js, fit()): the picture fills the width, the menu lies under it with its rows in two columns */
+/* upright, the clock sits in the room between the keys on the left and Menu */
+body.tall header { padding: 0 120px 0 484px; }
 body.tall main { flex-direction: column; }
 body.tall #panes { flex: none; }
 body.tall #menu { width: auto; flex: 1; display: grid; grid-template-columns: 1fr 1fr; align-content: start; }

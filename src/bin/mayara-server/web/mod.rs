@@ -36,6 +36,7 @@ use axum_extract_ws::WebSocket;
 use axum_extract_ws::WebSocketUpgrade;
 
 mod recordings;
+mod scenes;
 mod signalk;
 
 pub use signalk::v2::generate_openapi_json;
@@ -240,6 +241,7 @@ impl Web {
             .route("/signalk", get(endpoints))
             .route("/quit", get(quit_handler));
         let router = signalk::v2::routes(router);
+        let router = scenes::routes(router);
         let router = recordings::routes(router).route(
             "/signalk/{*rest}",
             get(api_fallback)

@@ -637,8 +637,8 @@ async function poll(it) {
 const FROM_HEADER = ["settings", "view", "plotter", "scenario"];
 
 /* Training scenarios: the boat simulator (`serve-radar`, started with the desktop icon) holds them and says what AIS
-   hears; its answer is kept here. Null while it is not running. */
-const SCENARIOS = "http://localhost:3042/scenes";
+   hears; the server passes the question on, and its answer is kept here. Null while it is not running. */
+const SCENARIOS = "/scenes";
 const OWN_BOATS = ["No scenario", "Moored in harbour", "At anchor", "Under way at 6 kn"];
 let scenes = null;
 let scenesShown = "";
