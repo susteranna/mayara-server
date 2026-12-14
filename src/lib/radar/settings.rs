@@ -1590,6 +1590,7 @@ impl SharedControls {
                 return Err(ControlError::NotSupported(*control_id));
             };
             let scale = control.item.wire_scale_factor.unwrap_or(1.);
+            // As `set` takes it off: only a positive offset shifts, a negative one is a marker
             let offset = control.item.wire_offset.unwrap_or(0.).max(0.);
             let on_wire = |v: f64| v * scale + offset;
             // Auto switched on or off carries no number: the one there stays
