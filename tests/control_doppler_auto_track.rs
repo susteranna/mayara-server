@@ -38,6 +38,7 @@ fn test_args() -> Cli {
         signalk_token_file: None,
         emulator: false,
         emulator_sparse_spokes: false,
+        emulator_model: Vec::new(),
         emulator_land: None,
         emulator_marks: None,
         merge_targets: false,

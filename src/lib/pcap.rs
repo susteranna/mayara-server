@@ -57,6 +57,8 @@ const FRAGMENT_TIMEOUT_SECS: u64 = 30;
 
 /// Pcap link type for Ethernet.
 const LINKTYPE_ETHERNET: u32 = 1;
+/// Pcap link type for bare IP packets, as `tcpdump` writes them on a tunnel.
+const LINKTYPE_RAW_IP: u32 = 101;
 /// Ethernet header length (no VLAN tags).
 const ETH_HEADER_LEN: usize = 14;
 /// Minimum IPv4 header length (no options).
@@ -173,11 +175,11 @@ fn parse_anchored(mut input: impl Read) -> io::Result<(Vec<PcapPacket>, Duration
     };
 
     let link_type = read_u32(&header, 20);
-    if link_type != LINKTYPE_ETHERNET {
+    if link_type != LINKTYPE_ETHERNET && link_type != LINKTYPE_RAW_IP {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
-                "unsupported pcap link type {} (only Ethernet/1 is supported)",
+                "unsupported pcap link type {} (only Ethernet/1 and raw IP/101 are supported)",
                 link_type
             ),
         ));
@@ -214,7 +216,12 @@ fn parse_anchored(mut input: impl Read) -> io::Result<(Vec<PcapPacket>, Duration
             break; // truncated
         }
 
-        let Some(part) = parse_ip_part(&pkt_data) else {
+        let part = if link_type == LINKTYPE_RAW_IP {
+            parse_bare_ip_part(&pkt_data)
+        } else {
+            parse_ip_part(&pkt_data)
+        };
+        let Some(part) = part else {
             continue;
         };
 
@@ -351,8 +358,13 @@ fn parse_ip_part(data: &[u8]) -> Option<IpPart<'_>> {
         return None; // not IPv4
     }
 
-    let ip = &data[ETH_HEADER_LEN..];
-    if ip.len() < IP_HEADER_MIN_LEN {
+    parse_bare_ip_part(&data[ETH_HEADER_LEN..])
+}
+
+/// [`parse_ip_part`] for a packet without an Ethernet header
+fn parse_bare_ip_part(ip: &[u8]) -> Option<IpPart<'_>> {
+    // IPv4 only: the first four bits are the version
+    if ip.len() < IP_HEADER_MIN_LEN || ip[0] >> 4 != 4 {
         return None;
     }
 
