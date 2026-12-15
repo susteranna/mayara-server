@@ -4,6 +4,7 @@
  * be the selected range. */
 
 import { apiBase, wsBase } from "./api.js";
+import * as plotterLayer from "./plotter-layer.js";
 
 const RADARS = "/signalk/v2/api/vessels/self/radars";
 const SPOKES = 2048;
@@ -224,6 +225,8 @@ function scale(pane, width, height, x, y, pixels, range) {
   c.font = "20px Open Sans, Segoe UI, sans-serif";
   c.textAlign = "center";
   c.textBaseline = "middle";
+  // where the boat stands on the screen, for the plotter layer's pointer and symbols
+  plotterLayer.geometry(pane, x, y, pixels / range, turned(pane) * 360 - (pane.heading || 0));
   // Symbology off leaves the echoes only
   if (!view.symbology) return;
   const rings = range <= NM / 4 + 1 ? 2 : 4;
@@ -271,7 +274,9 @@ function scale(pane, width, height, x, y, pixels, range) {
     c.fillText("N", x + r * Math.sin(a), y - r * Math.cos(a));
   }
   drawZones(c, pane, x, y, pixels / range);
-  drawAis(c, pane, x, y, pixels / range);
+  // the plotter layer draws the vessels itself, from the Signal K stream; without it only the training scenario's
+  if (plotterLayer.layer.on) plotterLayer.draw(c, pane, x, y, pixels / range);
+  else drawAis(c, pane, x, y, pixels / range);
   // the sectors that are not transmitted, while their menu is open
   if (!$("menu").hidden && path[path.length - 1]?.startsWith("sector")) {
     c.strokeStyle = "#e6e";
@@ -349,6 +354,8 @@ function pane(id, name, type) {
     quick: "",
   };
   element.addEventListener("click", (event) => {
+    // moving an EBL/VRM marker on the picture is no tap on it
+    if (plotterLayer.layer.adjusting >= 0 && !event.target.closest(".zoom, .dials, .quick")) return;
     active = panes.indexOf(it);
     // a tap on a dial opens or closes its settings; a tap on the picture closes them
     const tapped = event.composedPath();
@@ -368,6 +375,7 @@ function pane(id, name, type) {
       menu();
     }
   });
+  plotterLayer.attach(it);
   return it;
 }
 
@@ -445,7 +453,7 @@ function frame() {
     const pixels = Math.min((h / 2) * RANGE_SHARE, (w / 2) * 1.2);
     const sectors = JSON.stringify(SECTORS.map((id) => it.controls[id]));
     const zones = JSON.stringify([...ZONES.map((id) => it.controls[id]), it.draft]);
-    const key = `${w} ${h} ${y} ${range} ${Object.values(view)} ${path} ${$("menu").hidden} ${sectors} ${zones} ${lost(it)} ${Math.round(turned(it) * 720)} ${it.heading === null ? "" : Math.round(it.heading)} ${JSON.stringify(scenes?.ais)}`;
+    const key = `${w} ${h} ${y} ${range} ${Object.values(view)} ${path} ${$("menu").hidden} ${sectors} ${zones} ${lost(it)} ${Math.round(turned(it) * 720)} ${it.heading === null ? "" : Math.round(it.heading)} ${JSON.stringify(scenes?.ais)} ${plotterLayer.key()}`;
     if (key !== it.drawn) {
       for (const canvas of [it.echoes, it.overlay]) [canvas.width, canvas.height] = [w, h];
       scale(it, w, h, x, y, pixels, range);
@@ -487,9 +495,13 @@ const MENU_UNDER = 270; // the least height the menu keeps there
 
 const tall = () => innerHeight > innerWidth;
 
+/* The plotter layer's data bar is one more column beside the menu's room: the picture keeps the size it has without it */
+const BAR_WIDTH = 190;
+
 function fit() {
   document.body.classList.toggle("tall", tall());
-  const [width, height] = tall() ? [TALL_WIDTH, TALL_HEIGHT] : [DESIGN_WIDTH, DESIGN_HEIGHT];
+  const wide = DESIGN_WIDTH + (plotterLayer.layer.on ? BAR_WIDTH : 0);
+  const [width, height] = tall() ? [TALL_WIDTH, TALL_HEIGHT] : [wide, DESIGN_HEIGHT];
   const scale = Math.min(innerWidth / width, innerHeight / height) || 1;
   Object.assign(document.body.style, { zoom: scale, width: `${innerWidth / scale}px`, height: `${innerHeight / scale}px` });
 }
@@ -501,6 +513,7 @@ function size() {
   const height = under ? room.parentElement.clientHeight - MENU_UNDER : room.clientHeight;
   const side = Math.floor(Math.min(height, room.clientWidth / (single ? 1 : panes.length || 1)));
   room.style.height = under ? `${side}px` : "";
+  document.body.style.setProperty("--side", `${side}px`);
   for (const it of panes) {
     it.element.style.width = it.element.style.height = `${side}px`;
     // the corner texts shrink with a small picture
@@ -664,11 +677,23 @@ async function askScenes(choice) {
   }
 }
 
+/* The plotter layer's own switch, first on the Scenario menu, and what is set for its AIS */
+function layerRows() {
+  const rows = [
+    tick("Plotter layer", plotterLayer.layer.on, () => {
+      plotterLayer.setOn(!plotterLayer.layer.on);
+      fit();
+    }),
+  ];
+  if (plotterLayer.layer.on) rows.push(item("Hide AIS slower than", plotterLayer.hideText(), () => plotterLayer.cycleHide()));
+  return rows;
+}
+
 function scenarioMenu(it) {
-  if (!scenes) return [absent("Scenarios", "start the simulator with its desktop icon")];
+  if (!scenes) return [...layerRows(), absent("Scenarios", "start the simulator with its desktop icon")];
   const { own, on, list } = scenes;
   const head = (text) => make("h3", text, { className: "group" });
-  const items = [head("Our own boat")];
+  const items = [...layerRows(), head("Our own boat")];
   OWN_BOATS.forEach((name, i) =>
     items.push(item(name, "", () => askScenes({ own: i, on }), { className: own === i ? "chosen" : "" })),
   );
@@ -1202,8 +1227,31 @@ const PAGES = {
     tick("Symbology", view.symbology, () => (view.symbology = !view.symbology)),
     it.definitions.targetTrails ? to("Target trails", "trails", TRAILS[value(it, "targetTrails")] ?? now(it, "targetTrails"))
       : absent("Target trails", "not in this mayara"),
-    absent("EBL/VRM"),
+    plotterLayer.layer.on ? to("EBL/VRM", "ebl") : absent("EBL/VRM", "switch the plotter layer on under Scenario"),
   ],
+  // the two markers: each on or off, and moved by dragging on the picture while Adjust is open
+  ebl: () => {
+    const rows = [];
+    plotterLayer.layer.markers.forEach((marker, i) => {
+      rows.push(
+        tick(`EBL/VRM ${i + 1}`, marker.on, () => plotterLayer.toggle(i)),
+        marker.on ? to("Adjust...", `markerAdjust:${i}`) : absent("Adjust..."),
+        absent("Set offset...", "not simulated yet"),
+        absent("Data box", "needs an offset"),
+      );
+    });
+    return rows;
+  },
+  markerAdjust: (it, id) => {
+    plotterLayer.adjust(Number(id));
+    return [
+      item("Save EBL/VRM", "", () => {
+        plotterLayer.adjust(-1);
+        path.pop();
+      }),
+      absent("Drag on the picture", "moves the marker"),
+    ];
+  },
   orientation: (it) =>
     ORIENTATIONS.map((name, i) =>
       item(name, "", () => {
@@ -1343,6 +1391,8 @@ const MENU_TITLES = {
   tracking: "Target tracking",
   trails: "Target trails",
   adjust: "Adjust",
+  ebl: "EBL/VRM",
+  markerAdjust: "EBL/VRM",
   status: "Radar status",
 };
 
@@ -1357,6 +1407,7 @@ function menu() {
   const it = panes[active];
   const [page, id] = (path[path.length - 1] || "main").split(":");
   if (page !== "adjust") it.draft = null;
+  if (page !== "markerAdjust") plotterLayer.adjust(-1);
   const items = PAGES[page](it, id).filter(Boolean);
   if (path.length) {
     // Settings and View are opened from the header bar, so Back from their first page closes the menu
@@ -1404,7 +1455,34 @@ function showRadar(it) {
   for (const other of all) if (other.type !== it.type) other.element.style.display = "none";
 }
 
+/* The radar's settings and guard zones as the layer's data window shows them */
+function facts(it) {
+  const zone = (id) => {
+    const z = zoneOf(it, id);
+    if (!it.definitions[id] || !z.enabled) return "";
+    const to = (metres) => (metres / NM).toFixed(2);
+    return `${to(z.range - z.depth)} - ${to(z.range)}\n${z.circle ? "± 179" : `${String(z.bearing).padStart(3, "0")} ± ${Math.round(z.width / 2)}`}`;
+  };
+  const word = (id) => (it.definitions[id] ? now(it, id) : "no data");
+  return {
+    ir: word("interferenceRejection"),
+    th: `${it.threshold}%`,
+    te: word("targetExpansion"),
+    sea: word("seaState"),
+    zones: ZONES.map(zone),
+  };
+}
+
 async function start() {
+  plotterLayer.start({
+    window: $("layer-window"),
+    bar: $("layer-bar"),
+    pane: () => panes[active],
+    panes: () => panes,
+    facts,
+    held: () => held,
+    adjustOpen: () => !$("menu").hidden && String(path[path.length - 1]).startsWith("markerAdjust"),
+  });
   fit();
   addEventListener("resize", fit);
   const list = await api("");
@@ -1457,6 +1535,15 @@ async function start() {
   const asked = new URLSearchParams(location.search);
   const radar = all.find((it) => it.type === asked.get("radar"));
   if (radar) showRadar(radar);
+  // ?layer=1 puts the plotter layer on, ?markers=1 both EBL/VRM pairs, for the checks
+  if (asked.has("layer")) {
+    plotterLayer.setOn(true);
+    fit();
+  }
+  if (asked.has("markers")) {
+    plotterLayer.toggle(0);
+    plotterLayer.toggle(1);
+  }
   if (asked.has("menu")) {
     path = asked.get("menu").split(",").filter(Boolean);
     $("menu").hidden = false;

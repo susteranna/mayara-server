@@ -107,3 +107,55 @@ html, body { touch-action: pan-x pan-y; -webkit-user-select: none; -webkit-touch
 @media (pointer: coarse) {
   header, header button { height: 48px; }
 }
+
+/* The plotter layer (plotter-layer.js): a data window in the menu's room, a data bar in a column of its own, and a cursor box on the picture.
+   The picture keeps its size; an open menu covers the data window, as on a Zeus3, and not the bar. */
+#layer-bar, #layer-window { display: none; }
+body.layer #layer-bar { display: block; order: 3; flex: none; width: 190px; padding: 0 8px; background: #000; overflow: hidden; }
+body.layer #menu { order: 2; }
+body.layer #layer-window { display: block; position: absolute; top: 0; right: 190px; width: 280px; height: var(--side, 100%); overflow: hidden; background: #000;
+  border: 3px solid #f08c00; font-size: 15px; line-height: 1.25; }
+body.layer #menu:not([hidden]) ~ #layer-window { display: none; }
+#layer-window .radar { display: grid; grid-template-columns: 1fr 1fr; border-bottom: 1px solid #444; }
+#layer-window .radar .l, #layer-window .radar .v { display: inline-block; padding: 3px 6px; }
+#layer-window .radar .l { color: #bbb; }
+#layer-window .radar .v { text-align: right; }
+#layer-window h4 { font-size: 15px; font-weight: 400; padding: 2px 6px; }
+#layer-window h4.bar, #layer-window .zone h4 { background: #8a8a8a; color: #000; }
+#layer-window .markers { display: grid; grid-template-columns: 1fr 1fr; grid-auto-flow: column; grid-template-rows: 30px 30px; }
+#layer-window .mk { display: flex; align-items: center; padding: 0 6px; cursor: pointer; }
+#layer-window .mk .name { font-size: 17px; margin-right: 6px; }
+#layer-window .mk .val { margin-left: auto; margin-right: 4px; }
+#layer-window .mk .unit { color: #bbb; min-width: 22px; }
+#layer-window .m0 .name { color: #1bc4c4; }
+#layer-window .m1 .name { color: #3a6fe0; }
+#layer-window .zones { display: grid; grid-template-columns: 1fr 1fr; }
+#layer-window .zone p { padding: 2px 6px; min-height: 44px; font-size: 17px; }
+#layer-window .z0 p { color: #1bc4c4; }
+#layer-window .z1 p { color: #3a6fe0; }
+#layer-window .zone + .zone { border-left: 1px solid #444; }
+#layer-window .ais h4 { background: #7a6a00; color: #fff; }
+#layer-window .ais .who { display: flex; justify-content: space-between; padding: 2px 6px; border-bottom: 1px solid #444; }
+#layer-window .ais .who span:first-child { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; margin-right: 6px; }
+#layer-window .ais.selected { outline: 2px solid #fff; outline-offset: -2px; }
+#layer-window .ais .grid { display: grid; grid-template-columns: 1fr 1fr; }
+#layer-window .ais .cell { display: flex; align-items: baseline; padding: 2px 4px 2px 6px; white-space: nowrap; }
+#layer-window .ais .grid .l { width: 40px; flex: none; color: #888; }
+#layer-window .ais .grid .v { font-weight: 600; }
+#layer-window .ais .grid .u { margin-left: 4px; color: #888; }
+#layer-window .none { color: #aaa; font-weight: 400; font-size: 13px; }
+#layer-bar .item { padding-top: 8px; border-bottom: 1px solid #333; }
+#layer-bar .top { display: flex; justify-content: space-between; font-size: 15px; color: #ddd; }
+#layer-bar .top span:last-child { color: #aaa; }
+#layer-bar .value { font-size: 40px; font-weight: 700; text-align: center; min-height: 52px; line-height: 52px; white-space: nowrap; }
+#layer-bar .value .none { font-size: 15px; font-weight: 400; }
+#layer-bar .pos { display: flex; flex-direction: column; font-size: 16px; line-height: 24px; }
+#layer-bar .pos b { font-weight: 600; white-space: nowrap; }
+.cursor { position: absolute; left: 6px; bottom: 6px; padding: 4px 28px 4px 8px; background: rgba(0, 0, 0, 0.75); font-size: 15px; line-height: 1.3; transform: scale(var(--k, 1)); transform-origin: bottom left; }
+.cursor[hidden] { display: none; }
+.cursor .who { font-weight: 700; color: #ffd800; }
+.cursor button { position: absolute; right: 0; top: 0; width: 28px; height: 28px; background: none; font-size: 22px; }
+/* upright: the data window and the bar lie under the picture, in the menu's room */
+body.tall.layer #layer-window { right: auto; left: 0; top: var(--side); width: 60%; height: auto; bottom: 0; }
+body.tall.layer #layer-bar { position: absolute; right: 0; top: var(--side); bottom: 0; width: 40%; }
+body.tall.layer #menu:not([hidden]) ~ #layer-window, body.tall.layer #menu:not([hidden]) ~ #layer-bar { display: none; }
