@@ -12,10 +12,14 @@ const NM = 1852;
 const KNOT = NM / 3600;
 const DEGREE = NM * 60; // metres to a degree of latitude
 const STORE = "plotter.layer";
-const STALE = 10 * 60 * 1000;
-// the plotter's own limits: a vessel is dangerous when it comes closer than this within this time
-const DANGER_CPA = NM / 2;
-const DANGER_TCPA = 30 * 60;
+// a vessel not heard from for this long is forgotten, whatever "hide lost" says
+const STALE = 60 * 60 * 1000;
+// the choices of "Vessels and tracked targets", as a Zeus3 has them; the first of each is where it starts there
+const CPA_STEPS = [2000, 200, 500, 1000, 3000, 5000];
+const TCPA_STEPS = [30 * 60, 5 * 60, 10 * 60, 15 * 60, 60 * 60];
+const RANGE_STEPS = [0, NM, 2 * NM, 5 * NM, 10 * NM];
+// a Zeus3 hides a lost target after 10 s; AIS reports come far less often than that, so this starts at 10 minutes
+const LOST_STEPS = [10 * 60, 10, 30, 60, 3 * 60];
 // distances under this are shown in metres, above it in nautical miles
 const SHORT = NM / 10;
 const HIDE_STEPS = [1, 0, 0.5, 2, 3, 5];
@@ -30,6 +34,16 @@ const layer = {
   on: false,
   // vessels slower than this many knots are not shown; 0 shows them all
   hideSlow: 1,
+  // a vessel is dangerous when it comes closer than `cpa` metres within `tcpa` seconds
+  cpa: CPA_STEPS[0],
+  tcpa: TCPA_STEPS[0],
+  // vessels further than this many metres are not shown; 0 shows all
+  range: 0,
+  // a vessel not heard from for this many seconds is dropped
+  lost: LOST_STEPS[0],
+  // the radar data window (a Zeus3 calls it "Show data bar") and the safe ring, a disc of the CPA limit while transmitting
+  dataBar: true,
+  safeRing: true,
   markers: [{ on: false, range: 0, bearing: 0 }, { on: false, range: 0, bearing: 0 }],
   // which marker the pointer is moving, or -1
   adjusting: -1,
@@ -55,6 +69,10 @@ function load() {
     const saved = JSON.parse(localStorage.getItem(STORE) || "{}");
     if (typeof saved.on === "boolean") layer.on = saved.on;
     if (HIDE_STEPS.includes(saved.hideSlow)) layer.hideSlow = saved.hideSlow;
+    for (const [name, steps] of [["cpa", CPA_STEPS], ["tcpa", TCPA_STEPS], ["range", RANGE_STEPS], ["lost", LOST_STEPS]]) {
+      if (steps.includes(saved[name])) layer[name] = saved[name];
+    }
+    for (const name of ["dataBar", "safeRing"]) if (typeof saved[name] === "boolean") layer[name] = saved[name];
   } catch (error) {
     // not remembered: the layer starts off, hiding vessels under 1 kn
   }
@@ -62,7 +80,8 @@ function load() {
 
 function save() {
   try {
-    localStorage.setItem(STORE, JSON.stringify({ on: layer.on, hideSlow: layer.hideSlow }));
+    const { on, hideSlow, cpa, tcpa, range, lost, dataBar, safeRing } = layer;
+    localStorage.setItem(STORE, JSON.stringify({ on, hideSlow, cpa, tcpa, range, lost, dataBar, safeRing }));
   } catch (error) {
     // storage may be absent or refuse
   }
@@ -190,7 +209,7 @@ function relative(boat) {
   }
   result.cpa = Math.hypot(east + ve * time, north + vn * time);
   result.tcpa = time;
-  result.danger = result.cpa < DANGER_CPA && time < DANGER_TCPA;
+  result.danger = result.cpa < layer.cpa && time < layer.tcpa;
   return result;
 }
 
@@ -204,9 +223,10 @@ function listed() {
       vessels.delete(id);
       continue;
     }
+    if (now - boat.seen > layer.lost * 1000) continue;
     if (layer.hideSlow && boat.sog !== null && boat.sog < limit) continue;
     const sees = relative(boat);
-    if (sees) out.push({ boat, ...sees });
+    if (sees && (!layer.range || sees.range <= layer.range)) out.push({ boat, ...sees });
   }
   return out.sort((a, b) => Number(b.danger) - Number(a.danger) || a.range - b.range);
 }
@@ -221,6 +241,19 @@ function rad(pane, angle) {
   return radians(angle + pane.geom.north);
 }
 
+/* A hull: a pointed bow and a flat stern, along the heading. Dangerous vessels are yellow with a see-through disc and a yellow
+   vector, the others white */
+function hull(c, px, py, nose) {
+  const at = (ahead, side) => [px + ahead * Math.sin(nose) + side * Math.cos(nose), py - ahead * Math.cos(nose) + side * Math.sin(nose)];
+  c.beginPath();
+  c.moveTo(...at(15, 0));
+  c.lineTo(...at(6, 7));
+  c.lineTo(...at(-12, 7));
+  c.lineTo(...at(-12, -7));
+  c.lineTo(...at(6, -7));
+  c.closePath();
+}
+
 function drawVessels(c, pane, x, y, perMetre) {
   const stale = Date.now();
   c.save();
@@ -230,42 +263,51 @@ function drawVessels(c, pane, x, y, perMetre) {
   for (const { boat, range, bearing, danger } of listed()) {
     const at = rad(pane, bearing);
     const [px, py] = [x + range * perMetre * Math.sin(at), y - range * perMetre * Math.cos(at)];
-    const colour = danger ? "#ffd800" : "#4ec3ff";
+    const colour = danger ? "#ffd800" : "#ffffff";
     c.strokeStyle = c.fillStyle = colour;
     c.globalAlpha = stale - boat.seen > 60 * 1000 ? 0.5 : 1;
+    if (danger) {
+      c.globalAlpha *= 0.3;
+      c.beginPath();
+      c.arc(px, py, 20, 0, 2 * Math.PI);
+      c.fill();
+      c.globalAlpha = stale - boat.seen > 60 * 1000 ? 0.5 : 1;
+    }
     if (boat.sog !== null && boat.cog !== null) {
       const course = rad(pane, boat.cog);
       const ahead = boat.sog * 120 * perMetre;
+      c.lineWidth = 1.5;
       c.setLineDash([6, 4]);
       c.beginPath();
       c.moveTo(px, py);
       c.lineTo(px + ahead * Math.sin(course), py - ahead * Math.cos(course));
       c.stroke();
       c.setLineDash([]);
+      c.lineWidth = 2;
     }
     // without a heading the symbol points the way she goes, or north
-    const nose = rad(pane, boat.heading ?? boat.cog ?? 0);
-    const corner = (turn, size) => [px + size * Math.sin(nose + turn), py - size * Math.cos(nose + turn)];
-    c.beginPath();
-    c.moveTo(...corner(0, 13));
-    c.lineTo(...corner(2.5, 9));
-    c.lineTo(...corner(-2.5, 9));
-    c.closePath();
+    hull(c, px, py, rad(pane, boat.heading ?? boat.cog ?? 0));
     c.stroke();
-    if (danger) {
-      c.globalAlpha = 0.25;
-      c.beginPath();
-      c.arc(px, py, 17, 0, 2 * Math.PI);
-      c.fill();
-      c.globalAlpha = 1;
-    }
     if (layer.selected === boat.id) {
       c.strokeStyle = "#fff";
-      c.strokeRect(px - 18, py - 18, 36, 36);
-      c.strokeStyle = colour;
+      c.strokeRect(px - 22, py - 22, 44, 44);
     }
-    c.fillText(boat.name || boat.id, px + 12, py - 6);
+    c.fillStyle = colour;
+    c.fillText(boat.name || boat.id, px + 14, py - 8);
   }
+  c.restore();
+}
+
+/* While the radar transmits: a disc of the CPA limit round the boat, dark red and see-through, with a thin red edge */
+function drawSafeRing(c, x, y, perMetre) {
+  c.save();
+  c.beginPath();
+  c.arc(x, y, layer.cpa * perMetre, 0, 2 * Math.PI);
+  c.fillStyle = "rgba(160, 0, 0, 0.35)";
+  c.fill();
+  c.strokeStyle = "#e01818";
+  c.lineWidth = 1.5;
+  c.stroke();
   c.restore();
 }
 
@@ -310,6 +352,7 @@ function draw(c, pane, x, y, perMetre) {
   if (!layer.on || !pane.geom) return;
   // bearings are true: without a heading there is no telling where north stands
   if (pane.heading === null) return;
+  if (layer.safeRing && context.transmitting(pane)) drawSafeRing(c, x, y, perMetre);
   drawVessels(c, pane, x, y, perMetre);
   drawMarkers(c, pane, x, y, perMetre);
   drawCursor(c, pane, x, y, perMetre);
@@ -410,6 +453,7 @@ function cursorHtml() {
 function render(force) {
   if (!context) return;
   document.body.classList.toggle("layer", layer.on);
+  document.body.classList.toggle("layer-window", layer.on && layer.dataBar);
   if (!layer.on) return;
   const pane = context.pane();
   if (!pane) return;
@@ -499,7 +543,7 @@ function attach(pane) {
 /* ---------- what the page asks of the layer ---------- */
 
 /* The context: `window` and `bar` (the elements), `pane()` (the one on show), `panes()`, `facts(pane)` (the radar's settings as
-   words), `held()` (a button is down), `adjustOpen()` (the page where a marker is moved is open) */
+   words), `held()` (a button is down), `adjustOpen()` (the page where a marker is moved is open), `transmitting(pane)` */
 function start(given) {
   context = given;
   load();
@@ -551,9 +595,34 @@ function adjust(index) {
   layer.version++;
 }
 
+/* One step on from `now` in a list of choices, for a row that changes its value when it is pressed */
+function step(name, steps) {
+  layer[name] = steps[(steps.indexOf(layer[name]) + 1) % steps.length];
+  save();
+  layer.version++;
+  render(true);
+}
+
+const flip = (name) => {
+  layer[name] = !layer[name];
+  save();
+  layer.version++;
+  render(true);
+};
+
+const STEPS = { cpa: CPA_STEPS, tcpa: TCPA_STEPS, range: RANGE_STEPS, lost: LOST_STEPS, hideSlow: HIDE_STEPS };
+
+const textOf = {
+  cpa: () => `${layer.cpa} m`,
+  tcpa: () => `${clock(layer.tcpa).slice(2)} mm:ss`,
+  range: () => (layer.range ? `${layer.range / NM} NM` : "All"),
+  lost: () => (layer.lost >= 60 ? `${layer.lost / 60} min` : `${layer.lost} s`),
+  hideSlow: () => (layer.hideSlow ? `${layer.hideSlow} kn` : "Off"),
+};
+
 const hideText = () => (layer.hideSlow ? `${layer.hideSlow} kn` : "Off");
 
 /* What the picture's drawing depends on, so that the page draws it again when it changes */
-const key = () => `${layer.on} ${layer.version} ${layer.hideSlow}`;
+const key = () => `${layer.on} ${layer.version}`;
 
-export { layer, start, attach, geometry, draw, setOn, cycleHide, toggle, adjust, hideText, key, render, unit, bearingText, length };
+export { layer, STEPS, step, flip, textOf, start, attach, geometry, draw, setOn, cycleHide, toggle, adjust, hideText, key, render, unit, bearingText, length };

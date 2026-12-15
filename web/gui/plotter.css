@@ -113,9 +113,9 @@ html, body { touch-action: pan-x pan-y; -webkit-user-select: none; -webkit-touch
 #layer-bar, #layer-window { display: none; }
 body.layer #layer-bar { display: block; order: 3; flex: none; width: 190px; padding: 0 8px; background: #000; overflow: hidden; }
 body.layer #menu { order: 2; }
-body.layer #layer-window { display: block; position: absolute; top: 0; right: 190px; width: 280px; height: var(--side, 100%); overflow: hidden; background: #000;
+body.layer-window #layer-window { display: block; position: absolute; top: 0; right: 190px; width: 280px; height: var(--side, 100%); overflow: hidden; background: #000;
   border: 3px solid #f08c00; font-size: 15px; line-height: 1.25; }
-body.layer #menu:not([hidden]) ~ #layer-window { display: none; }
+body.layer-window #menu:not([hidden]) ~ #layer-window { display: none; }
 #layer-window .radar { display: grid; grid-template-columns: 1fr 1fr; border-bottom: 1px solid #444; }
 #layer-window .radar .l, #layer-window .radar .v { display: inline-block; padding: 3px 6px; }
 #layer-window .radar .l { color: #bbb; }
@@ -156,6 +156,6 @@ body.layer #menu:not([hidden]) ~ #layer-window { display: none; }
 .cursor .who { font-weight: 700; color: #ffd800; }
 .cursor button { position: absolute; right: 0; top: 0; width: 28px; height: 28px; background: none; font-size: 22px; }
 /* upright: the data window and the bar lie under the picture, in the menu's room */
-body.tall.layer #layer-window { right: auto; left: 0; top: var(--side); width: 60%; height: auto; bottom: 0; }
+body.tall.layer-window #layer-window { right: auto; left: 0; top: var(--side); width: 60%; height: auto; bottom: 0; }
 body.tall.layer #layer-bar { position: absolute; right: 0; top: var(--side); bottom: 0; width: 40%; }
-body.tall.layer #menu:not([hidden]) ~ #layer-window, body.tall.layer #menu:not([hidden]) ~ #layer-bar { display: none; }
+body.tall.layer-window #menu:not([hidden]) ~ #layer-window, body.tall.layer #menu:not([hidden]) ~ #layer-bar { display: none; }

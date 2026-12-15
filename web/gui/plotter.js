@@ -685,7 +685,13 @@ function layerRows() {
       fit();
     }),
   ];
-  if (plotterLayer.layer.on) rows.push(item("Hide AIS slower than", plotterLayer.hideText(), () => plotterLayer.cycleHide()));
+  if (plotterLayer.layer.on) {
+    rows.push(
+      tick("Radar data bar", plotterLayer.layer.dataBar, () => plotterLayer.flip("dataBar")),
+      tick("Safe ring", plotterLayer.layer.safeRing, () => plotterLayer.flip("safeRing")),
+      to("Vessels and tracked targets", "vessels"),
+    );
+  }
   return rows;
 }
 
@@ -1229,6 +1235,18 @@ const PAGES = {
       : absent("Target trails", "not in this mayara"),
     plotterLayer.layer.on ? to("EBL/VRM", "ebl") : absent("EBL/VRM", "switch the plotter layer on under Scenario"),
   ],
+  // as a Zeus3's "Vessels and Tracked Targets": each row steps on to its next choice when pressed
+  vessels: () => [
+    ...[
+      ["tcpa", "Time to closest point of approach"],
+      ["cpa", "Closest point of approach"],
+      ["range", "Range of interest"],
+      ["hideSlow", "Hide slower than"],
+      ["lost", "Hide lost targets after"],
+    ].map(([name, text]) => item(text, plotterLayer.textOf[name](), () => plotterLayer.step(name, plotterLayer.STEPS[name]))),
+    absent("Max AutoTrack targets", "All"),
+    absent("Max AIS targets", "All"),
+  ],
   // the two markers: each on or off, and moved by dragging on the picture while Adjust is open
   ebl: () => {
     const rows = [];
@@ -1392,6 +1410,7 @@ const MENU_TITLES = {
   trails: "Target trails",
   adjust: "Adjust",
   ebl: "EBL/VRM",
+  vessels: "Vessels and tracked targets",
   markerAdjust: "EBL/VRM",
   status: "Radar status",
 };
@@ -1481,6 +1500,7 @@ async function start() {
     panes: () => panes,
     facts,
     held: () => held,
+    transmitting: (pane) => value(pane, "power") === 2,
     adjustOpen: () => !$("menu").hidden && String(path[path.length - 1]).startsWith("markerAdjust"),
   });
   fit();
