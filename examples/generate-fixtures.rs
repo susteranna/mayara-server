@@ -12,6 +12,7 @@
 
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::Path;
+use std::time::Duration;
 
 use mayara::pcap::{PcapPacket, parse_file, write_file_if_changed};
 
@@ -93,6 +94,18 @@ fn main() {
         500,
     );
 
+    // Raymarine E120 Classic publishing a cabled analogue RD424 radome over
+    // SeaTalkHS: beacons (224.0.0.1:5800) + the radar service
+    // (224.29.148.101:2564). Capture from MarineYachtRadar/mayara-server#926;
+    // this MFD's identity beacon has subtype 0x00. The radar sits in standby
+    // for the first 20 s, so the window opens once it transmits.
+    generate_fixture(
+        &base.join("raymarine/Raymarine_E-120_Analogue/spidgrou/e120-rd424.pcap.gz"),
+        &fixture_dir.join("raymarine-e120-rd424.pcap.gz"),
+        &|p| E120_RD424_WINDOW.contains(&p.timestamp) && matches!(p.dst_addr.port(), 5800 | 2564),
+        usize::MAX,
+    );
+
     // Navico: discovery beacons (236.6.7.5:6878 or 236.6.7.4:6768) +
     // report/spoke data (varies per beacon, but common are 236.6.7.x ports)
     generate_fixture(
@@ -125,6 +138,21 @@ fn main() {
             port == 50050 || port == 50100 || port == 50102
         },
         1500,
+    );
+
+    // Garmin GMR 18 HD behind a GPSMAP 4008: CDM heartbeat (239.254.2.2:50050)
+    // + reports and spokes, which an HD sends on one group (239.254.2.0:50100).
+    // Capture from MarineYachtRadar/mayara-server#929, the radar that sends a
+    // V1 heartbeat without a unique id. The window ends after the first of its
+    // two short bursts of spokes.
+    generate_fixture(
+        &base.join("garmin/gmr18hd/gmr18hd.pcap.gz"),
+        &fixture_dir.join("garmin-gmr18hd.pcap.gz"),
+        &|p| {
+            let port = p.dst_addr.port();
+            port == 50050 || port == 50100
+        },
+        GMR18HD_PACKETS,
     );
 
     // Furuno: beacons (172.31.255.255:10010) + multicast data (239.255.0.2:10024) +
@@ -231,12 +259,21 @@ fn navico_filter(p: &PcapPacket) -> bool {
     (ip[0] == 236 && ip[1] == 6) || (ip[0] == 239 && ip[1] == 238 && ip[2] == 55)
 }
 
+/// The part of the #926 capture kept: from shortly after the E120 starts
+/// transmitting, long enough for a beacon cycle, a report cycle and a
+/// revolution of spokes.
+const E120_RD424_WINDOW: std::ops::Range<Duration> =
+    Duration::from_secs(22)..Duration::from_secs(25);
+
 /// The MDS-51R in the lab, at the address every Koden radar has.
 const KODEN_RADAR: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(192, 168, 0, 1), 10001);
 
 /// The radar's 115 s warm-up and status replies take under 100 packets; the
 /// rest is a little over one revolution of 1024 image frames.
 const KODEN_PACKETS: usize = 1300;
+
+/// The GMR 18 HD capture's first burst of spokes ends 375 packets in.
+const GMR18HD_PACKETS: usize = 380;
 
 fn generate_fixture(
     src: &Path,

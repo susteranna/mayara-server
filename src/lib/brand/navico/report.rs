@@ -968,8 +968,15 @@ impl NavicoReportReceiver {
         );
         self.common
             .set_value(&ControlId::TargetExpansion, target_expansion as f64);
-        self.common
-            .set_value(&ControlId::TargetBoost, target_boost as f64);
+        if self
+            .common
+            .info
+            .controls
+            .contains_key(&ControlId::TargetBoost)
+        {
+            self.common
+                .set_value(&ControlId::TargetBoost, target_boost as f64);
+        }
 
         Ok(())
     }
@@ -1096,12 +1103,12 @@ impl NavicoReportReceiver {
             "{}: Capabilities received for {} (doppler={})",
             self.common.key,
             model,
-            caps.has_doppler(),
+            model.has_doppler(),
         );
 
         let info2 = self.common.info.clone();
         super::settings::update_when_model_known(&mut self.common.info.controls, model, &info2);
-        self.common.info.set_doppler(caps.has_doppler());
+        self.common.info.set_doppler(model.has_doppler());
         self.wire_to_legend = wire_to_legend(&self.common.info.get_legend());
         super::settings::update_from_capabilities(&mut self.common.info.controls, caps);
 
@@ -1330,10 +1337,17 @@ impl NavicoReportReceiver {
                 auto_sea_clutter as f64,
             );
         }
-        self.common.set_value(
-            &ControlId::LocalInterferenceRejection,
-            local_interference_rejection as f64,
-        );
+        if self
+            .common
+            .info
+            .controls
+            .contains_key(&ControlId::LocalInterferenceRejection)
+        {
+            self.common.set_value(
+                &ControlId::LocalInterferenceRejection,
+                local_interference_rejection as f64,
+            );
+        }
         self.common
             .set_value(&ControlId::ScanSpeed, scan_speed as f64);
         self.common.set_value_auto(

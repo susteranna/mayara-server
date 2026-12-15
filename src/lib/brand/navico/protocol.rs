@@ -176,14 +176,18 @@ pub(crate) const STATE_ADDITIONAL: u8 = 0x0A;
 /// Capability types 3-8 and 12 carry a 5-byte payload where byte 0 is a
 /// bitmask of supported values (set bits = valid wire values for that control).
 pub(crate) mod tlv {
-    /// Supported operating modes. 4 bytes LE bitmask.
-    /// bit0=custom, 1=harbor, 2=offshore, 3=weather, 4=bird, 5=doppler, 6=buoy.
+    /// Supported use modes. A 4 byte LE bitmask where bit n is the use mode
+    /// that the radar reports and takes as n (`HaloMode`), optionally
+    /// followed by per-mode entries; see `NavicoCapabilities::parse`.
+    /// There is no Doppler bit.
     pub(crate) const SUPPORTED_USE_MODES: u8 = 2;
     /// Interference rejection capability. 5 bytes: `[mask:u8][_:3B][flags:u8]`.
     pub(crate) const INTERFERENCE_REJECT: u8 = 3;
     /// Noise rejection capability. 5 bytes: `[mask:u8][_:3B][flags:u8]`.
     pub(crate) const NOISE_REJECT: u8 = 4;
-    /// Target boost (expansion) capability. 5 bytes: `[mask:u8][_:3B][flags:u8]`.
+    /// Target boost capability. 5 bytes: `[mask:u8][_:3B][flags:u8]`.
+    /// Not target expansion: no HALO declares more than three values here,
+    /// where a HALO20+ takes and reports four expansion levels.
     pub(crate) const TARGET_BOOST: u8 = 5;
     /// STC curve capability. 5 bytes: `[mask:u8][_:3B][flags:u8]`.
     pub(crate) const STC_CURVE: u8 = 6;
@@ -199,15 +203,6 @@ pub(crate) mod tlv {
     pub(crate) const INSTRUMENTED_RANGE: u8 = 11;
     /// Local interference rejection capability. 5 bytes: `[mask:u8][_:3B][flags:u8]`.
     pub(crate) const LOCAL_INTERFERENCE_REJECT: u8 = 12;
-
-    // Mode bitmask bit positions (for SUPPORTED_USE_MODES payload).
-    pub(crate) const MODE_CUSTOM: u32 = 1 << 0;
-    pub(crate) const MODE_HARBOR: u32 = 1 << 1;
-    pub(crate) const MODE_OFFSHORE: u32 = 1 << 2;
-    pub(crate) const MODE_WEATHER: u32 = 1 << 3;
-    pub(crate) const MODE_BIRD: u32 = 1 << 4;
-    pub(crate) const MODE_DOPPLER: u32 = 1 << 5;
-    pub(crate) const MODE_BUOY: u32 = 1 << 6;
 }
 
 // =============================================================================
