@@ -677,7 +677,7 @@ async function askScenes(choice) {
   }
 }
 
-/* The plotter layer's own switch, first on the Scenario menu, and what is set for its AIS */
+/* The plotter layer's own switch, first on the Scenario menu. Its settings are under Settings > Radar, as on a Zeus3 */
 function layerRows() {
   const rows = [
     tick("Plotter layer", plotterLayer.layer.on, () => {
@@ -685,13 +685,6 @@ function layerRows() {
       fit();
     }),
   ];
-  if (plotterLayer.layer.on) {
-    rows.push(
-      tick("Radar data bar", plotterLayer.layer.dataBar, () => plotterLayer.flip("dataBar")),
-      tick("Safe ring", plotterLayer.layer.safeRing, () => plotterLayer.flip("safeRing")),
-      to("Vessels and tracked targets", "vessels"),
-    );
-  }
   return rows;
 }
 
@@ -1233,19 +1226,13 @@ const PAGES = {
     tick("Symbology", view.symbology, () => (view.symbology = !view.symbology)),
     it.definitions.targetTrails ? to("Target trails", "trails", TRAILS[value(it, "targetTrails")] ?? now(it, "targetTrails"))
       : absent("Target trails", "not in this mayara"),
-    plotterLayer.layer.on ? to("EBL/VRM", "ebl") : absent("EBL/VRM", "switch the plotter layer on under Scenario"),
+    plotterLayer.layer.on ? to("EBL/VRM", "ebl") : absent("EBL/VRM", needsLayer),
   ],
-  // as a Zeus3's "Vessels and Tracked Targets": each row steps on to its next choice when pressed
-  vessels: () => [
-    ...[
-      ["tcpa", "Time to closest point of approach"],
-      ["cpa", "Closest point of approach"],
-      ["range", "Range of interest"],
-      ["hideSlow", "Hide slower than"],
-      ["lost", "Hide lost targets after"],
-    ].map(([name, text]) => item(text, plotterLayer.textOf[name](), () => plotterLayer.step(name, plotterLayer.STEPS[name]))),
-    absent("Max AutoTrack targets", "All"),
-    absent("Max AIS targets", "All"),
+  // Settings > Radar > Data bar, as on a Zeus3
+  dataBar: () => [
+    tick("Show data bar", plotterLayer.layer.dataBar, () => plotterLayer.flip("dataBar")),
+    // always on, and grey: as the Zeus3 shows it
+    item("Show tracked targets first", "", () => {}, { className: "tick on", disabled: true }),
   ],
   // the two markers: each on or off, and moved by dragging on the picture while Adjust is open
   ebl: () => {
@@ -1330,10 +1317,16 @@ const PAGES = {
       shows("Compass", "compass"),
       shows("Heading line", "headingLine"),
       absent("Active route"),
-      item("Bearings", view.relativeBearings ? "°R" : "°T", () => (view.relativeBearings = !view.relativeBearings)),
-      absent("Data bar"),
-      absent("Vessels and Tracked Targets"),
-      absent("Safe ring"),
+      // °T/°M as a Zeus3 has it (magnetic once the variation is known), or °T, °M or from the bow
+      item("Bearings", BEARING_NAMES[plotterLayer.layer.bearings], () => {
+        const modes = plotterLayer.BEARINGS;
+        plotterLayer.setBearings(modes[(modes.indexOf(plotterLayer.layer.bearings) + 1) % modes.length]);
+        view.relativeBearings = plotterLayer.layer.bearings === "R";
+      }),
+      // these belong to the plotter layer: with it off they are only named
+      plotterLayer.layer.on ? to("Data bar", "dataBar") : absent("Data bar", needsLayer),
+      plotterLayer.layer.on ? item("Vessels and Tracked Targets...", "", () => vesselsDialog(it)) : absent("Vessels and Tracked Targets...", needsLayer),
+      plotterLayer.layer.on ? tick("Safe ring", plotterLayer.layer.safeRing, () => plotterLayer.flip("safeRing")) : absent("Safe ring", needsLayer),
       to("Installation", "installation"),
     ];
   },
@@ -1410,7 +1403,7 @@ const MENU_TITLES = {
   trails: "Target trails",
   adjust: "Adjust",
   ebl: "EBL/VRM",
-  vessels: "Vessels and tracked targets",
+  dataBar: "Data bar",
   markerAdjust: "EBL/VRM",
   status: "Radar status",
 };
@@ -1474,6 +1467,56 @@ function showRadar(it) {
   for (const other of all) if (other.type !== it.type) other.element.style.display = "none";
 }
 
+const needsLayer = "plotter layer off (Scenario)";
+const BEARING_NAMES = { auto: "°T/°M", T: "°T", M: "°M", R: "°R" };
+
+/* Settings > Radar > Vessels and Tracked Targets..., a dialog with Save and Cancel as on a Zeus3 */
+function vesselsDialog() {
+  const window_ = make("div", "", { className: "window" });
+  const close = () => window_.remove();
+  const chosen = {};
+  const body = make("div", "", { className: "scroll" });
+  const group = (text, note) => body.append(make("h3", text, { className: "group" }), ...(note ? [make("p", note)] : []));
+  const choose = (text, name) => {
+    const select = make("select");
+    select.setAttribute("aria-label", text);
+    for (const v of [...plotterLayer.STEPS[name]].sort((a, b) => a - b)) {
+      select.append(make("option", plotterLayer.labelOf[name](v), { value: v }));
+    }
+    select.value = plotterLayer.layer[name];
+    select.onchange = () => (chosen[name] = Number(select.value));
+    body.append(make("label", text), select);
+  };
+  const fixed = (text, only) => {
+    const select = make("select", "", { disabled: true });
+    select.append(make("option", only));
+    select.setAttribute("aria-label", text);
+    body.append(make("label", text), select);
+  };
+  group("Dangerous targets", "Vessels are considered dangerous when their closest point of approach is predicted to be less than the following distance, within the specified time.");
+  choose("Time to closest point of approach", "tcpa");
+  choose("Closest point of approach", "cpa");
+  group("Target of interest", "Vessels further than selected distance will be hidden.");
+  choose("Range of interest", "range");
+  group("Filtering", "Define here which AIS targets will be shown. If the amount of AIS targets exceeds the maximum number set, only the most dangerous and interesting targets will be shown.");
+  fixed("Show", "All targets");
+  fixed("Max AutoTrack targets", "All");
+  fixed("Max AIS targets", "All");
+  choose("Hide slower than", "hideSlow");
+  choose("Hide lost targets after", "lost");
+  const head = make("div", "", { className: "head" });
+  head.append(make("h2", "Vessels and tracked targets"), make("button", "\u00d7", { type: "button", title: "Close", onclick: close }));
+  const keys = make("div", "", { className: "keys" });
+  keys.append(
+    make("button", "Save", { type: "button", onclick: () => (plotterLayer.apply(chosen), close(), refresh()) }),
+    make("button", "Cancel", { type: "button", onclick: close }),
+  );
+  const box = make("div", "", { className: "box" });
+  box.append(head, body, keys);
+  window_.append(box);
+  document.body.append(window_);
+}
+
 /* The radar's settings and guard zones as the layer's data window shows them */
 function facts(it) {
   const zone = (id) => {
@@ -1503,6 +1546,7 @@ async function start() {
     transmitting: (pane) => value(pane, "power") === 2,
     adjustOpen: () => !$("menu").hidden && String(path[path.length - 1]).startsWith("markerAdjust"),
   });
+  view.relativeBearings = plotterLayer.layer.bearings === "R";
   fit();
   addEventListener("resize", fit);
   const list = await api("");
@@ -1555,15 +1599,17 @@ async function start() {
   const asked = new URLSearchParams(location.search);
   const radar = all.find((it) => it.type === asked.get("radar"));
   if (radar) showRadar(radar);
-  // ?layer=1 puts the plotter layer on, ?markers=1 both EBL/VRM pairs, for the checks
+  // ?layer=1 puts the plotter layer on (?layer=0 off), ?markers=1 both EBL/VRM pairs, for the checks
   if (asked.has("layer")) {
-    plotterLayer.setOn(true);
+    plotterLayer.setOn(asked.get("layer") !== "0");
     fit();
   }
   if (asked.has("markers")) {
     plotterLayer.toggle(0);
     plotterLayer.toggle(1);
   }
+  // ?dialog=vessels opens the Vessels and Tracked Targets dialog, for the checks
+  if (asked.get("dialog") === "vessels") vesselsDialog();
   if (asked.has("menu")) {
     path = asked.get("menu").split(",").filter(Boolean);
     $("menu").hidden = false;

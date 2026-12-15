@@ -84,7 +84,10 @@ main { position: relative; flex: 1; display: flex; min-height: 0; }
   transform: scale(var(--k, 1)); transform-origin: top right; }
 .timer span { margin-right: 10px; }
 .window { position: fixed; left: 0; top: 0; right: 0; bottom: 0; display: flex; justify-content: center; align-items: center; z-index: 5; }
-.window .box { width: 520px; background: #000; border: 1px solid #555; font-size: 20px; }
+.window .box { width: 520px; max-height: 92%; display: flex; flex-direction: column; background: #000; border: 1px solid #555; font-size: 20px; }
+.window .scroll { flex: 1; min-height: 0; overflow-y: auto; padding-bottom: 8px; }
+.window h3.group { font-size: 15px; font-weight: 700; color: #f08c00; padding: 12px 16px 0; text-transform: uppercase; }
+.window .scroll p { font-size: 15px; color: #bbb; }
 .window .head { display: flex; justify-content: space-between; align-items: center; background: #1a2127; padding-left: 16px; }
 .window h2 { font-size: 19px; font-weight: 400; text-transform: uppercase; }
 .window .head button { width: 56px; height: 48px; font-size: 30px; background: none; }

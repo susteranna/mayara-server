@@ -22,6 +22,7 @@ const RANGE_STEPS = [0, NM, 2 * NM, 5 * NM, 10 * NM];
 const LOST_STEPS = [10 * 60, 10, 30, 60, 3 * 60];
 // distances under this are shown in metres, above it in nautical miles
 const SHORT = NM / 10;
+const BEARINGS = ["auto", "T", "M", "R"];
 const HIDE_STEPS = [1, 0, 0.5, 2, 3, 5];
 const MARKER_COLOURS = ["#1bc4c4", "#3a6fe0"];
 // what a marker starts at when it is first put on, as on a Zeus3: VRM, and EBL in degrees magnetic
@@ -44,6 +45,8 @@ const layer = {
   // the radar data window (a Zeus3 calls it "Show data bar") and the safe ring, a disc of the CPA limit while transmitting
   dataBar: true,
   safeRing: true,
+  // how bearings are shown: "auto" (°T/°M: magnetic when the variation is known), "T", "M" or "R" (from the bow)
+  bearings: "auto",
   markers: [{ on: false, range: 0, bearing: 0 }, { on: false, range: 0, bearing: 0 }],
   // which marker the pointer is moving, or -1
   adjusting: -1,
@@ -73,6 +76,7 @@ function load() {
       if (steps.includes(saved[name])) layer[name] = saved[name];
     }
     for (const name of ["dataBar", "safeRing"]) if (typeof saved[name] === "boolean") layer[name] = saved[name];
+    if (BEARINGS.includes(saved.bearings)) layer.bearings = saved.bearings;
   } catch (error) {
     // not remembered: the layer starts off, hiding vessels under 1 kn
   }
@@ -80,8 +84,8 @@ function load() {
 
 function save() {
   try {
-    const { on, hideSlow, cpa, tcpa, range, lost, dataBar, safeRing } = layer;
-    localStorage.setItem(STORE, JSON.stringify({ on, hideSlow, cpa, tcpa, range, lost, dataBar, safeRing }));
+    const { on, hideSlow, cpa, tcpa, range, lost, dataBar, safeRing, bearings } = layer;
+    localStorage.setItem(STORE, JSON.stringify({ on, hideSlow, cpa, tcpa, range, lost, dataBar, safeRing, bearings }));
   } catch (error) {
     // storage may be absent or refuse
   }
@@ -158,8 +162,20 @@ function variation() {
   return own.heading !== null && own.magnetic !== null ? own.heading - own.magnetic : null;
 }
 
-const unit = () => (variation() === null ? "°T" : "°M");
-const shown = (trueBearing) => wrap360(trueBearing - (variation() ?? 0));
+/* The reference bearings are shown against: true, magnetic (when the variation is known) or from the bow */
+function reference() {
+  if (layer.bearings === "R" && own.heading !== null) return "R";
+  if (layer.bearings === "T") return "T";
+  return variation() === null ? "T" : "M";
+}
+
+const unit = () => `°${reference()}`;
+
+function shown(trueBearing) {
+  const mode = reference();
+  if (mode === "R") return wrap360(trueBearing - own.heading);
+  return wrap360(trueBearing - (mode === "M" ? variation() : 0));
+}
 
 /* Degrees, minutes and seconds, as everywhere in this project */
 function dms(value, axis) {
@@ -411,11 +427,13 @@ function barHtml() {
   const none = '<span class="none">no data</span>';
   const block = (label, unitName, value) =>
     `<div class="item"><div class="top"><span>${label}</span><span>${unitName}</span></div><div class="value">${value}</div></div>`;
-  const heading = own.magnetic ?? own.heading;
+  const trueFirst = reference() === "T";
+  const heading = trueFirst ? (own.heading ?? own.magnetic) : (own.magnetic ?? own.heading);
+  const headingUnit = trueFirst ? (own.heading === null ? "°M" : "°T") : own.magnetic === null ? "°T" : "°M";
   const position =
     own.lat === null ? none : `<span class="pos"><b>${dms(own.lat, "lat")}</b><b>${dms(own.lon, "lon")}</b></span>`;
   return (
-    block("HDG", heading === null ? "" : own.magnetic === null ? "°T" : "°M", heading === null ? none : String(Math.round(wrap360(heading)) % 360).padStart(3, "0")) +
+    block("HDG", heading === null ? "" : headingUnit, heading === null ? none : String(Math.round(wrap360(heading)) % 360).padStart(3, "0")) +
     block("BOAT SPEED", "kn", own.sog === null ? none : (own.sog / KNOT).toFixed(1)) +
     block("POS", "", position) +
     block("DEPTH", "m", own.depth === null ? none : own.depth.toFixed(1)) +
@@ -568,13 +586,6 @@ function setOn(on) {
   render(true);
 }
 
-function cycleHide() {
-  layer.hideSlow = HIDE_STEPS[(HIDE_STEPS.indexOf(layer.hideSlow) + 1) % HIDE_STEPS.length];
-  save();
-  layer.version++;
-  render(true);
-}
-
 function toggle(index) {
   const marker = layer.markers[index];
   marker.on = !marker.on;
@@ -595,14 +606,6 @@ function adjust(index) {
   layer.version++;
 }
 
-/* One step on from `now` in a list of choices, for a row that changes its value when it is pressed */
-function step(name, steps) {
-  layer[name] = steps[(steps.indexOf(layer[name]) + 1) % steps.length];
-  save();
-  layer.version++;
-  render(true);
-}
-
 const flip = (name) => {
   layer[name] = !layer[name];
   save();
@@ -612,17 +615,31 @@ const flip = (name) => {
 
 const STEPS = { cpa: CPA_STEPS, tcpa: TCPA_STEPS, range: RANGE_STEPS, lost: LOST_STEPS, hideSlow: HIDE_STEPS };
 
-const textOf = {
-  cpa: () => `${layer.cpa} m`,
-  tcpa: () => `${clock(layer.tcpa).slice(2)} mm:ss`,
-  range: () => (layer.range ? `${layer.range / NM} NM` : "All"),
-  lost: () => (layer.lost >= 60 ? `${layer.lost / 60} min` : `${layer.lost} s`),
-  hideSlow: () => (layer.hideSlow ? `${layer.hideSlow} kn` : "Off"),
+/* A choice in words, as the Zeus3's dialog words it */
+const labelOf = {
+  cpa: (v) => `${v} m`,
+  tcpa: (v) => `${clock(v).slice(2)} mm:ss`,
+  range: (v) => (v ? `${v / NM} NM` : "All"),
+  lost: (v) => (v >= 60 ? `${v / 60} min` : `${v} s`),
+  hideSlow: (v) => (v ? `${v} kn` : "Off"),
 };
 
-const hideText = () => (layer.hideSlow ? `${layer.hideSlow} kn` : "Off");
+/* Several settings at once, from the dialog's Save */
+function apply(values) {
+  Object.assign(layer, values);
+  save();
+  layer.version++;
+  render(true);
+}
+
+function setBearings(mode) {
+  layer.bearings = mode;
+  save();
+  layer.version++;
+  render(true);
+}
 
 /* What the picture's drawing depends on, so that the page draws it again when it changes */
 const key = () => `${layer.on} ${layer.version}`;
 
-export { layer, STEPS, step, flip, textOf, start, attach, geometry, draw, setOn, cycleHide, toggle, adjust, hideText, key, render, unit, bearingText, length };
+export { layer, STEPS, BEARINGS, apply, setBearings, flip, labelOf, start, attach, geometry, draw, setOn, toggle, adjust, key, render, unit, bearingText, length };
