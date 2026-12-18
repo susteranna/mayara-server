@@ -360,7 +360,10 @@ impl Ranges {
             29632, 44448, 66672, 88896,
         ];
         let distances: Vec<i32> = LIST.iter().copied().filter(|&d| d <= max_m).collect();
-        Self::new_by_distance(&distances)
+        let mut ranges = Self::new_by_distance(&distances);
+        // all of them whatever the range units (as the emulator's list is offered): the plotter's list mixes metres and nautical miles
+        ranges.nautical = ranges.all.clone();
+        ranges
     }
 
     pub(crate) fn new_by_distance(distances: &[i32]) -> Self {
@@ -473,6 +476,7 @@ mod tests {
     fn the_zeus3_list_is_its_eighteen_ranges() {
         let all = super::Ranges::zeus3(66672);
         assert_eq!(all.all.len(), 18);
+        assert_eq!(all.nautical.len(), 18, "offered whatever the range units");
         assert_eq!(all.all.first().map(|r| r.distance), Some(50));
         assert_eq!(super::Ranges::zeus3(1852).all.len(), 8);
         assert_eq!(
