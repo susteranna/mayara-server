@@ -647,7 +647,9 @@ async function poll(it) {
 /* ---------- the menus, as a Zeus has them ---------- */
 
 // the menus with their own button on the header bar
-const FROM_HEADER = ["settings", "view", "plotter", "scenario"];
+// Home opens the page with the gearwheel, whose Settings is the page "settings"; the others have a button of their own
+const FROM_HEADER = ["home", "settings", "view", "plotter", "scenario"];
+const HEADER_BUTTONS = ["home", "view", "plotter", "scenario"];
 
 /* Training scenarios: the boat simulator (`serve-radar`, started with the desktop icon) holds them and says what AIS
    hears; the server passes the question on, and its answer is kept here. Null while it is not running. */
@@ -1103,7 +1105,20 @@ function message(it) {
   return power === 3 ? "Radar is starting" : "No Radar";
 }
 
+/* The gearwheel of the Zeus3's Home page, drawn */
+const GEAR =
+  '<svg viewBox="0 0 24 24" width="30" height="30" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M10.3 2.5h3.4l.5 2.6 1.6.7 2.2-1.5 2.4 2.4-1.5 2.2.7 1.6 2.6.5v3.4l-2.6.5-.7 1.6 1.5 2.2-2.4 2.4-2.2-1.5-1.6.7-.5 2.6h-3.4l-.5-2.6-1.6-.7-2.2 1.5-2.4-2.4 1.5-2.2-.7-1.6-2.6-.5v-3.4l2.6-.5.7-1.6-1.5-2.2 2.4-2.4 2.2 1.5 1.6-.7z"/><circle cx="12" cy="12" r="3.2"/></svg>';
+
+function gearItem() {
+  const row = item("Settings", "", () => path.push("settings"), { className: "to gear" });
+  row.prepend(make("span", ""));
+  row.firstChild.innerHTML = GEAR;
+  row.firstChild.style.display = "contents";
+  return row;
+}
+
 const PAGES = {
+  home: () => [gearItem()],
   scenario: scenarioMenu,
   view: views,
   plotter: () =>
@@ -1391,6 +1406,7 @@ const MENU_TITLES = {
   sea: "Sea clutter",
   seaMode: "Sea clutter",
   sectors: "Sector blanking",
+  home: "Home",
   settings: "Settings",
   view: "View",
   plotter: "Plotter",
@@ -1581,12 +1597,12 @@ async function start() {
   // the header button whose menu is open stays pressed, however the menu was opened or closed
   const press = () => {
     const shown = $("menu").hidden ? "" : FROM_HEADER.includes(path[0]) ? path[0] : "menu";
-    for (const name of ["menu", ...FROM_HEADER]) $(`${name}-button`).setAttribute("aria-expanded", name === shown);
+    for (const name of ["menu", ...HEADER_BUTTONS]) $(`${name}-button`).setAttribute("aria-expanded", name === shown || (shown === "settings" && name === "home"));
   };
   new MutationObserver(press).observe($("menu"), { attributes: true });
   press();
   $("menu-button").onclick = () => open();
-  for (const page of FROM_HEADER) $(`${page}-button`).onclick = () => open(page);
+  for (const page of HEADER_BUTTONS) $(`${page}-button`).onclick = () => open(page);
   addEventListener("pointerdown", () => (held = true), true);
   for (const end of ["pointerup", "pointercancel"]) addEventListener(end, () => (held = false), true);
   // the room changes with the window, and when the menu opens or closes

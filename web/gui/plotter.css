@@ -4,7 +4,7 @@ body { display: flex; flex-direction: column; user-select: none; }
 button { font: inherit; color: inherit; background: #3a444d; border: 0; cursor: pointer; }
 header { position: relative; height: 40px; flex: none; display: flex; justify-content: center; align-items: center; background: #101418; }
 header button { position: absolute; right: 0; top: 0; height: 40px; width: 120px; }
-#settings-button { left: 0; right: auto; }
+#home-button { left: 0; right: auto; }
 #view-button { left: 121px; right: auto; }
 #plotter-button { left: 242px; right: auto; }
 #scenario-button { left: 363px; right: auto; }
@@ -14,6 +14,7 @@ header button { background: none; z-index: 0; }
 header button::before { content: ""; position: absolute; inset: 3px 4px 6px; z-index: -1; border-radius: 8px; background-color: #2b343b;
   background-image: linear-gradient(rgba(255, 255, 255, 0.13), rgba(0, 0, 0, 0.14));
   box-shadow: 0 3px 0 #05080b, 0 4px 8px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.22); }
+header button svg { display: block; margin: 0 auto; }
 header button[aria-expanded="true"] { padding-top: 3px; color: #f08c00; font-weight: 700; }
 header button[aria-expanded="true"]::before { top: 5px; bottom: 4px; background-color: #070a0d; background-image: none;
   box-shadow: 0 1px 0 rgba(255, 255, 255, 0.12), inset 0 3px 7px rgba(0, 0, 0, 0.9), inset 0 0 0 1px #f08c00; }
@@ -162,3 +163,6 @@ body.layer-window #menu:not([hidden]) ~ #layer-window { display: none; }
 body.tall.layer-window #layer-window { right: auto; left: 0; top: var(--side); width: 60%; height: auto; bottom: 0; }
 body.tall.layer #layer-bar { position: absolute; right: 0; top: var(--side); bottom: 0; width: 40%; }
 body.tall.layer-window #menu:not([hidden]) ~ #layer-window, body.tall.layer #menu:not([hidden]) ~ #layer-bar { display: none; }
+/* the Home page: the gearwheel of the Zeus3 before "Settings" */
+#menu button.gear { display: flex; align-items: center; justify-content: flex-end; gap: 14px; }
+#menu button.gear svg { flex: none; }
