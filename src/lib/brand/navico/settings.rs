@@ -14,6 +14,10 @@ use crate::{
     stream::SignalKDelta,
 };
 
+/// Sea State on a model with [`Model::has_sea_auto_modes`]: the automatic sea
+/// clutter setting, in the order of the radar's sea auto field.
+const SEA_AUTO_MODES: &[&str] = &["Harbor", "Offshore"];
+
 pub(crate) fn new(
     radar_id: String,
     sk_client_tx: tokio::sync::broadcast::Sender<SignalKDelta>,
@@ -183,6 +187,12 @@ pub(crate) fn update_when_model_known(
             new_auto(ControlId::Sea, 0., 100., HAS_AUTO_NOT_ADJUSTABLE)
                 .wire_scale_factor(2.55, false),
         );
+        if model.has_sea_auto_modes() {
+            // Declared, so a request outside the choices is refused before
+            // it is encoded into the sea command's auto field
+            let choices = (0..SEA_AUTO_MODES.len() as i32).collect();
+            controls.add(new_list(ControlId::SeaState, SEA_AUTO_MODES).set_valid_values(choices));
+        }
     }
 
     controls.add(new_list(
@@ -238,6 +248,11 @@ pub(crate) fn update_when_model_known(
         },
     ));
 
+    // A HALO's capability report narrows these first; see update_from_capabilities
+    if !model.is_halo() {
+        controls.announce_controls();
+    }
+
     log::debug!("update_when_model_known: {:?}", controls);
 }
 
@@ -267,6 +282,8 @@ pub(crate) fn update_from_capabilities(
         );
     }
 
+    controls.announce_controls();
+
     log::debug!("update_from_capabilities: refined controls from TLV");
 }
 
@@ -292,6 +309,7 @@ pub(crate) fn controls_for_every_model(args: &Cli) -> Vec<SharedControls> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::radar::settings::{announced_definitions, assert_announced_as_they_stand};
     use clap::Parser;
     use std::time::Duration;
 
@@ -388,15 +406,83 @@ mod tests {
         }
     }
 
+    const HALO_WITH_BOOST_AND_LOCAL_IR: [u8; 16] = [
+        0x05, 0x00, 0x05, 0x07, 0x00, 0x00, 0x82, 0x80, // target boost
+        0x0c, 0x00, 0x05, 0x0f, 0x00, 0x00, 0x83, 0x80, // local IR
+    ];
+
     #[test]
     fn halo_with_boost_and_local_ir_offers_them() {
-        let caps = [
-            0x05, 0x00, 0x05, 0x07, 0x00, 0x00, 0x82, 0x80, // target boost
-            0x0c, 0x00, 0x05, 0x0f, 0x00, 0x00, 0x83, 0x80, // local IR
-        ];
-        let controls = controls_for(Model::Halo20Plus, Some(&caps));
+        let controls = controls_for(Model::Halo20Plus, Some(&HALO_WITH_BOOST_AND_LOCAL_IR));
         for id in BOOST_AND_LOCAL_IR {
             assert!(controls.contains_key(&id), "{id} is not offered");
         }
+    }
+
+    /// A radar with saved ranges is shown before its model is known, so a
+    /// client that was connected by then has to be sent the controls that
+    /// come with the model, in the form they end up with.
+    #[test]
+    fn clients_already_connected_get_the_model_controls() {
+        let args = Cli::parse_from(["mayara-server"]);
+        for (model, caps) in [
+            (Model::BR24, None),
+            (Model::Gen3, None),
+            (Model::Gen4, None),
+            (Model::Halo20Plus, Some(HALO_WITH_BOOST_AND_LOCAL_IR)),
+        ] {
+            let mut sk_rx = None;
+            let info =
+                crate::radar::ui_strings::radar_info(crate::Brand::Navico, &args, |id, tx| {
+                    sk_rx = Some(tx.subscribe());
+                    new(id, tx, &args, None)
+                });
+            let mut sk_rx = sk_rx.unwrap();
+            let mut controls = info.controls.clone();
+
+            update_when_model_known(&mut controls, model, &info);
+            if let Some(caps) = caps {
+                assert!(
+                    announced_definitions(&mut sk_rx).is_empty(),
+                    "not yet narrowed"
+                );
+                let caps = super::super::capabilities::NavicoCapabilities::parse(&caps);
+                update_from_capabilities(&mut controls, &caps);
+            }
+
+            let announced = announced_definitions(&mut sk_rx);
+            assert!(announced.contains_key("targetBoost"), "{model}");
+            assert_announced_as_they_stand(&controls, &announced);
+        }
+    }
+
+    fn sea_states(model: Model) -> Option<Vec<String>> {
+        let controls = controls_for(model, None);
+        let descriptions = controls
+            .get(&ControlId::SeaState)?
+            .item()
+            .descriptions
+            .clone()?;
+        let mut states: Vec<_> = descriptions.into_iter().collect();
+        states.sort();
+        Some(states.into_iter().map(|(_, name)| name).collect())
+    }
+
+    /// Only a 4G is known to choose between Harbor and Offshore auto sea
+    /// clutter; a HALO keeps its own Sea State.
+    #[test]
+    fn sea_state_picks_the_automatic_sea_setting_on_a_4g_only() {
+        assert_eq!(
+            sea_states(Model::Gen4).unwrap(),
+            ["Harbor", "Offshore"],
+            "4G"
+        );
+        assert_eq!(sea_states(Model::BR24), None, "BR24");
+        assert_eq!(sea_states(Model::Gen3), None, "3G");
+        assert_eq!(
+            sea_states(Model::Halo24).unwrap(),
+            ["Calm", "Moderate", "Rough"],
+            "HALO24"
+        );
     }
 }

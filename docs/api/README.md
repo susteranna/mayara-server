@@ -127,12 +127,14 @@ vessel's context.
     "$source": "mayara",
     "timestamp": "2024-01-15T10:30:00Z",
     "values": [
-      {"path": "radars.nav1034A.controls.gain", "value": 50},
-      {"path": "radars.nav1034A.controls.sea", "value": 30, "auto": true}
+      {"path": "radars.nav1034A.controls.gain", "value": {"value": 50, "auto": false, "timestamp": "2024-01-15T10:30:00Z"}},
+      {"path": "radars.nav1034A.controls.sea", "value": {"value": 30, "auto": true, "timestamp": "2024-01-15T10:30:00Z"}}
     ]
   }]
 }
 ```
+
+A control's `value` is the same object that `GET …/controls/{control}` returns.
 
 Target updates use the same format with paths like `radars.{id}.targets.{tid}`.
 AIS vessel updates arrive under their own context, e.g. `"context":
@@ -276,6 +278,7 @@ the terms it names; a path no subscription mentions is left to the
 
 ## See Also
 
+- [Writing a client](client-guide.md) — practical guide and pitfalls for building your own client
 - [Signal K Radar API Specification](https://github.com/SignalK/signalk-server/blob/master/docs/develop/rest-api/radar_api.md) — full API specification
 - [Power Control](controls/power.md) — power/transmit control details
 - [Range Control](controls/range.md) — range control details

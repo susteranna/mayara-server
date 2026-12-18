@@ -17,7 +17,7 @@ use super::protocol::{
     CMD_TIMED_SETTINGS, CMD_TIMED_TRANSMIT, CMD_TRANSMIT, CMD_USE_MODE, COMMAND_STAY_ON_A,
     GAIN_VARIANT_GAIN, GAIN_VARIANT_RAIN, GAIN_VARIANT_SEA, GAIN_VARIANT_SIDELOBE,
     INSTALL_TAG_ANTENNA_HEIGHT, INSTALL_TAG_ANTENNA_OFFSET, REQUEST_STATE_BATCH,
-    REQUEST_STATE_PROPERTIES, control_opcode,
+    REQUEST_STATE_PROPERTIES, SEA_AUTO_HARBOR, SEA_AUTO_MANUAL, control_opcode,
 };
 
 // Last byte of the HALO sea clutter command: which of the three things the
@@ -275,6 +275,45 @@ impl Command {
         (a + 7200) % 3600
     }
 
+    /// The BR24/3G/4G sea clutter command. On auto it carries the automatic
+    /// setting Sea State picks, where the model has a choice; Harbor otherwise.
+    fn sea_command(auto: bool, sea_state: Option<f64>, value: f64) -> ControlCommand {
+        let auto = if auto {
+            SEA_AUTO_HARBOR + sea_state.unwrap_or(0.) as u8
+        } else {
+            SEA_AUTO_MANUAL
+        };
+        ControlCommand::GainStyle(GainCommand::Sea {
+            auto: auto as u32,
+            value: Self::scale_100_to_byte(value) as u32,
+        })
+    }
+
+    /// The sea command choosing automatic setting `choice` on a model with
+    /// a choice of them, which also turns Sea's Auto on.
+    fn choose_sea_auto(controls: &SharedControls, choice: f64) -> ControlCommand {
+        let sea = controls
+            .get(&ControlId::Sea)
+            .and_then(|c| c.as_f64())
+            .unwrap_or(0.);
+        Self::sea_command(true, Some(choice), sea)
+    }
+
+    /// Keep a sent automatic sea setting at once: a Sea request made before
+    /// the radar reports it reads it back, and must not revert to the old
+    /// one. The radar's next report with Sea on auto overwrites it; one on
+    /// manual leaves it, as the choice still applies when auto comes back.
+    fn keep_sea_auto_choice(controls: &SharedControls, choice: f64) {
+        // As `sea_command` encodes it, so the kept choice is the one sent
+        let sent = choice.trunc();
+        let _ = controls.set_value(&ControlId::SeaState, sent.into());
+    }
+
+    /// The automatic sea setting a Sea request with Auto on carries.
+    fn sea_auto_mode(controls: &SharedControls) -> Option<f64> {
+        controls.get(&ControlId::SeaState).and_then(|c| c.as_f64())
+    }
+
     /// The frames a HALO needs for one Sea request.
     ///
     /// Mode and number are two separate commands: the number command carries
@@ -366,6 +405,24 @@ impl Command {
         .to_bytes()?)
     }
 
+    /// The frames for one Power request.
+    ///
+    /// A radar that is transmitting, or on its way there, is not sent the
+    /// power-on frame again: a 4G drops to Standby on it and starts over,
+    /// which costs a client that re-asks for Transmit about 2 s of picture
+    /// each time. The transmit frame alone leaves it transmitting.
+    fn power_frames(reported: Option<Power>, transmit: bool) -> Vec<ControlCommand> {
+        let mut frames = Vec::with_capacity(2);
+        let on_its_way = matches!(reported, Some(Power::Transmit | Power::Preparing));
+        if !(transmit && on_its_way) {
+            frames.push(ControlCommand::PowerOn { on: 0x01 });
+        }
+        frames.push(ControlCommand::Transmit {
+            transmit: transmit as u8,
+        });
+        frames
+    }
+
     /// The datagrams of one report-request tick. The stay-alive is what holds
     /// the radar up for us, so it is left out while the radar should stand
     /// down; the two queries stay so the radar's state keeps arriving.
@@ -420,14 +477,21 @@ impl CommandSender for Command {
 
         match cv.id {
             ControlId::Power => {
-                let value = match Power::from_value(&cv.as_value()?).unwrap_or(Power::Standby) {
-                    Power::Transmit => 1,
-                    _ => 0,
-                };
+                let transmit = matches!(
+                    Power::from_value(&cv.as_value()?).unwrap_or(Power::Standby),
+                    Power::Transmit
+                );
+                // What the radar last reported, not what is being asked
+                let reported = control
+                    .value
+                    .and_then(|v| Power::from_value(&v.into()).ok());
 
-                let power_on = ControlCommand::PowerOn { on: 0x01 }.to_bytes()?;
-                self.send(&power_on).await?;
-                cmd = ControlCommand::Transmit { transmit: value }.to_bytes()?;
+                let mut frames = Self::power_frames(reported, transmit);
+                let last = frames.pop().expect("a Power request is at least one frame");
+                for frame in frames {
+                    self.send(&frame.to_bytes()?).await?;
+                }
+                cmd = last.to_bytes()?;
 
                 // As a Zeus does: standby ends timed transmit, the radar would go on with it otherwise
                 if timed_state(controls) != 0 {
@@ -478,11 +542,12 @@ impl CommandSender for Command {
                     }
                     cmd = last.to_bytes()?;
                 } else {
-                    cmd = ControlCommand::GainStyle(GainCommand::Sea {
-                        auto: auto as u32,
-                        value: Self::scale_100_to_byte(value) as u32,
-                    })
-                    .to_bytes()?;
+                    let sea_state = if self.model.has_sea_auto_modes() {
+                        Self::sea_auto_mode(controls)
+                    } else {
+                        None
+                    };
+                    cmd = Self::sea_command(auto != 0, sea_state, value).to_bytes()?;
                 }
             }
             ControlId::Rain => {
@@ -513,7 +578,13 @@ impl CommandSender for Command {
                 cmd = ControlCommand::TargetBoost { level: value as u8 }.to_bytes()?;
             }
             ControlId::SeaState => {
-                cmd = ControlCommand::SeaState { level: value as u8 }.to_bytes()?;
+                cmd = if self.model.is_halo() {
+                    ControlCommand::SeaState { level: value as u8 }.to_bytes()?
+                } else {
+                    // The automatic setting rides in the sea command, so
+                    // choosing one also turns Sea's Auto on.
+                    Self::choose_sea_auto(controls, value).to_bytes()?
+                };
             }
             ControlId::NoTransmitSector1
             | ControlId::NoTransmitSector2
@@ -624,6 +695,9 @@ impl CommandSender for Command {
 
         log::debug!("{}: Send command {:02X?}", self.info.key(), cmd);
         self.send(&cmd).await?;
+        if cv.id == ControlId::SeaState && !self.model.is_halo() {
+            Self::keep_sea_auto_choice(controls, value);
+        }
 
         if self.fake_errors && cv.id == ControlId::Rain && value > 10. {
             return Self::generate_fake_error(value as i32);
@@ -636,6 +710,7 @@ impl CommandSender for Command {
 mod tests {
     use super::{Command, ControlCommand, GainCommand, InstallCommand};
     use super::{TIMED_OFF, TIMED_PAUSE, TIMED_RUN, timed_frames, timed_settings};
+    use crate::radar::Power;
     use crate::radar::settings::ControlId;
     use deku::DekuContainerWrite;
 
@@ -877,6 +952,80 @@ mod tests {
         );
     }
 
+    const POWER_ON: [u8; 3] = [0x00, 0xc1, 0x01];
+    const TRANSMIT: [u8; 3] = [0x01, 0xc1, 0x01];
+    const STANDBY: [u8; 3] = [0x01, 0xc1, 0x00];
+
+    #[test]
+    fn transmit_from_standby_sends_power_on_first() {
+        for reported in [None, Some(Power::Off), Some(Power::Standby)] {
+            assert_eq!(
+                encoded(&Command::power_frames(reported, true)),
+                vec![POWER_ON.to_vec(), TRANSMIT.to_vec()],
+                "{reported:?}"
+            );
+        }
+    }
+
+    /// The power-on frame puts a transmitting 4G in Standby, so a repeated
+    /// request for Transmit must not carry it.
+    #[test]
+    fn transmit_asked_again_does_not_restart_the_radar() {
+        for reported in [Power::Transmit, Power::Preparing] {
+            assert_eq!(
+                encoded(&Command::power_frames(Some(reported), true)),
+                vec![TRANSMIT.to_vec()],
+                "{reported:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn standby_is_asked_as_before() {
+        assert_eq!(
+            encoded(&Command::power_frames(Some(Power::Transmit), false)),
+            vec![POWER_ON.to_vec(), STANDBY.to_vec()]
+        );
+    }
+
+    /// What a B&G Zeus3 was captured sending a 4G for each sea clutter
+    /// setting (#950), the radar reporting 2 and 1 in its sea auto byte after.
+    #[test]
+    fn sea_command_matches_zeus3_captures() {
+        let bytes = |auto, sea_state, value| {
+            Command::sea_command(auto, sea_state, value)
+                .to_bytes()
+                .unwrap()
+        };
+        const LEVEL_70: f64 = 70.; // 0xb3 on the wire
+
+        assert_eq!(
+            bytes(true, Some(1.), LEVEL_70),
+            [0x06, 0xc1, 0x02, 0, 0, 0, 0x02, 0, 0, 0, 0xb3],
+            "offshore"
+        );
+        assert_eq!(
+            bytes(true, Some(0.), LEVEL_70),
+            [0x06, 0xc1, 0x02, 0, 0, 0, 0x01, 0, 0, 0, 0xb3],
+            "harbor"
+        );
+        assert_eq!(
+            bytes(false, Some(1.), LEVEL_70),
+            [0x06, 0xc1, 0x02, 0, 0, 0, 0x00, 0, 0, 0, 0xb3],
+            "manual keeps its level and ignores the automatic setting"
+        );
+    }
+
+    /// A model without a choice of automatic settings goes to Harbor, the
+    /// one auto it has.
+    #[test]
+    fn sea_command_without_sea_state_is_harbor() {
+        assert_eq!(
+            Command::sea_command(true, None, 0.).to_bytes().unwrap(),
+            [0x06, 0xc1, 0x02, 0, 0, 0, 0x01, 0, 0, 0, 0x00]
+        );
+    }
+
     /// The stay-alive is what holds the radar up, so it rides along with the
     /// state queries while somebody is watching ...
     #[test]
@@ -893,5 +1042,61 @@ mod tests {
         let frames = Command::report_request_frames(false);
 
         assert_eq!(frames, vec![&[0x04, 0xc2], &[0x01, 0xc2]]);
+    }
+
+    fn gen4_controls() -> crate::radar::settings::SharedControls {
+        use clap::Parser;
+        let args = crate::Cli::parse_from(["mayara-server"]);
+        let info = crate::radar::ui_strings::radar_info(crate::Brand::Navico, &args, |id, tx| {
+            super::super::settings::new(id, tx, &args, None)
+        });
+        let mut controls = info.controls.clone();
+        super::super::settings::update_when_model_known(
+            &mut controls,
+            super::super::Model::Gen4,
+            &info,
+        );
+        controls
+    }
+
+    /// Choosing Offshore and then changing the level before the radar
+    /// reports it must not switch the radar back to Harbor.
+    #[test]
+    fn a_sea_request_keeps_a_sea_auto_choice_not_yet_reported() {
+        let controls = gen4_controls();
+        const OFFSHORE: f64 = 1.;
+        Command::choose_sea_auto(&controls, OFFSHORE);
+        Command::keep_sea_auto_choice(&controls, OFFSHORE);
+
+        let sea = Command::sea_command(true, Command::sea_auto_mode(&controls), 70.);
+        assert_eq!(
+            sea.to_bytes().unwrap(),
+            [0x06, 0xc1, 0x02, 0, 0, 0, 0x02, 0, 0, 0, 0xb3]
+        );
+    }
+
+    /// Sea State goes into the sea command's auto field, which a value
+    /// outside the choices would overflow.
+    #[test]
+    fn a_4g_offers_only_its_two_sea_auto_choices() {
+        let controls = gen4_controls();
+        let sea_state = controls.get(&crate::radar::settings::ControlId::SeaState);
+        assert_eq!(sea_state.unwrap().item().valid_values, Some(vec![0, 1]));
+    }
+
+    /// A fractional choice passes validation; the kept choice must be the
+    /// one the command sent, not a rounding of it.
+    #[test]
+    fn a_fractional_sea_auto_choice_is_kept_as_sent() {
+        let controls = gen4_controls();
+        let choice = 0.5;
+        let sent = Command::choose_sea_auto(&controls, choice)
+            .to_bytes()
+            .unwrap();
+        Command::keep_sea_auto_choice(&controls, choice);
+
+        let next = Command::sea_command(true, Command::sea_auto_mode(&controls), 0.);
+        assert_eq!(sent[6], 0x01, "harbor sent");
+        assert_eq!(next.to_bytes().unwrap()[6], 0x01, "harbor kept");
     }
 }
