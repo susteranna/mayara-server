@@ -350,6 +350,19 @@ impl Ranges {
         Self::new_by_distance(&distances)
     }
 
+    /// The ranges a Zeus3 offers on a 4G and a Halo20+ (nautical miles; measured on the real plotter, 18 ranges):
+    /// 50, 75 and 100 m, then 1/8, 1/4, 1/2, 3/4, 1, 1.5, 2, 3, 4, 6, 8, 12, 16, 24 and 36 nm, and on a Halo24 also 48 nm (owner 2026-12-18),
+    /// up to the radar's largest.
+    /// No 1/32, 1/16 or 32 nm, and no metric ones beside the nautical.
+    pub(crate) fn zeus3(max_m: i32) -> Self {
+        const LIST: [i32; 19] = [
+            50, 75, 100, 231, 463, 926, 1389, 1852, 2778, 3704, 5556, 7408, 11112, 14816, 22224,
+            29632, 44448, 66672, 88896,
+        ];
+        let distances: Vec<i32> = LIST.iter().copied().filter(|&d| d <= max_m).collect();
+        Self::new_by_distance(&distances)
+    }
+
     pub(crate) fn new_by_distance(distances: &[i32]) -> Self {
         let mut r = Vec::new();
         for (i, &value) in distances.iter().enumerate() {
@@ -455,6 +468,19 @@ mod tests {
         125, 250, 500, 750, 1000, 1500, 2000, 3000, 4000, 6000, 8000, 12000, 16000, 24000, 32000,
         48000, 96000,
     ];
+
+    #[test]
+    fn the_zeus3_list_is_its_eighteen_ranges() {
+        let all = super::Ranges::zeus3(66672);
+        assert_eq!(all.all.len(), 18);
+        assert_eq!(all.all.first().map(|r| r.distance), Some(50));
+        assert_eq!(super::Ranges::zeus3(1852).all.len(), 8);
+        assert_eq!(
+            super::Ranges::zeus3(88896).all.len(),
+            19,
+            "a Halo24 adds 48 nm"
+        );
+    }
 
     fn assert_all_nautical(table: &[i32], name: &str) {
         for &v in table {

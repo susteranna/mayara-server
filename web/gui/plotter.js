@@ -206,9 +206,25 @@ function renderer(canvas) {
 
 /* ---------- rings, bearing scale and heading line ---------- */
 
+/* The radar's own range for a reported value: a radar may report 232 m for its 231 m (1/8 nm); the picture then says "1/8 nm", as the radar does,
+   and never the metres in between (owner 2026-12-18) */
+function ownRange(it, range) {
+  const keys = Object.keys(it.labels || {}).map(Number);
+  const best = keys.reduce((a, k) => (a === undefined || Math.abs(k - range) < Math.abs(a - range) ? k : a), undefined);
+  return best !== undefined && Math.abs(best - range) <= Math.max(2, best * 0.02) ? best : range;
+}
+
+/* The range's text: what the radar calls it (1/8 nm, 1/2 nm, 12 nm); metres only for a radar that names no range in nautical miles */
+function rangeText(it, range) {
+  // below 1/8 nm the radar speaks metres (50, 75, 100 m), whatever a list says
+  if (range < NM / 8 - 1) return `${Math.round(range)} m`;
+  const own = ownRange(it, range);
+  return it.labels?.[own] || `${distance(range, range, false)} nm`;
+}
+
 /* A ring's label, in the unit of the range it belongs to */
-function distance(metres, range) {
-  if (range < NM / 8 - 1) return String(Math.round(metres));
+function distance(metres, range, metric) {
+  if (metric) return String(Math.round(metres));
   const parts = Math.round((metres / NM) * 32);
   if (parts >= 32) return String(Math.round((metres / NM) * 2) / 2);
   let [top, under] = [parts, 32];
@@ -239,7 +255,7 @@ function scale(pane, width, height, x, y, pixels, range) {
       c.stroke();
     }
     const at = [x + r * Math.sin(2.6), y - r * Math.cos(2.6)];
-    if (view.markers && at[0] < width - 20 && at[1] < height - 20) c.fillText(distance((range * i) / rings, range), at[0] + 16, at[1]);
+    if (view.markers && at[0] < width - 20 && at[1] < height - 20) c.fillText(distance((range * i) / rings, range, rangeText(pane, range).endsWith(" m")), at[0] + 16, at[1]);
   }
   // the bearing scale: a circle with its sides cut straight, inside the pane
   const side = width / 2 - 36;
@@ -528,8 +544,7 @@ function show() {
     it.element.classList.toggle("active", i === active);
     it.element.style.display = single && i !== active ? "none" : "";
     const range = value(it, "range");
-    const metric = range < NM / 8 - 1;
-    const label = range ? (metric ? `${range} m` : it.labels[range] || `${range} m`) : "";
+    const label = range ? rangeText(it, range) : "";
     const [figure, unit] = label.split(" ");
     it.element.querySelector(".mode").innerHTML = `${["HU", "NU", "CU"][it.heading === null ? 0 : view.orientation]}<br>RM`;
     it.element.querySelector(".range").innerHTML = figure ? `${figure}<small>${(unit || "").toUpperCase()}</small>` : "";

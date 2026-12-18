@@ -1063,7 +1063,11 @@ impl NavicoReportReceiver {
                     model,
                     &info2,
                 );
-                let ranges = crate::radar::range::Ranges::from_range(50, max_range_m as i32);
+                let ranges = if matches!(model, Model::Gen4) {
+                    crate::radar::range::Ranges::zeus3(max_range_m as i32)
+                } else {
+                    crate::radar::range::Ranges::from_range(50, max_range_m as i32)
+                };
                 self.common.set_ranges(ranges);
                 self.common.update();
             }
@@ -1126,8 +1130,12 @@ impl NavicoReportReceiver {
         super::settings::update_from_capabilities(&mut self.common.info.controls, caps);
 
         if caps.instrumented_range_max_dm > 0 {
-            let ranges =
-                crate::radar::range::Ranges::from_range(caps.range_min_m(), caps.range_max_m());
+            // a 4G, a Halo20+ and a Halo24 (plus 48 nm) offer on the Zeus3 exactly the list in `Ranges::zeus3`; the other models keep the generated one
+            let ranges = if matches!(model, Model::Halo20Plus | Model::Halo24) {
+                crate::radar::range::Ranges::zeus3(caps.range_max_m())
+            } else {
+                crate::radar::range::Ranges::from_range(caps.range_min_m(), caps.range_max_m())
+            };
             self.common.set_ranges(ranges);
         }
         self.common.update();
