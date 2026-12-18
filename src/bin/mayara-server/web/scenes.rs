@@ -23,19 +23,29 @@ const FEED: &str = "127.0.0.1:3042";
 /// Far more than a choice of scenarios
 const MOST: usize = 4096;
 
+/// The scenarios are the emulator's. A mayara that only reads a simulated radar (the radar simulator's core, whose picture it shows) may serve
+/// them too when started with `MAYARA_SCENES=1`; a mayara on a real radar never does.
+fn served(emulator: bool) -> bool {
+    served_with(emulator, std::env::var_os("MAYARA_SCENES").as_deref())
+}
+
+fn served_with(emulator: bool, setting: Option<&std::ffi::OsStr>) -> bool {
+    emulator || setting.is_some_and(|v| v == "1")
+}
+
 pub fn routes(router: Router<Web>) -> Router<Web> {
     router.route("/scenes", get(read).post(write))
 }
 
 async fn read(State(web): State<Web>) -> Response {
-    if !web.args.emulator {
+    if !served(web.args.emulator) {
         return StatusCode::NOT_FOUND.into_response();
     }
     answer("GET /scenes", &[]).await
 }
 
 async fn write(State(web): State<Web>, headers: HeaderMap, body: Bytes) -> Response {
-    if !web.args.emulator {
+    if !served(web.args.emulator) {
         return StatusCode::NOT_FOUND.into_response();
     }
     if !own_page(&headers) {
@@ -86,6 +96,19 @@ async fn ask(what: &str, body: &[u8]) -> std::io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reader_serves_the_scenes_only_when_asked_to() {
+        use std::ffi::OsStr;
+        assert!(served_with(true, None), "the emulator always does");
+        assert!(
+            !served_with(false, None),
+            "a mayara on a real radar does not"
+        );
+        assert!(!served_with(false, Some(OsStr::new("0"))));
+        assert!(!served_with(false, Some(OsStr::new(""))));
+        assert!(served_with(false, Some(OsStr::new("1"))));
+    }
 
     #[test]
     fn only_this_servers_own_page_may_change_the_choice() {
