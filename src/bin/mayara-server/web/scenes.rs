@@ -19,7 +19,14 @@ use tokio::{
 
 use super::Web;
 
-const FEED: &str = "127.0.0.1:3042";
+/// Where the holder listens; `MAYARA_SCENES_PORT` gives a second mayara beside a
+/// running one a holder of its own
+fn feed() -> String {
+    let port = std::env::var("MAYARA_SCENES_PORT")
+        .ok()
+        .and_then(|port| port.parse::<u16>().ok());
+    format!("127.0.0.1:{}", port.unwrap_or(3042))
+}
 /// Far more than a choice of scenarios
 const MOST: usize = 4096;
 
@@ -54,6 +61,15 @@ async fn write(State(web): State<Web>, headers: HeaderMap, body: Bytes) -> Respo
     if body.len() > MOST {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     }
+    // the boats of another choice must not stay on the picture: the emulator's
+    // come again within a second
+    if web.args.emulator
+        && let Some(store) = mayara::navdata::get_ais_store()
+    {
+        let wanted: Option<serde_json::Value> = serde_json::from_slice(&body).ok();
+        // "No scenario" goes back to the water underneath
+        store.forget(wanted.is_none_or(|w| w["own"] != 0));
+    }
     answer("POST /scenes", &body).await
 }
 
@@ -78,9 +94,10 @@ async fn answer(what: &str, body: &[u8]) -> Response {
 }
 
 async fn ask(what: &str, body: &[u8]) -> std::io::Result<String> {
-    let mut stream = TcpStream::connect(FEED).await?;
+    let feed = feed();
+    let mut stream = TcpStream::connect(&feed).await?;
     let head = format!(
-        "{what} HTTP/1.1\r\nHost: {FEED}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "{what} HTTP/1.1\r\nHost: {feed}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(head.as_bytes()).await?;

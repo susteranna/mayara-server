@@ -259,6 +259,20 @@ impl AisVesselStore {
         removed
     }
 
+    /// Forget vessels. For the emulator, when its scenarios change: the boats of
+    /// the scenario that ends would stay until [`AIS_TIMEOUT`]. `others_too`
+    /// false forgets only the made-up ones (MMSI 9999...), not those of the
+    /// water underneath, which may not report again for minutes.
+    pub fn forget(&self, others_too: bool) {
+        let keep = |mmsi: &String| !others_too && !mmsi.starts_with("9999");
+        if let Ok(mut vessels) = self.vessels.write() {
+            vessels.retain(|mmsi, _| keep(mmsi));
+        }
+        if let Ok(mut pending) = self.pending_broadcast.write() {
+            pending.retain(|mmsi, _| keep(mmsi));
+        }
+    }
+
     /// Extract MMSI from context like "vessels.urn:mrn:imo:mmsi:227334400"
     fn extract_mmsi(context: &str) -> Option<String> {
         // Look for pattern "mmsi:" followed by digits

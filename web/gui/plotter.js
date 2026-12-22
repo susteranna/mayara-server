@@ -46,6 +46,8 @@ const view = {
   rings: true, markers: true, compass: true, headingLine: true, lookAhead: false, palette: 0, plotter: "Zeus3", zoneTrack: false,
   // 0 heading up, 1 north up, 2 course up
   orientation: 0, thresholdForAll: true, symbology: true, northIndicator: true, relativeBearings: false,
+  // the AIS layer: symbols and vessel figures; the radar's echoes stay without it
+  ais: true,
 };
 
 /* Kept in this browser, so that another radar or a new start shows the picture as it was left */
@@ -732,6 +734,7 @@ const SCENARIOS = "/scenes";
 const OWN_BOATS = ["No scenario", "Moored in harbour", "At anchor", "Under way at 6 kn"];
 let scenes = null;
 let scenesShown = "";
+let restarted = "";
 
 async function askScenes(choice) {
   try {
@@ -739,12 +742,15 @@ async function askScenes(choice) {
     const options = choice ? { method: "POST", headers: { "Content-Type": "text/plain" }, body: JSON.stringify(choice) } : {};
     const answer = await fetch(SCENARIOS, options);
     scenes = answer.ok ? await answer.json() : null;
+    // a choice made here, or (below) on another screen: the vessels of the old one go
+    if (choice) plotterLayer.forget(choice.own !== 0);
   } catch (error) {
     scenes = null;
   }
   // the menu is built again on a change of the choice only: a button replaced under the finger loses the tap
   const shown = scenes ? `${scenes.own} ${scenes.on}` : "none";
   if (shown !== scenesShown) {
+    if (scenesShown && !choice) plotterLayer.forget(scenes?.own !== 0);
     scenesShown = shown;
     refresh();
   }
@@ -768,19 +774,40 @@ function layerRows() {
 
 function scenarioMenu(it) {
   if (!scenes) return [...layerRows(), absent("Scenarios", "start the simulator with its desktop icon")];
-  const { own, on, list } = scenes;
+  const { own, list } = scenes;
+  // radar scenarios only: the anchor watch's own are not offered, and are not kept running
+  const radar = list.filter((s) => s.group !== "Anchor watch");
+  const on = scenes.on.filter((n) => radar.some((s) => s.n === n));
   const head = (text) => make("h3", text, { className: "group" });
-  const items = [...layerRows(), head("Our own boat")];
+  // empty water needs a scenario boat of our own: without one the harbour's boats are there
+  const clear = item("Clear scenarios", "empty water", () => askScenes({ own: own || 1, on: [] }));
+  const restart = item("Restart scenario", restarted, async () => {
+    await askScenes({ own, on });
+    restarted = `from the start at ${new Date().toLocaleTimeString("en-GB")}`;
+    refresh();
+  });
+  restart.disabled = !own;
+  const items = [...layerRows(), clear, restart, head("Our own boat")];
   OWN_BOATS.forEach((name, i) =>
-    items.push(item(name, "", () => askScenes({ own: i, on }), { className: own === i ? "chosen" : "" })),
+    items.push(item(name, i ? "" : "the harbour's own boats", () => askScenes({ own: i, on }), { className: own === i ? "chosen" : "" })),
   );
   let group = "";
-  for (const s of list) {
+  for (const s of radar) {
     if (s.group !== group) items.push(head((group = s.group)));
     const ticked = on.includes(s.n);
     const toggle = () => askScenes({ own: own || s.needs || 1, on: ticked ? on.filter((n) => n !== s.n) : [...on, s.n] });
     const only = s.halo && !it.halo ? " (HALO only)" : "";
-    const button = item(`S${s.n} ${s.name}`, s.why + only, toggle, { className: ticked ? "tick on" : "tick" });
+    // S1 is the layer itself; the three boats it came with have a row of their own
+    if (s.n === 1) {
+      items.push(
+        tick("AIS layer", view.ais, () => {
+          view.ais = !view.ais;
+          plotterLayer.showAis(view.ais);
+        }),
+      );
+    }
+    const [name, why] = s.n === 1 ? ["S1 boats", "a coaster, a yacht and a pilot, with AIS"] : [`S${s.n} ${s.name}`, s.why];
+    const button = item(name, why + only, toggle, { className: ticked ? "tick on" : "tick" });
     button.disabled = Boolean(only);
     items.push(button);
   }
@@ -790,7 +817,7 @@ function scenarioMenu(it) {
 
 /* What AIS says is about: a triangle where the last report put her, pointing where it says, two minutes of speed ahead */
 function drawAis(c, pane, x, y, perMetre) {
-  if (!view.symbology || pane.heading === null || !scenes?.ais?.length) return;
+  if (!view.ais || !view.symbology || pane.heading === null || !scenes?.ais?.length) return;
   const bow = turned(pane) * 360;
   const north = bow - pane.heading;
   const rad = (degrees) => ((degrees + north) * Math.PI) / 180;
@@ -1749,6 +1776,7 @@ async function start() {
     adjustOpen: () => !$("menu").hidden && String(path[path.length - 1]).startsWith("markerAdjust"),
   });
   view.relativeBearings = plotterLayer.layer.bearings === "R";
+  plotterLayer.showAis(view.ais);
   fit();
   addEventListener("resize", fit);
   offer = await askOffer();

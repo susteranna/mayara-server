@@ -122,6 +122,21 @@ function handle(update, who) {
   if (boat) vessels.set(who, boat);
 }
 
+/* The AIS layer switch of the Scenario menu: off, no vessel is drawn or listed; the radar's echoes are not this layer's */
+let aisShown = true;
+export function showAis(on) {
+  aisShown = on;
+  if (!on) layer.selected = null;
+}
+
+/* Forget the vessels and ask again: after a change of the scenarios, those of the old choice would stay for minutes */
+export function forget(othersToo) {
+  // made-up vessels have an MMSI of 9999...; those of the water underneath may not report again for minutes
+  for (const id of [...vessels.keys()]) if (othersToo || id.startsWith("9999")) vessels.delete(id);
+  layer.selected = null;
+  socket?.close();
+}
+
 /* The greeting names own ship's context (`self`), which the server then uses for her data */
 let selfContext = "vessels.self";
 
@@ -231,6 +246,7 @@ function relative(boat) {
 
 /* The vessels on show: not stale, not slower than the limit, the dangerous first, then the nearest */
 function listed() {
+  if (!aisShown) return [];
   const limit = layer.hideSlow * KNOT;
   const now = Date.now();
   const out = [];
