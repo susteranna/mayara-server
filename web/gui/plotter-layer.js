@@ -512,7 +512,10 @@ function render(force) {
 function place(pane, event) {
   const rect = pane.overlay.getBoundingClientRect();
   const k = pane.overlay.width / rect.width;
-  const [dx, dy] = [(event.clientX - rect.left) * k - pane.geom.x, (event.clientY - rect.top) * k - pane.geom.y];
+  // The page is scaled with CSS zoom, and WebKit (the iPad) then gives rectangles in the page's own units but the pointer in
+  // the window's: the body, as wide as the window, says how the two compare (1 in a browser that gives both alike).
+  const unit = document.body.getBoundingClientRect().width / innerWidth;
+  const [dx, dy] = [(event.clientX * unit - rect.left) * k - pane.geom.x, (event.clientY * unit - rect.top) * k - pane.geom.y];
   const screen = degrees(Math.atan2(dx, -dy));
   return { range: Math.hypot(dx, dy) / pane.geom.perMetre, bearing: wrap360(screen - pane.geom.north), px: dx, py: dy };
 }

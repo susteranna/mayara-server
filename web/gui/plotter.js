@@ -401,6 +401,13 @@ function pane(id, name, type) {
   element.addEventListener("click", (event) => {
     // moving an EBL/VRM marker on the picture is no tap on it
     if (plotterLayer.layer.adjusting >= 0 && !event.target.closest(".zoom, .dials, .quick")) return;
+    // a tap on the picture itself closes the radar (hamburger) menu; the header's menus stay as they are
+    const radarMenu = !$("menu").hidden && !FROM_HEADER.includes(path[0]);
+    if (radarMenu && !event.target.closest(".zoom, .dials, .quick, .cursor")) {
+      $("menu").hidden = true;
+      // before another radar is picked: the Power Save that waited for this menu goes on
+      pauseWithMenu();
+    }
     active = panes.indexOf(it);
     // a tap on a dial opens or closes its settings; a tap on the picture closes them
     const tapped = event.composedPath();
@@ -414,9 +421,9 @@ function pane(id, name, type) {
     const step = Number(event.target.dataset.step);
     if (step) zoom(it, step);
     show();
-    // an open menu stays, and shows this radar's settings
+    // a menu still open shows this radar's settings
     if (!$("menu").hidden) {
-      path = [];
+      if (radarMenu) path = [];
       menu();
     }
   });
