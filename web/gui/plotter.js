@@ -1355,7 +1355,7 @@ const PAGES = {
       }),
       // these belong to the plotter layer: with it off they are only named
       plotterLayer.layer.on ? to("Data bar", "dataBar") : absent("Data bar", needsLayer),
-      plotterLayer.layer.on ? item("Vessels and Tracked Targets...", "", () => vesselsDialog(it)) : absent("Vessels and Tracked Targets...", needsLayer),
+      plotterLayer.layer.on ? item("Vessels and Tracked Targets...", "", () => vesselsDialog()) : absent("Vessels and Tracked Targets...", needsLayer),
       plotterLayer.layer.on ? tick("Safe ring", plotterLayer.layer.safeRing, () => plotterLayer.flip("safeRing")) : absent("Safe ring", needsLayer),
       to("Installation", "installation"),
     ];
