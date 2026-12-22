@@ -577,10 +577,11 @@ function start(given) {
   render(true);
 }
 
-function setOn(on) {
+// remember: false for a switch the page makes by itself, which is not the user's choice
+function setOn(on, remember = true) {
   layer.on = on;
   if (!on) layer.adjusting = -1;
-  save();
+  if (remember) save();
   connect();
   layer.version++;
   render(true);

@@ -23,7 +23,9 @@ header button[aria-expanded="true"] { padding-top: 3px; color: #f08c00; font-wei
 header button[aria-expanded="true"]::before { top: 5px; bottom: 4px; background-color: #070a0d; background-image: none;
   box-shadow: 0 1px 0 rgba(255, 255, 255, 0.12), inset 0 3px 7px rgba(0, 0, 0, 0.9), inset 0 0 0 1px #f08c00; }
 main { position: relative; flex: 1; display: flex; min-height: 0; }
-#panes { flex: 1; display: flex; justify-content: center; align-items: flex-start; min-width: 0; min-height: 0; overflow: hidden; }
+/* as wide as its pictures (plotter.js, size()); with the plotter layer the data window's column follows it, and the two are
+   centred together */
+#panes { flex: none; margin: 0 auto; display: flex; justify-content: center; align-items: flex-start; min-width: 0; min-height: 0; overflow: hidden; }
 /* As on a Zeus3: an orange edge around the radar picture in use, none around the other; the edge's room is always there */
 .pane { position: relative; flex: none; overflow: hidden; border: 3px solid transparent; }
 .pane.active { border-color: #f08c00; }
@@ -47,10 +49,15 @@ main { position: relative; flex: 1; display: flex; min-height: 0; }
 .zoom button { width: 96px; height: 48px; font-size: 30px; border-left: 1px solid #222; }
 .standby { position: absolute; left: 0; right: 0; top: 45%; text-align: center; font-size: 30px; white-space: pre-line; pointer-events: none; }
 /* as high as the picture (plotter.js, size()), with a scroll bar when its rows need more */
-#menu { width: 280px; flex: none; min-height: 0; background: #101418; overflow-y: auto; color-scheme: dark; scrollbar-width: thin; }
-/* the menu's room is kept while it is closed: the picture keeps its size and place */
-#menu[hidden] { display: block; visibility: hidden; }
-#menu:not([hidden]) ~ * { display: none; }
+/* A menu lies over the page and takes no room, so nothing moves when it opens. As on a Zeus3 the radar's own menu is on the
+   right, over the data bar, and Home with its Settings on the left, over the picture; View, the plotter and Scenario are the
+   simulator's own and stand in the middle of the window (data-place, set in plotter.js) */
+#menu { position: absolute; right: 0; top: 0; z-index: 4; width: 280px; min-height: 0; background: #101418; overflow-y: auto; color-scheme: dark; scrollbar-width: thin;
+  box-shadow: 0 0 18px rgba(0, 0, 0, 0.8); }
+#menu[data-place="left"] { left: 0; right: auto; }
+#menu[data-place="centre"] { position: fixed; left: 50%; right: auto; top: 50%; transform: translate(-50%, -50%); width: 340px; height: auto !important; max-height: 88%;
+  border: 1px solid #666; border-radius: 10px; }
+#menu[hidden] { display: none; }
 :is(#menu, .quick) button { display: block; width: 100%; min-height: 52px; padding: 6px 14px; text-align: right; font-size: 19px; background: none; border-bottom: 1px solid #444; }
 :is(#menu, .quick) button:disabled { color: #666; cursor: default; }
 :is(#menu, .quick) button small { display: block; color: #8ab000; font-size: 16px; }
@@ -105,10 +112,8 @@ main { position: relative; flex: 1; display: flex; min-height: 0; }
 /* upright, the clock sits in the room between the keys on the left and Menu */
 body.tall header { padding: 0 120px 0 484px; }
 body.tall main { flex-direction: column; }
-body.tall #panes { flex: none; }
-body.tall #menu { width: auto; flex: 1; display: grid; grid-template-columns: 1fr 1fr; align-content: start; }
-body.tall #menu > :not(button) { grid-column: 1 / -1; }
-body.tall #menu[hidden] { display: grid; }
+body.tall #menu { bottom: 0; }
+body.tall #menu[data-place="centre"] { bottom: auto; }
 
 /* A finger: no pinch or double tap that zooms the page by accident, no text selection bubble, a header high enough to hit */
 html, body { touch-action: pan-x pan-y; -webkit-user-select: none; -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent; }
@@ -120,10 +125,14 @@ html, body { touch-action: pan-x pan-y; -webkit-user-select: none; -webkit-touch
    The picture keeps its size; an open menu covers the data window, as on a Zeus3, and not the bar. */
 #layer-bar, #layer-window { display: none; }
 body.layer #layer-bar { display: block; order: 3; flex: none; width: 190px; padding: 0 8px; background: #000; overflow: hidden; }
-body.layer #menu { order: 2; }
-body.layer-window #layer-window { display: block; position: absolute; top: 0; right: 190px; width: 280px; height: var(--side, 100%); overflow: hidden; background: #000;
+/* the data window's column is there with the layer on, shown or not: the picture does not move when it is switched */
+body.layer #layer-window { display: block; visibility: hidden; order: 2; flex: none; width: 280px; height: var(--side, 100%); margin-right: auto; overflow: hidden; background: #000;
   border: 3px solid #f08c00; font-size: 15px; line-height: 1.25; }
-body.layer-window #menu:not([hidden]) ~ #layer-window { display: none; }
+body.layer #panes { margin-right: 0; }
+body.layer-window #layer-window { visibility: visible; }
+/* one radar: the data window lies inside the picture's orange edge, as on a Zeus3 */
+body.layer:not(.dual) #layer-window { margin-left: -3px; border-left: 0; }
+body.layer-window:not(.dual) .pane.active { border-right-color: transparent; }
 #layer-window .radar { display: grid; grid-template-columns: 1fr 1fr; border-bottom: 1px solid #444; }
 #layer-window .radar .l, #layer-window .radar .v { display: inline-block; padding: 3px 6px; }
 #layer-window .radar .l { color: #bbb; }
@@ -164,9 +173,10 @@ body.layer-window #menu:not([hidden]) ~ #layer-window { display: none; }
 .cursor .who { font-weight: 700; color: #ffd800; }
 .cursor button { position: absolute; right: 0; top: 0; width: 28px; height: 28px; background: none; font-size: 22px; }
 /* upright: the data window and the bar lie under the picture, in the menu's room */
-body.tall.layer-window #layer-window { right: auto; left: 0; top: var(--side); width: 60%; height: auto; bottom: 0; }
+body.tall #panes, body.tall.layer #panes { margin: 0 auto; }
+body.tall.layer #layer-window { position: absolute; left: 0; top: var(--side); width: 60%; height: auto; bottom: 0; margin: 0; border-left: 3px solid #f08c00; }
+body.tall.layer-window .pane.active { border-right-color: #f08c00; }
 body.tall.layer #layer-bar { position: absolute; right: 0; top: var(--side); bottom: 0; width: 40%; }
-body.tall.layer-window #menu:not([hidden]) ~ #layer-window, body.tall.layer #menu:not([hidden]) ~ #layer-bar { display: none; }
 /* the Home page: the gearwheel of the Zeus3 before "Settings" */
 #menu button.gear { display: flex; align-items: center; justify-content: flex-end; gap: 14px; }
 #menu button.gear svg { flex: none; }

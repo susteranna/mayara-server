@@ -513,6 +513,7 @@ const tall = () => innerHeight > innerWidth;
 
 /* The plotter layer's data bar is one more column beside the menu's room: the picture keeps the size it has without it */
 const BAR_WIDTH = 190;
+const WINDOW_WIDTH = 280;
 
 function fit() {
   document.body.classList.toggle("tall", tall());
@@ -527,9 +528,12 @@ function size() {
   const room = $("panes");
   const under = tall();
   const height = under ? room.parentElement.clientHeight - MENU_UNDER : room.clientHeight;
-  const side = Math.floor(Math.min(height, room.clientWidth / (single ? 1 : panes.length || 1)));
+  // the data window's column and the data bar stand beside the pictures
+  const beside = !under && plotterLayer.layer.on ? WINDOW_WIDTH + BAR_WIDTH : 0;
+  const side = Math.floor(Math.min(height, (room.parentElement.clientWidth - beside) / (single ? 1 : panes.length || 1)));
   room.style.height = under ? `${side}px` : "";
   document.body.style.setProperty("--side", `${side}px`);
+  document.body.classList.toggle("dual", !single && panes.length > 1);
   for (const it of panes) {
     it.element.style.width = it.element.style.height = `${side}px`;
     // the corner texts shrink with a small picture
@@ -696,6 +700,7 @@ async function askScenes(choice) {
 
 /* The plotter layer's own switch, first on the Scenario menu. Its settings are under Settings > Radar, as on a Zeus3 */
 function layerRows() {
+  if (view.plotter === NO_PLOTTER) return [];
   const rows = [
     tick("Plotter layer", plotterLayer.layer.on, () => {
       plotterLayer.setOn(!plotterLayer.layer.on);
@@ -765,7 +770,25 @@ function drawAis(c, pane, x, y, perMetre) {
   c.restore();
 }
 // whose menus the page shows. A Zeus3 lists VelocityTrack where a Zeus3S or Zeus S has AutoTrack
-const PLOTTERS = ["Zeus3", "Zeus3S", "Zeus S"];
+/* "No plotter" is the radar on its own: no Home with its Settings, and nothing of the plotter layer */
+const NO_PLOTTER = "No plotter";
+const PLOTTERS = [NO_PLOTTER, "Zeus3", "Zeus3S", "Zeus S"];
+let layerWas = null; // the plotter layer as it was before "No plotter"
+
+function choosePlotter(name) {
+  view.plotter = name;
+  const none = name === NO_PLOTTER;
+  $("plotter-button").textContent = none ? "Plotter" : name;
+  $("home-button").style.visibility = none ? "hidden" : "";
+  if (none && layerWas === null) {
+    layerWas = plotterLayer.layer.on;
+    plotterLayer.setOn(false, false);
+  } else if (!none && layerWas !== null) {
+    plotterLayer.setOn(layerWas, false);
+    layerWas = null;
+  }
+  fit();
+}
 // not offered yet
 const LATER = ["Zeus S"];
 const SECTORS = [1, 2, 3, 4].map((n) => `noTransmitSector${n}`);
@@ -1140,10 +1163,7 @@ const PAGES = {
     PLOTTERS.map((name) =>
       LATER.includes(name)
         ? absent(name, "not yet")
-        : item(name, "", () => {
-            view.plotter = name;
-            $("plotter-button").textContent = name;
-          }, { className: view.plotter === name ? "chosen" : "" }),
+        : item(name, "", () => choosePlotter(name), { className: view.plotter === name ? "chosen" : "" }),
     ),
   main(it) {
     const power = value(it, "power");
@@ -1249,14 +1269,14 @@ const PAGES = {
     ];
   },
   more: (it) => [
-    view.plotter === "Zeus3" && it.definitions.doppler ? setting(it, "doppler") : null,
+    ["Zeus3", NO_PLOTTER].includes(view.plotter) && it.definitions.doppler ? setting(it, "doppler") : null,
     to("Palette", "palette", PALETTES[view.palette].name),
     it.heading === null ? absent("Orientation", "Heading up (no heading)") : to("Orientation", "orientation", ORIENTATIONS[view.orientation]),
     to("Position", "position", view.lookAhead ? "Look ahead" : "Centre"),
     tick("Symbology", view.symbology, () => (view.symbology = !view.symbology)),
     it.definitions.targetTrails ? to("Target trails", "trails", TRAILS[value(it, "targetTrails")] ?? now(it, "targetTrails"))
       : absent("Target trails", "not in this mayara"),
-    plotterLayer.layer.on ? to("EBL/VRM", "ebl") : absent("EBL/VRM", needsLayer),
+    view.plotter === NO_PLOTTER ? null : plotterLayer.layer.on ? to("EBL/VRM", "ebl") : absent("EBL/VRM", needsLayer),
   ],
   // Settings > Radar > Data bar, as on a Zeus3
   dataBar: () => [
@@ -1468,6 +1488,7 @@ function menu() {
   }
   const scrolled = $("menu").dataset.page === path.join() ? $("menu").scrollTop : 0;
   $("menu").dataset.page = path.join();
+  $("menu").dataset.place = ["home", "settings"].includes(path[0]) ? "left" : FROM_HEADER.includes(path[0]) ? "centre" : "right";
   $("menu").replaceChildren(...items);
   $("menu").scrollTop = scrolled;
 }
@@ -1621,7 +1642,7 @@ async function start() {
   addEventListener("pointerdown", () => (held = true), true);
   for (const end of ["pointerup", "pointercancel"]) addEventListener(end, () => (held = false), true);
   // the room changes with the window, and when the menu opens or closes
-  new ResizeObserver(size).observe($("panes"));
+  new ResizeObserver(size).observe($("panes").parentElement);
   setInterval(() => ($("clock").textContent = new Date().toLocaleTimeString("en-GB")), 500);
   requestAnimationFrame(frame);
   await askScenes();
