@@ -1073,33 +1073,27 @@ function zoneTick(it, id, text) {
   return tick(text, zone.enabled, () => writeZone(it, { ...zone, enabled: !zone.enabled }));
 }
 
+/* Every radar, as the plotter's Sources lists them, and the only place where one is chosen (owner 2026-12-22). The choice is
+   for the picture in use only, the other keeps its own; the list stays open, Back leads to Transmit (as on a Zeus3) */
 function sources() {
-  return all.map((it) =>
-    item(it.name, "", () => {
-      showRadar(it);
-      path = [];
-    }, { className: it === panes[active] ? "chosen" : "" }),
-  );
+  return all.map((it) => item(it.name, "", () => choose(it), { className: it === panes[active] ? "chosen" : "" }));
 }
 
-/* One picture (A or B) or both side by side */
+/* One picture or both side by side */
 function views() {
   const choice = (text, chosen, act) => item(text, "", act, { className: chosen ? "chosen" : "" });
   return [
-    ...panes.map((it, i) =>
-      choice(`Single ${it.id.slice(-1)}`, single && i === active, () => {
-        single = true;
-        active = i;
-      }),
-    ),
-    panes.length > 1 ? choice("Dual A and B", !single, () => (single = false)) : null,
-    tick("Radar power", !panes.every(lost), () => supply(panes.every(lost))),
+    choice("Single", single, () => (single = true)),
+    panes.length > 1 ? choice("Dual", !single, () => (single = false)) : null,
+    tick("Radar power", !antenna().every(lost), () => supply(antenna().every(lost))),
   ];
 }
 
 /* The radar with no supply, as the simulator has it: power off on both channels of the one antenna. The picture then says
    "No Radar" at once; "No Spoke Data" is an error of the radar, not a state (owner 2026-12-13). */
 const lost = (it) => value(it, "power") === 0;
+/* Both channels of the radar in use */
+const antenna = () => all.filter((it) => it.type === panes[active].type);
 
 /* The question a Zeus3 asks before it turns a 4G off */
 function askPowerOff(it) {
@@ -1131,7 +1125,7 @@ async function powerOnAndTransmit(it) {
 }
 
 async function supply(on) {
-  for (const it of panes) {
+  for (const it of antenna()) {
     if (!on && saving(it)) await stopSaving(it);
     await set(it, "power", { value: on ? 1 : 0 });
   }
@@ -1518,10 +1512,26 @@ function remembered() {
 }
 
 /* Put the radar of `it` on the screen, with that range selected */
+/* Both pictures to the channels of one antenna: how the page starts, and the ?radar= of the checks */
 function showRadar(it) {
   panes = all.filter((other) => other.type === it.type);
   active = panes.indexOf(it);
-  for (const other of all) if (other.type !== it.type) other.element.style.display = "none";
+  place();
+}
+
+/* Another source for the picture in use. A radar has one picture here, so one that the other side shows changes places
+   with it, where a Zeus3 would show it twice */
+function choose(it) {
+  const other = panes.indexOf(it);
+  if (other >= 0) panes[other] = panes[active];
+  panes[active] = it;
+  place();
+}
+
+/* The pictures of the panes stand in their order from the left; the others are not shown */
+function place() {
+  for (const it of panes) $("panes").append(it.element);
+  for (const it of all) if (!panes.includes(it)) it.element.style.display = "none";
 }
 
 const needsLayer = "plotter layer off (Scenario)";
