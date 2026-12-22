@@ -109,6 +109,10 @@ pub(crate) struct Radar {
     pub arpa_max_speed: i32, // 0 = Normal (25kn), 1 = Medium (40kn), 2 = Fast (50kn)
     #[serde(default)]
     pub doppler_auto_track: bool,
+
+    /// The settings asked of an emulated radar, to give it again
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub emulator_settings: Vec<crate::radar::settings::ControlValue>,
 }
 
 /// Where the answer to the telemetry question lives, so the user is asked
@@ -429,6 +433,57 @@ impl Persistence {
                 false
             }
             Ok(()) => true,
+        }
+    }
+
+    /// Keep what an emulated radar was asked, see `brand::emulator::memory`
+    #[cfg(all(feature = "emulator", feature = "navico"))]
+    pub(crate) fn remember_setting(
+        &mut self,
+        key: &str,
+        asked: crate::radar::settings::ControlValue,
+        preset: &[ControlId],
+    ) {
+        let radar = self.config.radars.entry(key.to_string()).or_default();
+        crate::brand::emulator::merge(&mut radar.emulator_settings, asked, preset);
+        if !self.path.as_os_str().is_empty() {
+            let _ = self.save();
+        }
+    }
+
+    #[cfg(all(feature = "emulator", feature = "navico"))]
+    pub(crate) fn remembered_settings(
+        &self,
+        key: &str,
+    ) -> Vec<crate::radar::settings::ControlValue> {
+        self.config
+            .radars
+            .get(key)
+            .map(|radar| radar.emulator_settings.clone())
+            .unwrap_or_default()
+    }
+
+    /// "Restore defaults" of an emulated radar: its name stays, and how it is
+    /// mounted; the rest is as from the factory
+    #[cfg(all(feature = "emulator", feature = "navico"))]
+    pub(crate) fn restore_emulated_defaults(&mut self, key: &str) {
+        let Some(radar) = self.config.radars.get_mut(key) else {
+            return;
+        };
+        let mut kept = std::mem::take(&mut radar.emulator_settings);
+        crate::brand::emulator::factory_settings(&mut kept);
+        *radar = Radar {
+            id: radar.id,
+            user_name: std::mem::take(&mut radar.user_name),
+            model_name: radar.model_name.take(),
+            ranges: radar.ranges.take(),
+            range_units: default_range_units(),
+            auto_standby: default_auto_standby(),
+            emulator_settings: kept,
+            ..Radar::default()
+        };
+        if !self.path.as_os_str().is_empty() {
+            let _ = self.save();
         }
     }
 

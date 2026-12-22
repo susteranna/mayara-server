@@ -48,6 +48,22 @@ const view = {
   orientation: 0, thresholdForAll: true, symbology: true, northIndicator: true, relativeBearings: false,
 };
 
+/* Kept in this browser, so that another radar or a new start shows the picture as it was left */
+const VIEW = "plotter.view";
+try {
+  const kept = JSON.parse(localStorage.getItem(VIEW)) || {};
+  for (const key of Object.keys(view)) if (typeof kept[key] === typeof view[key]) view[key] = kept[key];
+} catch (error) {
+  // nothing kept, or no storage: as from the start
+}
+addEventListener("pagehide", () => {
+  try {
+    localStorage.setItem(VIEW, JSON.stringify(view));
+  } catch (error) {
+    // not kept
+  }
+});
+
 async function api(path, body) {
   const response = await fetch(apiBase(RADARS + path), body === undefined ? undefined : {
     method: "PUT",
@@ -1178,6 +1194,29 @@ const lost = (it) => value(it, "power") === 0;
 const antenna = () => all.filter((it) => it.type === panes[active].type);
 
 /* The question a Zeus3 asks before it turns a 4G off */
+/* Ask in the page, as the plotter does: the radar's settings go back to those from the factory, how it is mounted stays */
+function askReset(it) {
+  const window_ = make("div", "", { className: "window" });
+  const close = () => window_.remove();
+  const keys = make("div", "", { className: "keys" });
+  keys.append(
+    make("button", "No", { type: "button", onclick: close }),
+    make("button", "Yes", {
+      type: "button",
+      onclick: async () => {
+        close();
+        // the radar is made anew and every page starts again; this one comes back here
+        sessionStorage.setItem(PICKED, JSON.stringify({ id: it.id, path, single }));
+        await set(it, "restoreDefaults", { value: "" });
+      },
+    }),
+  );
+  const box = make("div", "", { className: "box" });
+  box.append(make("p", `Are you sure you want to reset ${it.type} to factory defaults?`), keys);
+  window_.append(box);
+  app.append(window_);
+}
+
 function askPowerOff(it) {
   const window_ = make("div", "", { className: "window" });
   const close = () => window_.remove();
@@ -1439,7 +1478,9 @@ const PAGES = {
       }, { className: view.palette === i ? "chosen" : "" }),
     ),
   sources,
-  settings() {
+  // as on a Zeus3: Home, Settings, then the group
+  settings: () => [to("Radar", "radarSettings")],
+  radarSettings() {
     const shows = (text, key) => tick(text, view[key], () => (view[key] = !view[key]));
     return [
       shows("North indicator", "northIndicator"),
@@ -1470,7 +1511,10 @@ const PAGES = {
       setting(it, "sideLobeSuppression", "sidelobe"),
       it.halo ? to("Sector blanking", "sectors") : setting(it, "localInterferenceRejection"),
       it.halo ? setting(it, "accentLight") : null,
-      absent("Reset radar to factory defaults"),
+      // of an emulated radar only: a real one is not reset from this page
+      offer && it.definitions.restoreDefaults
+        ? item("Reset radar to factory defaults", "", () => askReset(it))
+        : absent("Reset radar to factory defaults"),
     ];
   },
   status(it) {
@@ -1524,6 +1568,7 @@ const MENU_TITLES = {
   sectors: "Sector blanking",
   home: "Home",
   settings: "Settings",
+  radarSettings: "Radar",
   view: "View",
   plotter: "Plotter",
   sidelobe: "Sidelobe suppression",
@@ -1736,7 +1781,7 @@ async function start() {
   if (offer) {
     setInterval(async () => {
       const is = await askOffer();
-      if (is && is.selected !== offer.selected) location.reload();
+      if (is && (is.selected !== offer.selected || is.resets !== offer.resets)) location.reload();
     }, 1000);
   }
   for (const it of all) {

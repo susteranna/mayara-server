@@ -8,9 +8,11 @@ use tokio_graceful_shutdown::SubsystemHandle;
 use super::antenna::Turning;
 use super::channel::{Channel, OwnShip};
 use super::coast_echo::{COAST_FRAY, CoastEcho, widen_by_beam};
-use super::command::Command;
+use super::command::{Command, shared_by_both};
 use super::land::{Coast, LAND_DEPTH};
 use super::marks;
+use super::memory;
+use super::pick;
 use super::processing::{Processing, SIDE_LOBE_BEAMS, expansion_beams, halo_preset};
 use super::receiver::{PERCENT_TO_WIRE, Receiver};
 use super::scene;
@@ -21,7 +23,7 @@ use super::{
     EMULATOR_RANGES, EMULATOR_SPOKE_LEN, EMULATOR_SPOKES, get_initial_position, spoke_step,
 };
 use crate::Cli;
-use crate::radar::settings::{ControlId, ControlUpdate};
+use crate::radar::settings::{ControlDestination, ControlId, ControlUpdate, ControlValue};
 use crate::radar::spoke::GenericSpoke;
 use crate::radar::{
     CommonRadar, DopplerMode, FRAC_NM_2, GeoPosition, KN_TO_MS, Power, RadarError, RadarInfo,
@@ -104,6 +106,9 @@ pub(crate) struct EmulatorReportReceiver {
     rotation_count: u32,
     /// Timed transmit runs or is paused
     saving: bool,
+    /// Whether settings are kept for the next time, see `memory`
+    remembers: bool,
+    radars: SharedRadars,
 }
 
 impl EmulatorReportReceiver {
@@ -142,6 +147,7 @@ impl EmulatorReportReceiver {
 
         let control_update_rx = info.control_update_subscribe();
         let arpa_tx = radars.get_arpa_tx();
+        let kept_in = radars.clone();
         let common = CommonRadar::new(args, key, info, radars, control_update_rx, false, arpa_tx);
 
         // Create the world simulation
@@ -198,6 +204,8 @@ impl EmulatorReportReceiver {
             last_update: Instant::now(),
             rotation_count: 0,
             saving: false,
+            remembers: args.emulator_one_model,
+            radars: kept_in,
         }
     }
 
@@ -250,6 +258,8 @@ impl EmulatorReportReceiver {
         if self.halo {
             self.set_mode(HALO_HARBOR);
         }
+
+        self.restore_settings().await;
 
         let mut spoke_interval = interval(SPOKE_TICK);
 
@@ -430,10 +440,74 @@ impl EmulatorReportReceiver {
             .set_value(&ControlId::Power, power as i32 as f64);
     }
 
+    /// Give the radar what it was last asked, over the settings it starts with
+    async fn restore_settings(&mut self) {
+        if !self.remembers {
+            return;
+        }
+        let kept = self.radars.remembered_settings(&self.common.key);
+        // nobody waits for an answer: with the receiver gone at once, a refused
+        // setting does not wait for room to say so
+        let (reply_tx, _) = tokio::sync::mpsc::channel(1);
+        for control_value in kept {
+            if memory::is_kept(control_value.id)
+                && self.common.info.controls.contains_key(&control_value.id)
+            {
+                self.apply_control_update(ControlUpdate {
+                    reply_tx: reply_tx.clone(),
+                    control_value,
+                })
+                .await;
+            }
+        }
+    }
+
+    /// Keep a request for the next time this radar is there
+    fn remember(&self, asked: &ControlValue) {
+        if !self.remembers
+            || !memory::is_kept(asked.id)
+            || asked.id.get_destination() != ControlDestination::Command
+        {
+            return;
+        }
+        let preset: Vec<ControlId> = if self.halo && asked.id == ControlId::Mode {
+            let mode = asked.as_f64().map_or(0, |mode| mode as i32);
+            halo_preset(mode)
+                .into_iter()
+                .flatten()
+                .map(|(id, _)| id)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let key = &self.common.key;
+        self.radars.remember_setting(key, asked.clone(), &preset);
+        // what both ranges share is kept for both, or the other one's older
+        // setting would win
+        if self.channel.twin.is_some() && shared_by_both(asked.id, &self.common.info.controls) {
+            let other = match key.strip_suffix('A') {
+                Some(antenna) => format!("{antenna}B"),
+                None => format!("{}A", &key[..key.len() - 1]),
+            };
+            self.radars.remember_setting(&other, asked.clone(), &preset);
+        }
+    }
+
     async fn handle_control_update(&mut self, control_update: ControlUpdate) {
+        self.remember(&control_update.control_value);
+        self.apply_control_update(control_update).await;
+    }
+
+    async fn apply_control_update(&mut self, control_update: ControlUpdate) {
         let cv = &control_update.control_value;
 
         match cv.id {
+            // the radar is made anew, see `run_one_model`
+            ControlId::RestoreDefaults => {
+                if let Some(model) = self.common.info.controls.model_name() {
+                    pick::reset(&model);
+                }
+            }
             ControlId::Power => {
                 self.end_timed_transmit();
                 if let Some(ref value) = cv.value {

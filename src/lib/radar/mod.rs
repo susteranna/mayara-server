@@ -1189,6 +1189,33 @@ impl SharedRadars {
         }
     }
 
+    #[cfg(all(feature = "emulator", feature = "navico"))]
+    pub(crate) fn remember_setting(
+        &self,
+        key: &str,
+        asked: settings::ControlValue,
+        preset: &[settings::ControlId],
+    ) {
+        let mut radars = self.radars.write().unwrap();
+        // the radar's own entry first, so that one made here lacks nothing
+        if let Some(info) = radars.info.get(key).cloned() {
+            radars.persistent_data.store(&info);
+        }
+        radars.persistent_data.remember_setting(key, asked, preset);
+    }
+
+    #[cfg(all(feature = "emulator", feature = "navico"))]
+    pub(crate) fn remembered_settings(&self, key: &str) -> Vec<settings::ControlValue> {
+        let radars = self.radars.read().unwrap();
+        radars.persistent_data.remembered_settings(key)
+    }
+
+    #[cfg(all(feature = "emulator", feature = "navico"))]
+    pub(crate) fn restore_emulated_defaults(&self, key: &str) {
+        let mut radars = self.radars.write().unwrap();
+        radars.persistent_data.restore_emulated_defaults(key);
+    }
+
     /// Radars this install has seen before, for the discovery page to name
     /// while it waits for them to turn up again.
     pub fn known_radars(&self) -> Vec<KnownRadar> {

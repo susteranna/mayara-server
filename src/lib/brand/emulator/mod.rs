@@ -24,6 +24,10 @@ mod command;
 mod land;
 mod marks;
 #[cfg(feature = "navico")]
+#[cfg(feature = "navico")]
+mod memory;
+#[cfg(feature = "navico")]
+pub(crate) use memory::{factory_settings, merge};
 mod model;
 #[cfg(feature = "navico")]
 pub mod pick;
@@ -193,8 +197,30 @@ pub(crate) async fn run_one_model(args: &Cli, radars: &SharedRadars, subsys: &Su
     };
     let own_ship = Arc::new(Mutex::new(None));
     let mut there: Vec<(Model, Vec<String>, Arc<AtomicBool>)> = Vec::new();
+    let mut resets = 0;
     loop {
-        let wanted = choice.borrow_and_update().active();
+        let (wanted, reset) = {
+            let choice = choice.borrow_and_update();
+            let reset = choice.reset.filter(|_| choice.resets != resets);
+            resets = choice.resets;
+            (choice.active(), reset)
+        };
+        // back to factory settings: taken away, forgotten, and made anew below
+        if let Some(model) = reset
+            && let Some(at) = there.iter().position(|(m, ..)| *m == model)
+        {
+            let (_, keys, first) = there.remove(at);
+            first.store(false, Ordering::Relaxed);
+            for key in &keys {
+                radars.remove(key);
+            }
+            // its tasks end before what they may still store is thrown away
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            for key in &keys {
+                radars.restore_emulated_defaults(key);
+            }
+            log::info!("Emulator: {} reset to factory settings", model.name());
+        }
         there.retain(|(model, keys, first)| {
             let stays = wanted.contains(model);
             if !stays {

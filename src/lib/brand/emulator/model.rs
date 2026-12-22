@@ -9,7 +9,9 @@ use crate::Cli;
 use crate::brand::navico::{self, Model};
 use crate::radar::RadarInfo;
 use crate::radar::range::Ranges;
-use crate::radar::settings::{AutomaticValue, ControlId, SharedControls, new_auto, new_list};
+use crate::radar::settings::{
+    AutomaticValue, ControlId, SharedControls, new_auto, new_button, new_list,
+};
 use crate::stream::SignalKDelta;
 
 /// Every radar Navico's protocol knows by name; a "HALO" of no known kind is not one of them
@@ -155,6 +157,10 @@ impl EmulatedModel {
         // The emulator can also be switched off: off, standby, transmit
         info.controls
             .set_requestable_values(&ControlId::Power, vec![0, 1, 2]);
+        // Every emulated radar can be reset; a HALO has the button already
+        if !info.controls.contains_key(&ControlId::RestoreDefaults) {
+            info.controls.add(new_button(ControlId::RestoreDefaults));
+        }
         // The emulator has no wire: its range stays in metres
         info.controls
             .set_wire_range(&ControlId::Range, 0., 1.)

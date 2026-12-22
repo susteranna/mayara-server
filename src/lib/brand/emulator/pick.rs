@@ -15,6 +15,9 @@ pub(super) struct Choice {
     pub offered: Vec<EmulatedModel>,
     pub selected: EmulatedModel,
     pub held: Option<EmulatedModel>,
+    /// How often a factory reset was asked, and of which radar the last time
+    pub resets: u32,
+    pub reset: Option<EmulatedModel>,
 }
 
 impl Choice {
@@ -64,6 +67,8 @@ pub(super) fn start(offered: Vec<EmulatedModel>) -> Option<watch::Receiver<Choic
             offered,
             selected,
             held: None,
+            resets: 0,
+            reset: None,
         })
     });
     Some(sender.subscribe())
@@ -82,6 +87,7 @@ pub struct Offer {
 pub struct State {
     pub selected: String,
     pub held: Option<String>,
+    pub resets: u32,
     pub models: Vec<Offer>,
 }
 
@@ -91,6 +97,7 @@ pub fn state() -> Option<State> {
     Some(State {
         selected: choice.selected.name(),
         held: choice.held.map(EmulatedModel::name),
+        resets: choice.resets,
         models: choice
             .offered
             .iter()
@@ -111,8 +118,9 @@ fn change(act: impl FnOnce(&mut Choice) -> bool) -> bool {
     sender.send_if_modified(|choice| {
         let before = choice.active();
         let was = choice.selected;
+        let resets = choice.resets;
         known = act(choice);
-        was != choice.selected || before != choice.active()
+        was != choice.selected || before != choice.active() || resets != choice.resets
     });
     known
 }
@@ -120,6 +128,18 @@ fn change(act: impl FnOnce(&mut Choice) -> bool) -> bool {
 /// Pick a model; false for one that is not offered
 pub fn select(name: &str) -> bool {
     change(|choice| choice.pick(name))
+}
+
+/// Put a radar back to its factory settings: its "Restore defaults"
+pub(super) fn reset(name: &str) {
+    change(|choice| match choice.offered(name) {
+        Some(model) => {
+            choice.resets += 1;
+            choice.reset = Some(model);
+            true
+        }
+        None => false,
+    });
 }
 
 /// Keep a model there whatever is picked, or with `None` no longer
@@ -146,6 +166,8 @@ mod tests {
             selected: offered[0],
             offered,
             held: None,
+            resets: 0,
+            reset: None,
         }
     }
 

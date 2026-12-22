@@ -41,7 +41,7 @@ const OF_THE_ANTENNA: [ControlId; 12] = [
 
 /// Whether both ranges share this setting. A HALO keeps a scan speed for each
 /// range; a 4G has one.
-fn shared_by_both(id: ControlId, controls: &SharedControls) -> bool {
+pub(super) fn shared_by_both(id: ControlId, controls: &SharedControls) -> bool {
     OF_THE_ANTENNA.contains(&id)
         || (id == ControlId::ScanSpeed && !controls.contains_key(&ControlId::Mode))
 }
