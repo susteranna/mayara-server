@@ -37,7 +37,7 @@ pub(super) use protocol::{
     SPOKE_PIXEL_LEN, SPOKES_PER_FRAME, SPOKES_PER_REVOLUTION, SPOKES_RAW,
 };
 
-#[derive(Copy, Clone, PartialEq, Debug, strum::EnumIter)]
+#[derive(Copy, Clone, PartialEq, Eq, Debug, strum::EnumIter)]
 #[repr(u32)]
 pub(crate) enum Model {
     Unknown = 9,

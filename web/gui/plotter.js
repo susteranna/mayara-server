@@ -189,6 +189,9 @@ function renderer(canvas) {
       const length = Math.min(data.length, SAMPLES);
       gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, angle % SPOKES, length, 1, gl.LUMINANCE, gl.UNSIGNED_BYTE, data.subarray(0, length));
     },
+    release() {
+      gl.getExtension("WEBGL_lose_context")?.loseContext();
+    },
     clear() {
       gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, SAMPLES, SPOKES, gl.LUMINANCE, gl.UNSIGNED_BYTE, empty);
     },
@@ -330,26 +333,34 @@ function dial(letter, text, share) {
 
 /* ---------- one pane per channel ---------- */
 
+/* The models whose settings and ranges are known from a plotter or a real radar; the others borrow them (owner 2026-12-22) */
+const PROVEN = ["4G", "Halo20+"];
+
 function pane(id, name, type) {
   const element = document.createElement("section");
   element.className = "pane";
   element.innerHTML = `<canvas class="echoes"></canvas><canvas class="scale"></canvas>
-    <div class="title"><div class="name"></div><div class="range"></div><div class="mode">HU<br>RM</div><div class="scene"></div></div>
+    <div class="title"><div class="name"></div><div class="proof"></div><div class="range"></div><div class="mode">HU<br>RM</div><div class="scene"></div></div>
     <div class="dials"></div><div class="timer"></div><div class="quick" hidden></div><div class="standby"></div>
     <div class="zoom"><button type="button" data-step="-1" aria-label="Range in">−</button>
     <button type="button" data-step="1" aria-label="Range out">+</button></div>`;
   $("panes").append(element);
   element.querySelector(".name").textContent = name;
+  element.querySelector(".proof").textContent = PROVEN.includes(type) ? "" : "not verified";
   const echoes = element.querySelector(".echoes");
   const it = {
     id,
     element,
     echoes,
     overlay: element.querySelector(".scale"),
-    picture: renderer(echoes),
+    // the picture and its spokes are there only while the radar is on a pane
+    picture: null,
+    socket: null,
+    legend: {},
+    note: PROVEN.includes(type) ? "" : "not verified",
     name,
     type,
-    halo: type !== "4G",
+    halo: type.startsWith("Halo"),
     // true heading in degrees as the spokes give it, and the course held for course up
     heading: null,
     course: 0,
@@ -423,8 +434,32 @@ async function set(it, control, body) {
   await poll(it);
 }
 
+/* A radar that comes on a pane: its picture and its spokes */
+function wake(it) {
+  if (it.socket) return;
+  it.picture = renderer(it.echoes);
+  it.picture?.paint(PALETTES[view.palette].colours, it.legend.historyStart, it.legend);
+  it.spokeRange = 0;
+  it.drawn = "";
+  listen(it);
+}
+
+/* A radar that leaves the panes gives both back. A canvas whose context was given back takes no new one. */
+function doze(it) {
+  if (!it.socket) return;
+  const socket = it.socket;
+  it.socket = null;
+  socket.close();
+  it.picture?.release();
+  it.picture = null;
+  const canvas = make("canvas", "", { className: "echoes" });
+  it.echoes.replaceWith(canvas);
+  it.echoes = canvas;
+}
+
 function listen(it) {
   const socket = new WebSocket(wsBase(`${RADARS}/${it.id}/spokes`));
+  it.socket = socket;
   socket.binaryType = "arraybuffer";
   socket.onmessage = (event) => {
     spokes(new Uint8Array(event.data), (spoke) => {
@@ -443,7 +478,7 @@ function listen(it) {
       if (spoke.data) it.picture?.put(spoke.angle, spoke.data);
     });
   };
-  socket.onclose = () => setTimeout(() => listen(it), 2000);
+  socket.onclose = () => setTimeout(() => it.socket === socket && listen(it), 2000);
 }
 
 
@@ -495,7 +530,7 @@ function popup(it) {
 function level(it, id) {
   const control = it.controls[id] || {};
   if (id === "mode") return MODE_SHORT[control.value] ?? "";
-  if (id === "sea" && control.auto && !it.halo) return control.autoValue >= 1 ? "Ofsh" : "Hrbr";
+  if (id === "sea" && control.auto && it.type === "4G") return control.autoValue >= 1 ? "Ofsh" : "Hrbr";
   return control.auto ? "AUTO" : String(Math.round(control.value ?? 0));
 }
 
@@ -1076,7 +1111,54 @@ function zoneTick(it, id, text) {
 /* Every radar, as the plotter's Sources lists them, and the only place where one is chosen (owner 2026-12-22). The choice is
    for the picture in use only, the other keeps its own; the list stays open, Back leads to Transmit (as on a Zeus3) */
 function sources() {
-  return all.map((it) => item(it.name, "", () => choose(it), { className: it === panes[active] ? "chosen" : "" }));
+  if (offer) {
+    return offer.models.flatMap((m) =>
+      (m.ranges.length ? m.ranges : [""]).map((range) => {
+        const id = `emu${m.serial}${range}`;
+        const type = typeOf(m.model);
+        const name = range ? `${type} ${range}` : type;
+        return item(name, PROVEN.includes(type) ? "" : "not verified", () => pick(m.model, id), { className: id === panes[active]?.id ? "chosen" : "" });
+      }),
+    );
+  }
+  return all.map((it) => item(it.name, it.note, () => choose(it), { className: it === panes[active] ? "chosen" : "" }));
+}
+
+/* An emulator that is one radar at a time (mayara's `--emulator-one-model`): what it offers and which it is; else null */
+const EMULATOR = "/emulator";
+const PICKED = "plotter.picked";
+let offer = null;
+const typeOf = (model) => (model.startsWith("HALO") ? model.replace("HALO", "Halo") : model || "Radar");
+
+async function askOffer(model) {
+  try {
+    const options = model ? { method: "POST", headers: { "Content-Type": "text/plain" }, body: JSON.stringify({ model }) } : {};
+    const answer = await fetch(EMULATOR, options);
+    return answer.ok ? await answer.json() : null;
+  } catch (error) {
+    return null;
+  }
+}
+
+/* Another range of the radar there is only changes the picture's source. Another radar takes its place, on every page: each
+   one sees that and starts again; this one comes back to the same list, as a Zeus3 keeps it open */
+function pick(model, id) {
+  const there = all.find((it) => it.id === id);
+  if (model === offer.selected && there) return choose(there);
+  sessionStorage.setItem(PICKED, JSON.stringify({ id, path, single }));
+  askOffer(model);
+}
+
+/* The radars there are, once the picked one is among them */
+async function radarsThere() {
+  const model = offer?.models.find((m) => m.model === offer.selected);
+  const wanted = model ? (model.ranges.length ? model.ranges : [""]).map((range) => `emu${model.serial}${range}`) : [];
+  for (let tries = 0; ; tries++) {
+    const list = await api("");
+    const ids = Object.keys(list.radars || list).sort();
+    if (tries > 40 || wanted.every((id) => ids.includes(id))) return ids;
+    await new Promise((done) => setTimeout(done, 250));
+  }
 }
 
 /* One picture or both side by side */
@@ -1241,7 +1323,7 @@ const PAGES = {
     const kind = () => (onPicture ? seaModes(it) : [to(NAMES.sea, "seaMode", seaModeNow(it))]);
     return [
       seaSlider(it),
-      ...(it.halo ? [auto(it, "sea", "Auto sea clutter")] : kind()),
+      ...(it.type === "4G" ? kind() : [auto(it, "sea", "Auto sea clutter")]),
       // the sea state's choices are in the panel on the picture too
       ...(onPicture && it.definitions.seaState && it.controls.seaState?.allowed !== false
         ? [make("h2", NAMES.seaState), ...options(it, "seaState")]
@@ -1399,7 +1481,7 @@ const PAGES = {
       line("Operating hours", Math.round((value(it, "transmitTime") || 0) / 3600)),
       line("Serial number", it.controls.serialNumber?.value),
       // the features of the radar, as read on a 4G; a HALO's status page was not read
-      ...(it.halo ? [] : [
+      ...(it.type !== "4G" ? [] : [
         line("Target boost", "yes"),
         line("Sea state", "yes"),
         line("Target tracking", "yes"),
@@ -1515,6 +1597,8 @@ function remembered() {
 /* Both pictures to the channels of one antenna: how the page starts, and the ?radar= of the checks */
 function showRadar(it) {
   panes = all.filter((other) => other.type === it.type);
+  // a radar with one range takes another beside it, so that there are two pictures for Dual, as a Zeus3 always has
+  if (panes.length < 2 && !offer) panes.push(...all.filter((other) => other !== it).slice(0, 1));
   active = panes.indexOf(it);
   place();
 }
@@ -1531,7 +1615,13 @@ function choose(it) {
 /* The pictures of the panes stand in their order from the left; the others are not shown */
 function place() {
   for (const it of panes) $("panes").append(it.element);
-  for (const it of all) if (!panes.includes(it)) it.element.style.display = "none";
+  for (const it of all) {
+    if (panes.includes(it)) wake(it);
+    else {
+      doze(it);
+      it.element.style.display = "none";
+    }
+  }
 }
 
 const needsLayer = "plotter layer off (Scenario)";
@@ -1616,27 +1706,48 @@ async function start() {
   view.relativeBearings = plotterLayer.layer.bearings === "R";
   fit();
   addEventListener("resize", fit);
-  const list = await api("");
-  for (const id of Object.keys(list.radars || list).sort()) {
+  offer = await askOffer();
+  for (const id of await radarsThere()) {
     const capabilities = await api(`/${id}/capabilities`);
     const controls = await api(`/${id}/controls`);
     const model = (controls.controls || controls).modelName?.value || "";
-    const type = model.startsWith("HALO") ? model.replace("HALO", "Halo") : model || "Radar";
-    const it = pane(id, `${type} ${id.slice(-1)}`, type);
+    const type = typeOf(model);
+    // A or B where the radar has two ranges
+    const it = pane(id, /[AB]$/.test(id) ? `${type} ${id.slice(-1)}` : type, type);
     const range = capabilities.controls.range;
     it.ranges = range.validValues || capabilities.supportedRanges;
     it.labels = range.descriptions || {};
     it.definitions = capabilities.controls;
-    it.picture?.paint(PALETTES[view.palette].colours, capabilities.legend?.historyStart, capabilities.legend || {});
+    it.legend = capabilities.legend || {};
     all.push(it);
   }
   if (!all.length) $("panes").textContent = "No Radar";
-  else showRadar(all.find((it) => it.id === remembered()) || all[0]);
+  let picked = null;
+  try {
+    picked = JSON.parse(sessionStorage.getItem(PICKED));
+    sessionStorage.removeItem(PICKED);
+  } catch (error) {
+    picked = null;
+  }
+  // only the picked radar is shown; one held for a program beside it is not
+  const own = offer ? all.filter((it) => it.type === typeOf(offer.selected)) : all;
+  if (all.length) showRadar(own.find((it) => it.id === (picked?.id || remembered())) || own[0] || all[0]);
+  if (picked) single = picked.single;
+  if (offer) {
+    setInterval(async () => {
+      const is = await askOffer();
+      if (is && is.selected !== offer.selected) location.reload();
+    }, 1000);
+  }
   for (const it of all) {
     await poll(it);
-    listen(it);
-    setInterval(() => poll(it), 1000);
   }
+  // every second the radars on the panes and their other range, the rest once in ten
+  let ticks = 0;
+  setInterval(() => {
+    ticks++;
+    for (const it of all) if (panes.includes(it) || it.type === panes[active]?.type || ticks % 10 === 0) poll(it);
+  }, 1000);
   // each header button opens its own menu, and closes it when that one is already open
   const open = (page) => {
     const same = !$("menu").hidden && (FROM_HEADER.includes(path[0]) ? path[0] : undefined) === page;
@@ -1680,6 +1791,11 @@ async function start() {
   if (asked.has("menu")) {
     path = asked.get("menu").split(",").filter(Boolean);
     $("menu").hidden = false;
+  }
+  if (picked?.path?.length) {
+    path = picked.path;
+    $("menu").hidden = false;
+    menu();
   }
   refresh();
 }

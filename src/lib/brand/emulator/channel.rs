@@ -1,7 +1,10 @@
 //! One of the ranges of an emulated radar, and what it shares with the other:
 //! the antenna and the boat it stands on.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 
 use tokio::time::Instant;
 
@@ -27,20 +30,20 @@ pub(super) struct Channel {
     pub index: usize,
     pub antenna: Arc<Mutex<Antenna>>,
     pub own_ship: Arc<Mutex<Option<OwnShip>>>,
-    /// Whether this range moves the boat
-    mover: bool,
+    /// Whether this range moves the boat, while its radar is the one that does
+    mover: Option<Arc<AtomicBool>>,
     /// The other range's controls, on a dual-range radar
     pub twin: Option<SharedControls>,
 }
 
 impl Channel {
     /// The channels of one radar, one for every set of controls.
-    /// `first` says this is the radar whose first range moves the boat.
+    /// While `first` is set, this is the radar whose first range moves the boat.
     pub(super) fn all(
         kind: AntennaKind,
         controls: &[SharedControls],
         own_ship: &Arc<Mutex<Option<OwnShip>>>,
-        first: bool,
+        first: &Arc<AtomicBool>,
     ) -> Vec<Channel> {
         let antenna = Arc::new(Mutex::new(Antenna::new(kind, Instant::now())));
         (0..controls.len())
@@ -48,7 +51,7 @@ impl Channel {
                 index,
                 antenna: antenna.clone(),
                 own_ship: own_ship.clone(),
-                mover: first && index == 0,
+                mover: (index == 0).then(|| first.clone()),
                 twin: (controls.len() == 2).then(|| controls[1 - index].clone()),
             })
             .collect()
@@ -57,5 +60,7 @@ impl Channel {
     /// One range moves the boat; every other takes it from there.
     pub(super) fn moves_the_boat(&self) -> bool {
         self.mover
+            .as_ref()
+            .is_some_and(|first| first.load(Ordering::Relaxed))
     }
 }

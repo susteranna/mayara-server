@@ -126,7 +126,7 @@ impl EmulatorReportReceiver {
 
         let name = info.controls.model_name().unwrap_or_default();
         let halo = name.starts_with("HALO");
-        let model = halo || name.contains("4G");
+        let model = halo || ["4G", "3G", "BR24"].contains(&name.as_str());
         // A 4G and a HALO show no speckle with their sea control on auto
         if model {
             receiver.set_clean_auto();
@@ -243,7 +243,9 @@ impl EmulatorReportReceiver {
         }
         if self.processes {
             self.report_processing();
-            self.report_sea_state(0);
+            if self.common.info.controls.contains_key(&ControlId::SeaState) {
+                self.report_sea_state(0);
+            }
         }
         if self.halo {
             self.set_mode(HALO_HARBOR);

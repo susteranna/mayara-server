@@ -16,6 +16,8 @@ use utoipa::ToSchema;
 
 pub mod ais;
 pub mod brand;
+#[cfg(all(feature = "emulator", feature = "navico"))]
+pub use brand::emulator::pick as emulator_pick;
 pub mod config;
 pub mod course;
 pub mod locator;
@@ -71,6 +73,12 @@ fn validate_navigation_address(value: &str) -> Result<String, String> {
     navdata::ConnectionType::parse(&Some(value.to_string()))?;
     Ok(value.to_string())
 }
+
+/// The models the emulator stands in for; none without Navico support
+#[cfg(feature = "navico")]
+const EMULATOR_MODELS: [&str; 11] = brand::emulator::MODEL_NAMES;
+#[cfg(not(feature = "navico"))]
+const EMULATOR_MODELS: [&str; 0] = [];
 
 #[derive(Parser, Clone, Debug)]
 #[command(name = "mayara-server", version)]
@@ -235,8 +243,13 @@ pub struct Cli {
     /// The radar model the emulator stands in for, with that model's controls
     /// and ranges; several, separated by commas, run side by side. Without it
     /// the emulator offers a generic HALO-like radar
-    #[arg(long, requires = "emulator", value_parser = ["4G", "HALO20+"], value_delimiter = ',')]
+    #[arg(long, requires = "emulator", value_parser = EMULATOR_MODELS, value_delimiter = ',')]
     pub emulator_model: Vec<String>,
+
+    /// Only one of the `--emulator-model` radars exists at a time, the first to
+    /// begin with; the radar page picks another
+    #[arg(long, requires = "emulator", default_value_t = false)]
+    pub emulator_one_model: bool,
 
     /// Merge targets from multiple radars into a single shared target list
     #[arg(long, default_value_t = false)]

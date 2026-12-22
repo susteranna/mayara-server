@@ -1,0 +1,178 @@
+//! With `--emulator-one-model` only the radar picked exists: the others take no
+//! processor time and no memory. The radar page picks; a program that needs a
+//! model to stay (the radar simulator's core) holds it beside the picked one.
+
+use std::sync::OnceLock;
+
+use serde::Serialize;
+use tokio::sync::watch;
+
+use super::model::EmulatedModel;
+
+/// What is offered, picked and held
+#[derive(Clone)]
+pub(super) struct Choice {
+    pub offered: Vec<EmulatedModel>,
+    pub selected: EmulatedModel,
+    pub held: Option<EmulatedModel>,
+}
+
+impl Choice {
+    /// The models that exist, the one that moves the boat first: the held one,
+    /// which stays through every pick
+    pub(super) fn active(&self) -> Vec<EmulatedModel> {
+        let mut active: Vec<_> = self.held.into_iter().collect();
+        if !active.contains(&self.selected) {
+            active.push(self.selected);
+        }
+        active
+    }
+
+    fn offered(&self, name: &str) -> Option<EmulatedModel> {
+        self.offered.iter().copied().find(|m| m.name() == name)
+    }
+
+    fn pick(&mut self, name: &str) -> bool {
+        match self.offered(name) {
+            Some(model) => {
+                self.selected = model;
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn hold(&mut self, name: Option<&str>) -> bool {
+        match name {
+            None => self.held = None,
+            Some(name) => match self.offered(name) {
+                Some(model) => self.held = Some(model),
+                None => return false,
+            },
+        }
+        true
+    }
+}
+
+static CHOICE: OnceLock<watch::Sender<Choice>> = OnceLock::new();
+
+/// Start with the first of the models offered
+pub(super) fn start(offered: Vec<EmulatedModel>) -> Option<watch::Receiver<Choice>> {
+    let selected = *offered.first()?;
+    let sender = CHOICE.get_or_init(|| {
+        watch::Sender::new(Choice {
+            offered,
+            selected,
+            held: None,
+        })
+    });
+    Some(sender.subscribe())
+}
+
+#[derive(Serialize)]
+pub struct Offer {
+    pub model: String,
+    /// The last figures of the serial number, as the radar's name has them
+    pub serial: &'static str,
+    /// "A" and "B", or none for a radar with one range
+    pub ranges: &'static [&'static str],
+}
+
+#[derive(Serialize)]
+pub struct State {
+    pub selected: String,
+    pub held: Option<String>,
+    pub models: Vec<Offer>,
+}
+
+/// None unless the emulator runs one model at a time
+pub fn state() -> Option<State> {
+    let choice = CHOICE.get()?.borrow().clone();
+    Some(State {
+        selected: choice.selected.name(),
+        held: choice.held.map(EmulatedModel::name),
+        models: choice
+            .offered
+            .iter()
+            .map(|m| Offer {
+                model: m.name(),
+                serial: &m.serial_no()[m.serial_no().len() - 4..],
+                ranges: m.dual_ranges(),
+            })
+            .collect(),
+    })
+}
+
+fn change(act: impl FnOnce(&mut Choice) -> bool) -> bool {
+    let Some(sender) = CHOICE.get() else {
+        return false;
+    };
+    let mut known = false;
+    sender.send_if_modified(|choice| {
+        let before = choice.active();
+        let was = choice.selected;
+        known = act(choice);
+        was != choice.selected || before != choice.active()
+    });
+    known
+}
+
+/// Pick a model; false for one that is not offered
+pub fn select(name: &str) -> bool {
+    change(|choice| choice.pick(name))
+}
+
+/// Keep a model there whatever is picked, or with `None` no longer
+pub fn hold(name: Option<&str>) -> bool {
+    change(|choice| choice.hold(name))
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::*;
+    use crate::Cli;
+
+    fn choice() -> Choice {
+        let args = Cli::parse_from([
+            "mayara-server",
+            "--emulator",
+            "--emulator-model",
+            "HALO20+,BR24",
+        ]);
+        let offered = EmulatedModel::from_args(&args);
+        Choice {
+            selected: offered[0],
+            offered,
+            held: None,
+        }
+    }
+
+    fn names(choice: &Choice) -> Vec<String> {
+        choice
+            .active()
+            .into_iter()
+            .map(EmulatedModel::name)
+            .collect()
+    }
+
+    #[test]
+    fn only_the_picked_model_is_there() {
+        let mut c = choice();
+        assert_eq!(names(&c), ["HALO20+"]);
+        assert!(c.pick("BR24"));
+        assert_eq!(names(&c), ["BR24"]);
+        assert!(!c.pick("4G"), "not offered");
+    }
+
+    #[test]
+    fn a_held_model_stays_beside_the_picked_one() {
+        let mut c = choice();
+        assert!(c.hold(Some("HALO20+")));
+        c.pick("BR24");
+        assert_eq!(names(&c), ["HALO20+", "BR24"]);
+        c.hold(None);
+        assert_eq!(names(&c), ["BR24"]);
+    }
+}

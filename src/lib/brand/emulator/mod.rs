@@ -2,6 +2,7 @@ use std::f64::consts::PI;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::{Arc, Mutex};
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio_graceful_shutdown::{SubsystemBuilder, SubsystemHandle};
 
 use antenna::AntennaKind;
@@ -24,6 +25,10 @@ mod land;
 mod marks;
 #[cfg(feature = "navico")]
 mod model;
+#[cfg(feature = "navico")]
+pub mod pick;
+#[cfg(feature = "navico")]
+pub(crate) use model::MODEL_NAMES;
 mod processing;
 mod receiver;
 mod report;
@@ -164,10 +169,57 @@ pub(crate) fn create_emulator_radar(args: &Cli, radars: &SharedRadars, subsys: &
 
     #[cfg(feature = "navico")]
     for (index, model) in models.into_iter().enumerate() {
-        create_one(args, radars, subsys, model, &own_ship, index == 0);
+        let first = Arc::new(AtomicBool::new(index == 0));
+        create_one(args, radars, subsys, model, &own_ship, &first);
     }
     #[cfg(not(feature = "navico"))]
-    create_one(args, radars, subsys, None, &own_ship, true);
+    create_one(
+        args,
+        radars,
+        subsys,
+        None,
+        &own_ship,
+        &Arc::new(AtomicBool::new(true)),
+    );
+}
+
+/// `--emulator-one-model`: only the radar picked exists, and the one held for a
+/// program that needs it. Runs until shutdown.
+#[cfg(feature = "navico")]
+pub(crate) async fn run_one_model(args: &Cli, radars: &SharedRadars, subsys: &SubsystemHandle) {
+    let Some(mut choice) = pick::start(model::EmulatedModel::from_args(args)) else {
+        log::error!("Emulator: --emulator-one-model needs --emulator-model");
+        return;
+    };
+    let own_ship = Arc::new(Mutex::new(None));
+    let mut there: Vec<(Model, Vec<String>, Arc<AtomicBool>)> = Vec::new();
+    loop {
+        let wanted = choice.borrow_and_update().active();
+        there.retain(|(model, keys, first)| {
+            let stays = wanted.contains(model);
+            if !stays {
+                first.store(false, Ordering::Relaxed);
+                for key in keys {
+                    radars.remove(key);
+                }
+                log::info!("Emulator: {} taken away", model.name());
+            }
+            stays
+        });
+        for &model in &wanted {
+            if !there.iter().any(|(m, ..)| *m == model) {
+                let first = Arc::new(AtomicBool::new(false));
+                let keys = create_one(args, radars, subsys, Some(model), &own_ship, &first);
+                there.push((model, keys, first));
+            }
+        }
+        for (model, _, first) in &there {
+            first.store(wanted.first() == Some(model), Ordering::Relaxed);
+        }
+        if choice.changed().await.is_err() {
+            return;
+        }
+    }
 }
 
 #[cfg(feature = "navico")]
@@ -184,8 +236,8 @@ fn create_one(
     subsys: &SubsystemHandle,
     model: Option<Model>,
     own_ship: &Arc<Mutex<Option<OwnShip>>>,
-    first: bool,
-) {
+    first: &Arc<AtomicBool>,
+) -> Vec<String> {
     let fake_addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
 
     #[cfg(feature = "navico")]
@@ -194,15 +246,18 @@ fn create_one(
     let serial_no = EMULATOR_SERIAL_NO;
     // The generic radar is like a HALO, which sees Doppler; a 4G does not
     #[cfg(feature = "navico")]
-    let doppler = model != Some(Model::Gen4);
+    let doppler = model.is_none_or(Model::has_doppler);
     #[cfg(not(feature = "navico"))]
     let doppler = true;
     #[cfg(feature = "navico")]
     let (names, kind) = match model {
-        Some(model) => (
-            model.dual_ranges().iter().map(|n| Some(*n)).collect(),
-            model.antenna(),
-        ),
+        Some(model) => {
+            let mut names: Vec<_> = model.dual_ranges().iter().map(|n| Some(*n)).collect();
+            if names.is_empty() {
+                names.push(None);
+            }
+            (names, model.antenna())
+        }
         None => (vec![None], AntennaKind::Generic),
     };
     #[cfg(not(feature = "navico"))]
@@ -260,21 +315,28 @@ fn create_one(
         infos.push(info);
     }
 
+    let keys: Vec<String> = infos.iter().map(|info| info.key()).collect();
     // Start the report receivers (spoke generators), which share an antenna
     let controls: Vec<_> = infos.iter().map(|info| info.controls.clone()).collect();
     for (info, channel) in infos
         .into_iter()
         .zip(Channel::all(kind, &controls, own_ship, first))
     {
+        let key = info.key();
         let report_name = info.key() + " reports";
         let report_receiver =
             report::EmulatorReportReceiver::new(args, info, radars.clone(), channel);
 
-        subsys.start(SubsystemBuilder::new(
-            report_name,
-            async move |s: &mut SubsystemHandle| report_receiver.run(s).await,
-        ));
+        // tied to the radar, so that taking the radar away stops it
+        radars.track_task(
+            &key,
+            subsys.start(SubsystemBuilder::new(
+                report_name,
+                async move |s: &mut SubsystemHandle| report_receiver.run(s).await,
+            )),
+        );
     }
+    keys
 }
 
 /// Set default guard zones for testing where none were loaded from persistence

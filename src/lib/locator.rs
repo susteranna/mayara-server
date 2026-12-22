@@ -161,6 +161,16 @@ impl Locator {
         #[cfg(feature = "emulator")]
         if self.args.emulator {
             log::info!("Emulator mode: creating emulator radar directly");
+            #[cfg(feature = "navico")]
+            if self.args.emulator_one_model {
+                tokio::select! {
+                    _ = subsys.on_shutdown_requested() => {}
+                    _ = crate::brand::emulator::run_one_model(&self.args, radars, subsys) => {}
+                }
+            } else {
+                crate::brand::emulator::create_emulator_radar(&self.args, radars, subsys);
+            }
+            #[cfg(not(feature = "navico"))]
             crate::brand::emulator::create_emulator_radar(&self.args, radars, subsys);
 
             // Keep the locator running until shutdown — there is no other

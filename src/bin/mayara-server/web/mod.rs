@@ -35,6 +35,8 @@ use axum_extract_ws::Message;
 use axum_extract_ws::WebSocket;
 use axum_extract_ws::WebSocketUpgrade;
 
+#[cfg(all(feature = "emulator", feature = "navico"))]
+mod pick;
 mod recordings;
 mod scenes;
 mod signalk;
@@ -245,6 +247,8 @@ impl Web {
             .route("/quit", get(quit_handler));
         let router = signalk::v2::routes(router);
         let router = scenes::routes(router);
+        #[cfg(all(feature = "emulator", feature = "navico"))]
+        let router = pick::routes(router);
         let router = recordings::routes(router).route(
             "/signalk/{*rest}",
             get(api_fallback)

@@ -59,7 +59,7 @@ async fn write(State(web): State<Web>, headers: HeaderMap, body: Bytes) -> Respo
 
 /// A page of another site must not change anything: a browser names the page's
 /// origin, which must be this server
-fn own_page(headers: &HeaderMap) -> bool {
+pub(super) fn own_page(headers: &HeaderMap) -> bool {
     let text = |name| headers.get(name).and_then(|v| v.to_str().ok());
     match (text(header::ORIGIN), text(header::HOST)) {
         (None, _) => true,

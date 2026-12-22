@@ -12,77 +12,125 @@ use crate::radar::range::Ranges;
 use crate::radar::settings::{AutomaticValue, ControlId, SharedControls, new_auto, new_list};
 use crate::stream::SignalKDelta;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum EmulatedModel {
-    /// Navico Broadband 4G
-    Gen4,
-    /// Navico HALO20+
-    Halo20Plus,
-}
+/// Every radar Navico's protocol knows by name; a "HALO" of no known kind is not one of them
+const MODELS: [Model; 11] = [
+    Model::BR24,
+    Model::Gen3,
+    Model::Gen4,
+    Model::Halo20,
+    Model::Halo20Plus,
+    Model::Halo24,
+    Model::Halo2000,
+    Model::Halo3000,
+    Model::Halo4000,
+    Model::Halo5000,
+    Model::Halo6000,
+];
 
+/// The values `--emulator-model` takes
+pub(crate) const MODEL_NAMES: [&str; 11] = [
+    "BR24", "3G", "4G", "HALO20", "HALO20+", "HALO24", "HALO2000", "HALO3000", "HALO4000",
+    "HALO5000", "HALO6000",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct EmulatedModel(Model);
+
+#[allow(non_upper_case_globals)]
 impl EmulatedModel {
+    /// Navico Broadband 4G
+    #[cfg(test)]
+    pub(super) const Gen4: Self = Self(Model::Gen4);
+    /// Navico HALO20+
+    #[cfg(test)]
+    pub(super) const Halo20Plus: Self = Self(Model::Halo20Plus);
+
     /// The models asked for, each once, in the order given
     pub(super) fn from_args(args: &Cli) -> Vec<Self> {
         let mut models = Vec::new();
         for name in &args.emulator_model {
-            let model = match name.as_str() {
-                "4G" => Self::Gen4,
-                "HALO20+" => Self::Halo20Plus,
-                _ => continue,
+            let Some(model) = MODELS.into_iter().find(|m| &m.to_string() == name) else {
+                continue;
             };
-            if !models.contains(&model) {
-                models.push(model);
+            if !models.contains(&Self(model)) {
+                models.push(Self(model));
             }
         }
         models
     }
 
+    pub(super) fn name(self) -> String {
+        self.0.to_string()
+    }
+
     /// A serial number of its own, so that settings saved for one model are
-    /// not taken up by another
+    /// not taken up by another; its last four figures are the radar's name
     pub(super) fn serial_no(self) -> &'static str {
-        match self {
-            Self::Gen4 => "EMU00004",
-            Self::Halo20Plus => "EMU00020",
+        match self.0 {
+            Model::BR24 => "EMU00010",
+            Model::Gen3 => "EMU00012",
+            Model::Gen4 => "EMU00004",
+            Model::Halo20 => "EMU00017",
+            Model::Halo24 => "EMU00024",
+            Model::Halo2000 => "EMU02000",
+            Model::Halo3000 => "EMU03000",
+            Model::Halo4000 => "EMU04000",
+            Model::Halo5000 => "EMU05000",
+            Model::Halo6000 => "EMU06000",
+            Model::Halo20Plus => "EMU00020",
+            Model::Halo | Model::Unknown => "EMU00001",
         }
     }
 
-    /// The ranges, from the shortest and the longest a radar of this model
-    /// reports
+    /// The ranges a radar of this model offers. Read on a plotter for the 4G,
+    /// HALO20+ and HALO24; the other models borrow from the nearest of those.
     pub(super) fn ranges(self) -> Ranges {
-        match self {
-            // The ranges a plotter asks a 4G for: metres up to 100 m,
-            // nautical miles from 1/8
-            Self::Gen4 | Self::Halo20Plus => {
-                let mut ranges = Ranges::new_by_distance(&[
-                    50, 75, 100, 231, 463, 926, 1389, 1852, 2778, 3704, 5556, 7408, 11_112, 14_816,
-                    22_224, 29_632, 44_448, 66_672,
-                ]);
-                // all of them whatever the range units
-                ranges.nautical = ranges.all.clone();
-                ranges
-            }
+        // metres up to 100 m, nautical miles from 1/8 up to 36 nm
+        let mut list = vec![
+            50, 75, 100, 231, 463, 926, 1389, 1852, 2778, 3704, 5556, 7408, 11_112, 14_816, 22_224,
+            29_632, 44_448, 66_672,
+        ];
+        // the HALO24 and the open arrays go on to 48 nm
+        if matches!(
+            self.0,
+            Model::Halo24
+                | Model::Halo2000
+                | Model::Halo3000
+                | Model::Halo4000
+                | Model::Halo5000
+                | Model::Halo6000
+        ) {
+            list.push(88_896);
         }
+        let mut ranges = Ranges::new_by_distance(&list);
+        // all of them whatever the range units
+        ranges.nautical = ranges.all.clone();
+        ranges
     }
 
-    /// The names of the ranges the radar shows as: two radars, on one antenna
+    /// The names of the ranges the radar shows as: two radars on one antenna,
+    /// or none of these for a radar with one range
     pub(super) fn dual_ranges(self) -> &'static [&'static str] {
-        match self {
-            Self::Gen4 | Self::Halo20Plus => &["A", "B"],
+        match self.0 {
+            Model::BR24 | Model::Gen3 | Model::Halo20 => &[],
+            _ => &["A", "B"],
         }
     }
 
     pub(super) fn antenna(self) -> AntennaKind {
-        match self {
-            Self::Gen4 => AntennaKind::Gen4,
-            Self::Halo20Plus => AntennaKind::Halo,
+        if self.0.is_halo() {
+            AntennaKind::Halo
+        } else {
+            AntennaKind::Gen4
         }
     }
 
+    pub(super) fn has_doppler(self) -> bool {
+        self.0.has_doppler()
+    }
+
     fn navico(self) -> Model {
-        match self {
-            Self::Gen4 => Model::Gen4,
-            Self::Halo20Plus => Model::Halo20Plus,
-        }
+        self.0
     }
 
     pub(super) fn controls(
@@ -111,9 +159,9 @@ impl EmulatedModel {
         info.controls
             .set_wire_range(&ControlId::Range, 0., 1.)
             .expect("Range is mandatory");
-        match self {
+        match self.0 {
             // The plotter has a sea state for a 4G too
-            Self::Gen4 => {
+            Model::Gen4 => {
                 info.controls.add(new_list(
                     ControlId::SeaState,
                     &["Calm", "Moderate", "Rough"],
@@ -136,8 +184,8 @@ impl EmulatedModel {
                 );
             }
             // What a plotter offers on a HALO20+, which is less than the
-            // radar's protocol knows
-            Self::Halo20Plus => {
+            // radar's protocol knows; the other HALOs borrow it
+            model if model.is_halo() => {
                 // the emulated receiver takes sea control as the 4G's, with
                 // the Halo's offset on automatic sea clutter beside it
                 info.controls.add(
@@ -159,6 +207,8 @@ impl EmulatedModel {
                 info.controls
                     .set_requestable_values(&ControlId::ScanSpeed, vec![0, 1, 3]);
             }
+            // a BR24 and a 3G have what the model itself gives them
+            _ => {}
         }
     }
 }
@@ -281,5 +331,31 @@ mod tests {
             controls.get(&ControlId::Range).and_then(|c| c.value),
             Some(1852.)
         );
+    }
+
+    /// Every model can be asked for, has a name of its own and ranges
+    #[test]
+    fn every_model_is_emulated() {
+        let asked = MODEL_NAMES.join(",");
+        let args = Cli::parse_from(["mayara-server", "--emulator", "--emulator-model", &asked]);
+        let models = EmulatedModel::from_args(&args);
+
+        assert_eq!(models.len(), MODELS.len());
+        let mut names: Vec<_> = models
+            .iter()
+            .map(|m| &m.serial_no()[m.serial_no().len() - 4..])
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), MODELS.len());
+        for model in models {
+            let mut info =
+                crate::radar::ui_strings::radar_info(crate::Brand::Emulator, &args, |id, tx| {
+                    model.controls(id, tx, &args)
+                });
+            model.complete(&mut info);
+            assert_eq!(info.controls.model_name(), Some(model.navico().to_string()));
+            assert!(!model.ranges().all.is_empty());
+        }
     }
 }
