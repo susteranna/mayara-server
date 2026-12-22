@@ -632,7 +632,7 @@ function powerSaveSettings(it) {
   const box = make("div", "", { className: "box" });
   box.append(head, make("p", "Power Save transmission information"), ...scans, ...standby, keys);
   window_.append(box);
-  document.body.append(window_);
+  app.append(window_);
 }
 
 async function poll(it) {
@@ -828,7 +828,7 @@ function warn(text) {
   const box = make("div", "", { className: "box" });
   box.append(make("p", text), keys);
   window_.append(box);
-  document.body.append(window_);
+  app.append(window_);
 }
 
 function refresh() {
@@ -1093,7 +1093,7 @@ function askPowerOff(it) {
   const box = make("div", "", { className: "box" });
   box.append(make("p", "Are you sure you want to turn off radar power?"), keys);
   window_.append(box);
-  document.body.append(window_);
+  app.append(window_);
 }
 
 async function powerOnAndTransmit(it) {
@@ -1545,7 +1545,7 @@ function vesselsDialog() {
   const box = make("div", "", { className: "box" });
   box.append(head, body, keys);
   window_.append(box);
-  document.body.append(window_);
+  app.append(window_);
 }
 
 /* The radar's settings and guard zones as the layer's data window shows them */
@@ -1648,4 +1648,11 @@ async function start() {
   refresh();
 }
 
+/* Above whatever an extension lays over the page; where a browser has no popover the page is as before. Dialogs go inside
+   this element too: added to the body they would lie under it. */
+const app = $("app");
+if (app.showPopover) {
+  app.popover = "manual";
+  app.showPopover();
+}
 start();

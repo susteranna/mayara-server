@@ -10,10 +10,11 @@
     <meta name="apple-mobile-web-app-status-bar-style" content="black" />
     <meta name="apple-mobile-web-app-title" content="Radar sim" />
     <title>NaSiRa - Plotter view</title>
-    <link rel="stylesheet" href="plotter.css?v=16" />
-    <script type="module" src="plotter.js?v=21"></script>
+    <link rel="stylesheet" href="plotter.css?v=17" />
+    <script type="module" src="plotter.js?v=22"></script>
 </head>
 <body>
+    <div id="app">
     <header><button id="home-button" type="button" title="Home" aria-label="Home"><svg viewBox="0 0 24 24" width="26" height="26" fill="currentColor" aria-hidden="true"><path d="M3 3h5v5H3zM9.5 3h5v5h-5zM16 3h5v5h-5zM3 9.5h5v5H3zM9.5 9.5h5v5h-5zM16 9.5h5v5h-5zM3 16h5v5H3zM9.5 16h5v5h-5zM16 16h5v5h-5z"/></svg></button><button id="view-button" type="button">View</button><button id="plotter-button" type="button">Zeus3</button><button id="scenario-button" type="button">Scenario</button><svg id="saving" hidden viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" aria-label="Power Save is on"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/></svg><span id="clock"></span><button id="menu-button" type="button" title="Menu" aria-label="Menu"><svg viewBox="0 0 24 24" width="26" height="26" fill="currentColor" aria-hidden="true"><path d="M3 4.5h18v3H3zM3 10.5h18v3H3zM3 16.5h18v3H3z"/></svg></button></header>
     <main>
         <div id="panes"></div>
@@ -21,5 +22,6 @@
         <nav id="menu" hidden></nav>
         <aside id="layer-window"></aside>
     </main>
+    </div>
 </body>
 </html>

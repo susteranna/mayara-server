@@ -1,6 +1,10 @@
 * { box-sizing: border-box; margin: 0; padding: 0; }
 html, body { height: 100%; overflow: hidden; background: #000; color: #fff; font-family: "Open Sans", "Segoe UI", Arial, sans-serif; }
-body { display: flex; flex-direction: column; user-select: none; }
+body { user-select: none; }
+/* The whole page, shown in the browser's top layer (plotter.js): a browser extension may lay an invisible box over a page,
+   which then swallows every click there. The rules below undo what a browser gives a popover. */
+#app { position: fixed; inset: 0; width: 100%; height: 100%; border: 0; overflow: hidden; background: #000; color: #fff;
+  display: flex; flex-direction: column; }
 button { font: inherit; color: inherit; background: #3a444d; border: 0; cursor: pointer; }
 header { position: relative; height: 40px; flex: none; display: flex; justify-content: center; align-items: center; background: #101418; }
 header button { position: absolute; right: 0; top: 0; height: 40px; width: 120px; }
