@@ -85,6 +85,14 @@ pub(crate) const DATA_BROADCAST_ADDRESS: SocketAddrV4 =
 pub(crate) const HEADING_ADDRESS: SocketAddrV4 =
     SocketAddrV4::new(Ipv4Addr::new(172, 31, 255, 255), BASE_PORT + 36);
 
+/// Broadcast address a NavNet display relays its sensors' NMEA sentences to
+/// (`BASE_PORT + 21`).
+pub(crate) const NMEA_ADDRESS: SocketAddrV4 =
+    SocketAddrV4::new(Ipv4Addr::new(172, 31, 255, 255), BASE_PORT + 21);
+
+/// Length of the header before the sentences sent to [`NMEA_ADDRESS`].
+pub(crate) const SENSOR_HEADER_LENGTH: usize = 8;
+
 /// Multicast address for spoke echo data (used by wired DRS/NXT/FAR models).
 pub(crate) const SPOKE_DATA_MULTICAST_ADDRESS: SocketAddrV4 =
     SocketAddrV4::new(Ipv4Addr::new(239, 255, 0, 2), DATA_PORT);
@@ -605,6 +613,12 @@ pub(crate) enum CommandId {
     /// `0xF5` — NN3 hardware diagnostics (frequent, read-only):
     /// `$NF5,<sub>,<p1>,<p2>,<p3>,<p4>`; subs 3 and 4 are the 12 V and 5 V rails.
     NN3Command = 0xF5,
+    /// `0xF6` — SetMemory: `$SF6,<status>,<memory>`. Memory 0 erases the
+    /// radar's stored settings and restarts it; status 2 keeps its network
+    /// settings, while the status 0 Furuno's plotters send also resets its
+    /// address. Memory 1 resets only target tracking. The NXT firmware does
+    /// nothing for other values.
+    SetMemory = 0xF6,
     /// `0xFE` — Range select (24-arg form).
     RangeSelect = 0xFE,
 }

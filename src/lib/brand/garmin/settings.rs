@@ -7,13 +7,26 @@ use crate::{
     Cli,
     radar::{
         settings::{
-            ControlId, HAS_AUTO_NOT_ADJUSTABLE, SharedControls, new_auto, new_auto_standby,
-            new_list, new_numeric, new_sector, new_string,
+            ControlBuilder, ControlId, HAS_AUTO_NOT_ADJUSTABLE, SharedControls, new_auto,
+            new_auto_standby, new_button, new_list, new_numeric, new_sector, new_string,
         },
         units::Units,
     },
     stream::SignalKDelta,
 };
+
+/// The step a plotter offers for an enhanced-protocol angle. The radar keeps
+/// 1/32°, so every tenth of a degree reaches it as asked.
+const XHD_ANGLE_STEP_DEGREES: f64 = 0.1;
+
+/// An enhanced-protocol angle: in radians to clients, sent to the radar in
+/// degrees, in steps of a tenth of a degree.
+fn xhd_angle(control: ControlBuilder) -> ControlBuilder {
+    control
+        .wire_scale_factor(180. / PI, false)
+        .wire_scale_step(XHD_ANGLE_STEP_DEGREES.to_radians())
+        .wire_units(Units::Radians)
+}
 
 /// Build the control set for a Garmin radar.
 ///
@@ -60,7 +73,9 @@ pub(crate) fn new(
 
     // MotionScope / Doppler — Fantom-class radars only.
     if capabilities.has_motionscope() {
-        new_list(ControlId::Doppler, &["Off", "Normal", "Approaching"]).build(&mut controls);
+        new_list(ControlId::Doppler, &["Off", "On"])
+            .set_valid_values(vec![0, 1])
+            .build(&mut controls);
         // Mayara's tracker acquires the Doppler echoes itself, so this needs
         // no command on the radar.
         new_list(ControlId::DopplerAutoTrack, &["Off", "On"]).build(&mut controls);
@@ -98,20 +113,33 @@ pub(crate) fn new(
             .build(&mut controls);
 
         if capabilities.has(super::capabilities::cap::FRONT_OF_BOAT) {
-            new_numeric(ControlId::BearingAlignment, -PI, PI)
-                .wire_scale_factor(180. / PI, false)
-                .build(&mut controls);
+            let alignment = new_numeric(ControlId::BearingAlignment, -PI, PI);
+            match radar_type {
+                // The HD sends half degrees
+                GarminRadarType::HD => alignment
+                    .wire_scale_factor(2. * 180. / PI, true)
+                    .wire_units(Units::Radians),
+                _ => xhd_angle(alignment),
+            }
+            .build(&mut controls);
         }
 
-        if capabilities.has(super::capabilities::cap::PARK_POSITION) {
-            new_numeric(ControlId::ParkPosition, -PI, PI)
-                .wire_scale_factor(180. / PI, false)
-                .build(&mut controls);
+        // An HD has no capability report, and its plotter always offers it
+        if radar_type == GarminRadarType::HD
+            || capabilities.has(super::capabilities::cap::RESTORE_DEFAULTS)
+        {
+            new_button(ControlId::RestoreDefaults).build(&mut controls);
+        }
+
+        if capabilities.has(super::capabilities::cap::PARK_POSITION)
+            && radar_type == GarminRadarType::XHD
+        {
+            xhd_angle(new_numeric(ControlId::ParkPosition, -PI, PI)).build(&mut controls);
         }
 
         // AFC tune: auto/manual mode. The trigger (0x092f) is sent
         // when transitioning from auto to manual.
-        if capabilities.has_afc() {
+        if capabilities.has_afc() && radar_type == GarminRadarType::XHD {
             new_auto(ControlId::Tune, 0., 100., HAS_AUTO_NOT_ADJUSTABLE).build(&mut controls);
         }
 
@@ -123,27 +151,33 @@ pub(crate) fn new(
         if capabilities.has(super::capabilities::cap::DITHER_MODE)
             || capabilities.has(super::capabilities::cap::NOISE_BLANKER_MODE)
         {
-            new_numeric(ControlId::InterferenceRejection, 0., 100.).build(&mut controls);
+            match radar_type {
+                GarminRadarType::HD => {
+                    new_list(ControlId::InterferenceRejection, &["Off", "On"]).build(&mut controls)
+                }
+                _ => new_numeric(ControlId::InterferenceRejection, 0., 100.).build(&mut controls),
+            };
         }
 
         if capabilities.has(super::capabilities::cap::RPM_MODE) {
-            new_numeric(ControlId::ScanSpeed, 0., 10.).build(&mut controls);
+            match radar_type {
+                GarminRadarType::HD => {
+                    new_list(ControlId::ScanSpeed, &["Normal", "Fast"]).build(&mut controls)
+                }
+                _ => new_numeric(ControlId::ScanSpeed, 0., 10.).build(&mut controls),
+            };
         }
 
         if radar_type == GarminRadarType::HD {
-            new_list(ControlId::TargetExpansion, &["Off", "On"]).build(&mut controls);
+            new_list(ControlId::Ftc, &["Off", "Low", "Medium", "High"]).build(&mut controls);
         }
 
         if capabilities.has_no_tx_zone_1() && radar_type == GarminRadarType::XHD {
-            new_sector(ControlId::NoTransmitSector1, -PI, PI)
-                .wire_scale_factor(180. / PI, true)
-                .build(&mut controls);
+            xhd_angle(new_sector(ControlId::NoTransmitSector1, -PI, PI)).build(&mut controls);
         }
 
         if capabilities.has_no_tx_zone_2() && radar_type == GarminRadarType::XHD {
-            new_sector(ControlId::NoTransmitSector2, -PI, PI)
-                .wire_scale_factor(180. / PI, true)
-                .build(&mut controls);
+            xhd_angle(new_sector(ControlId::NoTransmitSector2, -PI, PI)).build(&mut controls);
         }
 
         // Read-only telemetry
@@ -215,8 +249,177 @@ pub(crate) fn controls_for_every_model(args: &Cli) -> Vec<SharedControls> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::radar::RadarError;
+    use crate::radar::settings::{ControlError, ControlValue};
     use clap::Parser;
+    use serde_json::json;
     use std::time::Duration;
+
+    /// An HD only offers what mayara can set on it, and its switches as lists
+    /// of the values it knows.
+    #[test]
+    fn hd_offers_the_controls_it_honours() {
+        let args = Cli::parse_from(["mayara-server"]);
+        let tx = tokio::sync::broadcast::Sender::new(1);
+        let caps = GarminCapabilities::for_legacy_hd();
+        let hd = new(
+            "gar1234".to_string(),
+            tx,
+            &args,
+            GarminRadarType::HD,
+            &caps,
+            false,
+        );
+        for id in [
+            ControlId::ParkPosition,
+            ControlId::Tune,
+            ControlId::TargetExpansion,
+        ] {
+            assert!(!hd.contains_key(&id), "{id}");
+        }
+        for (id, highest) in [
+            (ControlId::InterferenceRejection, 1),
+            (ControlId::ScanSpeed, 1),
+            (ControlId::Ftc, 3),
+        ] {
+            hd.set_value_auto_enabled(&id, highest, None, None).unwrap();
+            assert!(
+                hd.set_value_auto_enabled(&id, highest + 1, None, None)
+                    .is_err(),
+                "{id}"
+            );
+        }
+    }
+
+    /// Bearing alignment, park position and the no-transmit zones say they
+    /// are radians, so a client can show them in degrees.
+    #[test]
+    fn angles_carry_their_units() {
+        let args = Cli::parse_from(["mayara-server"]);
+        let every_capability = GarminCapabilities::parse(&[0xff; 48]).unwrap();
+        for (radar_type, ids) in [
+            (GarminRadarType::HD, &[ControlId::BearingAlignment][..]),
+            (
+                GarminRadarType::XHD,
+                &[
+                    ControlId::BearingAlignment,
+                    ControlId::ParkPosition,
+                    ControlId::NoTransmitSector1,
+                    ControlId::NoTransmitSector2,
+                ][..],
+            ),
+        ] {
+            let tx = tokio::sync::broadcast::Sender::new(1);
+            let controls = new(
+                "gar1234".to_string(),
+                tx,
+                &args,
+                radar_type,
+                &every_capability,
+                false,
+            );
+            for id in ids {
+                let item = controls.get(id).expect("offered").item().clone();
+                assert_eq!(item.units, Some(Units::Radians), "{radar_type} {id}");
+                assert_eq!(
+                    (item.min_value, item.max_value),
+                    (Some(-PI), Some(PI)),
+                    "{radar_type} {id}"
+                );
+            }
+        }
+    }
+
+    /// An alignment is kept to the step the radar has, not to whole radians.
+    #[test]
+    fn bearing_alignment_keeps_its_degrees() {
+        let args = Cli::parse_from(["mayara-server"]);
+        let every_capability = GarminCapabilities::parse(&[0xff; 48]).unwrap();
+        for (radar_type, wire, degrees) in [
+            (GarminRadarType::HD, 27., 13.5f64),
+            (GarminRadarType::XHD, -13., -13.),
+        ] {
+            let tx = tokio::sync::broadcast::Sender::new(1);
+            let controls = new(
+                "gar1234".to_string(),
+                tx,
+                &args,
+                radar_type,
+                &every_capability,
+                false,
+            );
+            let id = ControlId::BearingAlignment;
+            controls
+                .set_value_auto_enabled(&id, wire, None, None)
+                .unwrap();
+            let value = controls.get(&id).unwrap().value.unwrap();
+            assert!((value.to_degrees() - degrees).abs() < 1e-6, "{value}");
+        }
+    }
+
+    /// An angle the radar reports to 1/32° is shown to a tenth of a degree,
+    /// as its plotter shows it, and not to a whole one.
+    #[test]
+    fn xhd_angles_keep_a_tenth_of_a_degree() {
+        let args = Cli::parse_from(["mayara-server"]);
+        let every_capability = GarminCapabilities::parse(&[0xff; 48]).unwrap();
+        let tx = tokio::sync::broadcast::Sender::new(1);
+        let controls = new(
+            "gar1234".to_string(),
+            tx,
+            &args,
+            GarminRadarType::XHD,
+            &every_capability,
+            false,
+        );
+        let degrees = |radians: Option<f64>| (radians.unwrap().to_degrees() * 1e6).round() / 1e6;
+
+        for id in [ControlId::BearingAlignment, ControlId::ParkPosition] {
+            controls
+                .set_value_auto_enabled(&id, 99.906_25, None, None)
+                .unwrap();
+            assert_eq!(degrees(controls.get(&id).unwrap().value), 99.9, "{id}");
+        }
+        for id in [ControlId::NoTransmitSector1, ControlId::NoTransmitSector2] {
+            controls
+                .set_sector(&id, 99.906_25, -82.093_75, Some(true))
+                .unwrap();
+            let zone = controls.get(&id).unwrap();
+            assert_eq!(
+                (degrees(zone.value), degrees(zone.end_value)),
+                (99.9, -82.1),
+                "{id}"
+            );
+        }
+    }
+
+    /// Restore Defaults is offered on every HD, whose plotter always has it,
+    /// and on a newer radar that says it can.
+    #[test]
+    fn restore_defaults_is_offered_where_the_radar_has_it() {
+        let args = Cli::parse_from(["mayara-server"]);
+        for (radar_type, caps, offered) in [
+            (
+                GarminRadarType::HD,
+                GarminCapabilities::for_legacy_hd(),
+                true,
+            ),
+            (
+                GarminRadarType::XHD,
+                GarminCapabilities::parse(&[0xff; 48]).unwrap(),
+                true,
+            ),
+            (GarminRadarType::XHD, GarminCapabilities::empty(), false),
+        ] {
+            let tx = tokio::sync::broadcast::Sender::new(1);
+            let controls = new("gar1234".to_string(), tx, &args, radar_type, &caps, false);
+            assert_eq!(
+                controls.contains_key(&ControlId::RestoreDefaults),
+                offered,
+                "{radar_type}"
+            );
+        }
+    }
 
     /// The receiver sends a Standby for a transmit that was ours while
     /// standing down, so the control is offered on every Garmin, enabled at
@@ -258,5 +461,33 @@ mod tests {
                 .iter()
                 .any(|c| c.contains_key(&ControlId::DopplerAutoTrack))
         );
+    }
+
+    /// Garmin radars and plotters know MotionScope only as on or off.
+    #[test]
+    fn motionscope_offers_off_and_on() {
+        let args = Cli::parse_from(["mayara-server"]);
+        for controls in controls_for_every_model(&args) {
+            let Some(doppler) = controls.get(&ControlId::Doppler) else {
+                continue;
+            };
+            let descriptions = doppler.item().descriptions.clone().unwrap();
+            assert_eq!(descriptions.len(), 2);
+            assert_eq!(descriptions[&0], "Off");
+            assert_eq!(descriptions[&1], "On");
+
+            let (reply_tx, _reply_rx) = tokio::sync::mpsc::channel(1);
+            for unoffered in [-1, 2, 3] {
+                let request = ControlValue::new(ControlId::Doppler, json!(unoffered));
+                let answer = controls.process_client_request(request, reply_tx.clone());
+                assert!(
+                    matches!(
+                        answer,
+                        Err(RadarError::ControlError(ControlError::Invalid(..)))
+                    ),
+                    "{unoffered}: {answer:?}"
+                );
+            }
+        }
     }
 }

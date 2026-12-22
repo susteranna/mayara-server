@@ -647,26 +647,46 @@ class PPI {
           `spokes: ${this.spokesPerRevolution}, reported: ${this.reportedSpokesPerRevolution}`
       );
 
-      // If switching away from reduce mode, restore original spoke count
-      if (
-        this.spokesPerRevolution !== this.reportedSpokesPerRevolution &&
-        this.reportedSpokesPerRevolution > 0
-      ) {
-        console.log(
-          `PPI: Restoring spoke count from ${this.spokesPerRevolution} to ${this.reportedSpokesPerRevolution}`
-        );
-        this.spokesPerRevolution = this.reportedSpokesPerRevolution;
-        this.data = new Uint8Array(this.spokesPerRevolution * this.maxspokelength);
-
-        if (this.renderer && this.renderer.setSpokes) {
-          this.renderer.setSpokes(this.spokesPerRevolution, this.maxspokelength);
-        }
-      }
-
       this.processingMode = mode;
-      this.#createSpokeProcessor();
-      this.clearRadarDisplay();
+      this.#restartSpokeProcessing();
     }
+  }
+
+  /**
+   * A radar whose picture mayara resamples sends another number of spokes a
+   * turn when its image resolution changes, so spoke processing that counted
+   * them counts again.
+   */
+  setImageResolution(value) {
+    // The GUI's own control sends text, the radar a number
+    const resolution = Number(value);
+    const changed =
+      this.imageResolution !== undefined && this.imageResolution !== resolution;
+    this.imageResolution = resolution;
+    if (changed) {
+      this.#restartSpokeProcessing();
+    }
+  }
+
+  #restartSpokeProcessing() {
+    // A reduced buffer goes back to a row per reported spoke
+    if (
+      this.spokesPerRevolution !== this.reportedSpokesPerRevolution &&
+      this.reportedSpokesPerRevolution > 0
+    ) {
+      console.log(
+        `PPI: Restoring spoke count from ${this.spokesPerRevolution} to ${this.reportedSpokesPerRevolution}`
+      );
+      this.spokesPerRevolution = this.reportedSpokesPerRevolution;
+      this.data = new Uint8Array(this.spokesPerRevolution * this.maxspokelength);
+
+      if (this.renderer && this.renderer.setSpokes) {
+        this.renderer.setSpokes(this.spokesPerRevolution, this.maxspokelength);
+      }
+    }
+
+    this.#createSpokeProcessor();
+    this.clearRadarDisplay();
   }
 
   setGuardZone(index, zone) {
@@ -892,6 +912,7 @@ class PPI {
       mediumReturn: serverLegend.mediumReturn,
       strongReturn: serverLegend.strongReturn,
       specialStart: serverLegend.pixelColors,
+      historyStart: serverLegend.historyStart,
     };
   }
 
@@ -913,18 +934,24 @@ class PPI {
     if (!this.legend || !this.spokesPerRevolution) {
       return;
     }
-    this.spokeProcessor = SpokeProcessorFactory.create(
+    const processor = SpokeProcessorFactory.create(
       this.processingMode,
       this.spokesPerRevolution,
       this.legend,
       this.sparseSpokes
     );
+    this.spokeProcessor = processor;
 
     // Set up calibration callback for reduce processor
     // Use setTimeout to defer resize until after current spoke processing completes
-    if (this.spokeProcessor.setCalibrationCallback) {
-      this.spokeProcessor.setCalibrationCallback((actualSpokes) => {
-        setTimeout(() => this.#resizeBufferForActualSpokes(actualSpokes), 0);
+    if (processor.setCalibrationCallback) {
+      processor.setCalibrationCallback((actualSpokes) => {
+        setTimeout(() => {
+          // A mode switch in between gave the buffer to another processor
+          if (this.spokeProcessor === processor) {
+            this.#resizeBufferForActualSpokes(actualSpokes);
+          }
+        }, 0);
       });
     }
   }
@@ -941,8 +968,18 @@ class PPI {
     // Update spoke count
     this.spokesPerRevolution = actualSpokes;
 
-    // Resize data buffer
+    // Resize data buffer, keeping the picture: each new row takes the old row
+    // at its middle
+    const oldData = this.data;
     this.data = new Uint8Array(actualSpokes * this.maxspokelength);
+    for (let row = 0; row < actualSpokes; row++) {
+      const oldRow = Math.floor(((row + 0.5) * originalSpokes) / actualSpokes);
+      const start = oldRow * this.maxspokelength;
+      this.data.set(
+        oldData.subarray(start, start + this.maxspokelength),
+        row * this.maxspokelength
+      );
+    }
     this.#resetWriteTracking();
 
     // Notify renderer of new dimensions
@@ -950,7 +987,7 @@ class PPI {
       this.renderer.setSpokes(actualSpokes, this.maxspokelength);
     }
 
-    // Clear display with new buffer
+    // Show the new buffer
     if (this.renderer && this.renderer.clearDisplay) {
       this.renderer.clearDisplay(this.data, actualSpokes, this.maxspokelength);
     }

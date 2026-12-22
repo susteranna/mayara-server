@@ -9,7 +9,7 @@ use super::GarminRadarType;
 use super::protocol::*;
 use crate::brand::CommandSender;
 use crate::radar::settings::{ControlId, ControlValue, SharedControls};
-use crate::radar::{DopplerMode, Power, RadarError};
+use crate::radar::{Power, RadarError};
 use crate::util::encode;
 
 /// Garmin command sender. In dual-range mode each range gets its own
@@ -109,6 +109,23 @@ impl Command {
         self.send_9(MSG_TRANSMIT_MODE, if on { 1 } else { 0 }).await
     }
 
+    /// Ask an HD radar for its settings report.
+    pub(crate) async fn request_settings_hd(&mut self) -> io::Result<()> {
+        self.send_request(CMD_HD_REQUEST_SETTINGS).await
+    }
+
+    /// Send a command that carries no payload.
+    async fn send_request(&mut self, packet_type: u32) -> io::Result<()> {
+        let buf = build_request(packet_type);
+        self.ensure_socket().await?.send(&buf).await?;
+        log::debug!(
+            "Garmin {}: sent command {:04X}",
+            self.radar_type,
+            packet_type
+        );
+        Ok(())
+    }
+
     async fn set_range_hd(&mut self, meters: u32) -> io::Result<()> {
         // HD wire encodes meters - 1.
         self.send_12(CMD_HD_SET_RANGE_A, meters.saturating_sub(1))
@@ -161,9 +178,7 @@ impl Command {
     }
 
     async fn set_bearing_alignment_hd(&mut self, radians: f64) -> io::Result<()> {
-        // HD: signed 16-bit degrees on the wire.
-        let degrees = radians.to_degrees() as i16;
-        self.send_10(CMD_HD_SET_BEARING_ALIGNMENT, degrees as u16)
+        self.send_10(CMD_HD_SET_BEARING_ALIGNMENT, hd_bearing_alignment(radians))
             .await
     }
 
@@ -172,12 +187,12 @@ impl Command {
         // through send_12_signed so that negative offsets (e.g. a port-side
         // antenna) are not silently mangled by an i32→u32 cast on a value
         // computed from a chained multiplication.
-        let value = (radians.to_degrees() as i32) * DEGREE_SCALE;
+        let value = xhd_angle(radians);
         self.send_12_signed(MSG_BEARING_ALIGNMENT, value).await
     }
 
     async fn set_interference_hd(&mut self, value: u8) -> io::Result<()> {
-        // HD interference rejection is the dither toggle (0x02BE).
+        // HD interference rejection is the dither toggle.
         self.send_9(CMD_HD_SET_DITHER, value).await
     }
 
@@ -206,17 +221,13 @@ impl Command {
     }
 
     async fn set_sea_hd(&mut self, auto: bool, value: u8) -> io::Result<()> {
-        let buf = encode(&CommandSeaHd {
-            header: GmnHeader {
-                packet_type: CMD_HD_SET_SEA,
-                payload_len: PAYLOAD_LEN_SEA_HD,
-            },
-            gain: value as u32,
-            mode: if auto { 2 } else { 1 },
-        });
-        let socket = self.ensure_socket().await?;
-        socket.send(&buf).await?;
-        Ok(())
+        // As a plotter does: sea clutter has a switch of its own.
+        self.send_12(
+            CMD_HD_SWITCH,
+            u32::from_le_bytes([HD_SWITCH_SEA_CLUTTER, 1, 0, 0]),
+        )
+        .await?;
+        self.send_12(CMD_HD_SET_SEA, hd_sea(auto, value)).await
     }
 
     async fn set_sea(&mut self, auto: bool, auto_level: u8, value: u8) -> io::Result<()> {
@@ -245,7 +256,6 @@ impl Command {
     }
 
     async fn set_scan_speed_hd(&mut self, value: u8) -> io::Result<()> {
-        // HD scan speed is the RPM mode toggle (0x02B9, 0=normal, 1=slow).
         self.send_9(CMD_HD_SET_RPM_MODE, value).await
     }
 
@@ -254,24 +264,8 @@ impl Command {
         self.send_9(MSG_RPM_MODE, value * 2).await
     }
 
-    async fn set_target_expansion_hd(&mut self, on: bool) -> io::Result<()> {
-        // We model FTC as a simple on/off list control, so the gain byte is
-        // fixed to a mid-range value (matches what radar_pi sends when
-        // toggled).
-        const FTC_GAIN: u8 = 50;
-
-        let buf = encode(&CommandTargetExpansionHd {
-            header: GmnHeader {
-                packet_type: CMD_HD_SET_FTC,
-                payload_len: PAYLOAD_LEN_FTC_HD,
-            },
-            gain: FTC_GAIN,
-            on: if on { 1 } else { 0 },
-        });
-        let socket = self.ensure_socket().await?;
-        socket.send(&buf).await?;
-        log::debug!("Garmin {}: sent FTC command on={}", self.radar_type, on);
-        Ok(())
+    async fn set_ftc_hd(&mut self, value: u8) -> io::Result<()> {
+        self.send_9(CMD_HD_SET_FTC, value).await
     }
 
     async fn set_sentry_mode(&mut self, on: bool) -> io::Result<()> {
@@ -282,22 +276,14 @@ impl Command {
         self.send_10(MSG_SENTRY_TRANSMIT_TIME, seconds).await
     }
 
-    /// Set MotionScope / Doppler scan mode on the radar.
-    /// Maps the internal DopplerMode enum to Garmin's wire values
-    /// (which are swapped relative to Navico's numbering).
-    async fn set_doppler_mode(&mut self, mode: DopplerMode) -> io::Result<()> {
-        // Garmin wire: 0=off, 1=approaching, 2=both
-        let value: u8 = match mode {
-            DopplerMode::None => 0,
-            DopplerMode::Approaching => 1,
-            DopplerMode::Both => 2,
-        };
+    /// Switch MotionScope (Doppler) on or off.
+    async fn set_motionscope(&mut self, on: bool) -> io::Result<()> {
         let msg = if self.range_b {
             MSG_RANGE_B_DOPPLER_MODE
         } else {
             MSG_RANGE_A_DOPPLER_MODE
         };
-        self.send_9(msg, value).await
+        self.send_9(msg, on as u8).await
     }
 
     /// Set the radar's device alias via CDM message 0x0393. This is
@@ -334,8 +320,8 @@ impl Command {
         if enabled {
             // No-TX zone bounds are signed int32 deg × 32 in the range
             // [-180°, +180°]. Use send_12_signed so the sign is preserved.
-            let start = (start_rad.to_degrees() as i32) * DEGREE_SCALE;
-            let end = (end_rad.to_degrees() as i32) * DEGREE_SCALE;
+            let start = xhd_angle(start_rad);
+            let end = xhd_angle(end_rad);
             self.send_9(mode, 1).await?;
             self.send_12_signed(start_op, start).await?;
             self.send_12_signed(stop_op, end).await
@@ -453,9 +439,7 @@ impl CommandSender for Command {
                 self.set_no_transmit_zone(NoTxZone::Two, enabled, start_rad, end_rad)
                     .await
             }
-            (ControlId::TargetExpansion, GarminRadarType::HD) => {
-                self.set_target_expansion_hd(value != 0).await
-            }
+            (ControlId::Ftc, GarminRadarType::HD) => self.set_ftc_hd(value as u8).await,
             (ControlId::TargetExpansion, GarminRadarType::XHD) => {
                 // Pulse expansion (xHD2+): on/off
                 let msg = if self.range_b {
@@ -496,17 +480,16 @@ impl CommandSender for Command {
                 let seconds = (value as u16).max(1);
                 self.set_sentry_transmit_time(seconds).await
             }
-            (ControlId::Doppler, GarminRadarType::XHD) => {
-                let mode = match value {
-                    1 => DopplerMode::Both,
-                    2 => DopplerMode::Approaching,
-                    _ => DopplerMode::None,
-                };
-                self.set_doppler_mode(mode).await
+            (ControlId::Doppler, GarminRadarType::XHD) => self.set_motionscope(value != 0).await,
+            (ControlId::RestoreDefaults, GarminRadarType::HD) => {
+                self.send_request(CMD_HD_RESTORE_DEFAULTS).await
+            }
+            (ControlId::RestoreDefaults, GarminRadarType::XHD) => {
+                self.send_request(MSG_RESTORE_DEFAULTS).await
             }
             (ControlId::ParkPosition, GarminRadarType::XHD) => {
                 let radians = cv.as_f64().unwrap_or(0.0);
-                let value = (radians.to_degrees() as i32) * DEGREE_SCALE;
+                let value = xhd_angle(radians);
                 self.send_12_signed(MSG_PARK_POSITION, value).await
             }
             (ControlId::Tune, GarminRadarType::XHD) => {
@@ -560,11 +543,30 @@ const PAYLOAD_LEN_U8: u32 = 1;
 const PAYLOAD_LEN_U16: u32 = 2;
 const PAYLOAD_LEN_U32: u32 = 4;
 
-/// `0x02B5` carries a gain and a mode, both u32.
-const PAYLOAD_LEN_SEA_HD: u32 = 8;
+/// The sea clutter setting in a `CMD_HD_SWITCH` command.
+const HD_SWITCH_SEA_CLUTTER: u8 = 0;
 
-/// `0x02FC` carries a gain byte and an on/off byte.
-const PAYLOAD_LEN_FTC_HD: u32 = 2;
+/// The gain and mode a plotter sends for automatic sea clutter, calm sea.
+const HD_SEA_AUTO_CALM: [u8; 2] = [33, 1];
+
+/// The payload of `CMD_HD_SET_SEA`.
+fn hd_sea(auto: bool, value: u8) -> u32 {
+    let [gain, mode] = if auto { HD_SEA_AUTO_CALM } else { [value, 0] };
+    u32::from_le_bytes([gain, mode, 0, 0])
+}
+
+/// An angle as an xHD takes it: whole degrees x 32. Rounded, as some whole
+/// degrees come back from radians a hair short of themselves.
+fn xhd_angle(radians: f64) -> i32 {
+    (radians.to_degrees() * f64::from(DEGREE_SCALE)).round() as i32
+}
+
+/// A bearing alignment in half degrees, where one to port counts back from a
+/// full revolution.
+fn hd_bearing_alignment(radians: f64) -> u16 {
+    let half_degrees = (radians.to_degrees() * 2.).round() as i32;
+    half_degrees.rem_euclid(HD_SPOKES_PER_REVOLUTION as i32) as u16
+}
 
 /// A command frame carrying one byte: `[u32 packet_type][u32 len=1][u8]`.
 ///
@@ -594,23 +596,12 @@ struct CommandU32 {
     value: u32,
 }
 
-/// `0x02B5` — HD sea clutter, the one command with an 8-byte payload.
-#[derive(DekuWrite, Debug, PartialEq)]
-#[deku(endian = "little")]
-struct CommandSeaHd {
-    header: GmnHeader,
-    gain: u32,
-    mode: u32,
-}
-
-/// `0x02FC` — HD FTC, whose payload is a gain byte the radar expects even
-/// though mayara models FTC as a plain on/off control.
-#[derive(DekuWrite, Debug, PartialEq)]
-#[deku(endian = "little")]
-struct CommandTargetExpansionHd {
-    header: GmnHeader,
-    gain: u8,
-    on: u8,
+/// Build a command frame without a payload: `[u32 LE packet_type][u32 LE len=0]`.
+fn build_request(packet_type: u32) -> Vec<u8> {
+    encode(&GmnHeader {
+        packet_type,
+        payload_len: 0,
+    })
 }
 
 /// Build a 9-byte command frame: `[u32 LE packet_type][u32 LE len=1][u8 value]`.
@@ -650,52 +641,118 @@ fn build_packet_12(packet_type: u32, value: u32) -> Vec<u8> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn hd_sea_frame_layout() {
-        // 0x02B5 is the one command with an 8-byte payload: gain, then the
-        // mode (2 = auto, 1 = manual). It bypasses the three builders, so
-        // nothing else pins its bytes.
-        let buf = encode(&CommandSeaHd {
-            header: GmnHeader {
-                packet_type: CMD_HD_SET_SEA,
-                payload_len: PAYLOAD_LEN_SEA_HD,
-            },
-            gain: 51,
-            mode: 2,
-        });
+    #[tokio::test]
+    async fn motionscope_is_switched_on_the_range_it_is_asked_for() {
+        let radar = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let std::net::SocketAddr::V4(addr) = radar.local_addr().unwrap() else {
+            unreachable!("bound to IPv4");
+        };
+        let range_a = Command::new(GarminRadarType::XHD, addr);
+        let range_b = Command::new_range_b(GarminRadarType::XHD, addr);
 
-        assert_eq!(
-            buf,
-            [
-                0xb5, 0x02, 0x00, 0x00, // packet_type = 0x02b5
-                0x08, 0x00, 0x00, 0x00, // payload_len = 8
-                0x33, 0x00, 0x00, 0x00, // gain = 51
-                0x02, 0x00, 0x00, 0x00, // mode = auto
-            ]
-        );
+        for (mut command, message) in [
+            (range_a, MSG_RANGE_A_DOPPLER_MODE),
+            (range_b, MSG_RANGE_B_DOPPLER_MODE),
+        ] {
+            for on in [false, true] {
+                command.set_motionscope(on).await.unwrap();
+
+                let mut sent = [0u8; 16];
+                let len = radar.recv(&mut sent).await.unwrap();
+                assert_eq!(sent[..len], build_packet_9(message, on as u8));
+            }
+        }
+    }
+
+    /// Restore Defaults, pressed in a client, reaches the radar as the
+    /// plotter sends it: a command without a payload.
+    #[tokio::test]
+    async fn restore_defaults_reaches_the_radar() {
+        use crate::brand::garmin::capabilities::GarminCapabilities;
+        use clap::Parser;
+
+        let args = crate::Cli::parse_from(["mayara-server"]);
+        let radar = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let std::net::SocketAddr::V4(addr) = radar.local_addr().unwrap() else {
+            unreachable!("bound to IPv4");
+        };
+
+        for (radar_type, caps, opcode) in [
+            (
+                GarminRadarType::HD,
+                GarminCapabilities::for_legacy_hd(),
+                CMD_HD_RESTORE_DEFAULTS,
+            ),
+            (
+                GarminRadarType::XHD,
+                GarminCapabilities::parse(&[0xff; 48]).unwrap(),
+                MSG_RESTORE_DEFAULTS,
+            ),
+        ] {
+            let controls = crate::brand::garmin::settings::new(
+                "gar1234".to_string(),
+                tokio::sync::broadcast::Sender::new(1),
+                &args,
+                radar_type,
+                &caps,
+                false,
+            );
+            let mut to_radar = controls.control_update_subscribe();
+            let (reply_tx, _reply_rx) = tokio::sync::mpsc::channel(8);
+            let press = ControlValue::new(ControlId::RestoreDefaults, "".into());
+            controls.process_client_request(press, reply_tx).unwrap();
+            let cv = to_radar.try_recv().unwrap().control_value;
+
+            let mut command = Command::new(radar_type, addr);
+            command.set_control(&cv, &controls).await.unwrap();
+            let mut sent = [0u8; 16];
+            let len = radar.recv(&mut sent).await.unwrap();
+            assert_eq!(sent[..len], build_request(opcode), "{radar_type}");
+        }
     }
 
     #[test]
-    fn hd_ftc_frame_layout() {
-        // 0x02FC carries a gain byte the radar expects even though mayara
-        // models FTC as a plain on/off control.
-        let buf = encode(&CommandTargetExpansionHd {
-            header: GmnHeader {
-                packet_type: CMD_HD_SET_FTC,
-                payload_len: PAYLOAD_LEN_FTC_HD,
-            },
-            gain: 50,
-            on: 1,
-        });
+    fn hd_sea_is_manual_or_an_automatic_preset() {
+        assert_eq!(hd_sea(false, 51).to_le_bytes(), [51, 0, 0, 0]);
+        // Automatic sends the preset of a calm sea, not the manual level.
+        assert_eq!(hd_sea(true, 51).to_le_bytes(), [33, 1, 0, 0]);
+    }
 
+    #[test]
+    fn xhd_angle_keeps_every_whole_degree() {
+        for degrees in -180..=180 {
+            assert_eq!(
+                xhd_angle(f64::from(degrees).to_radians()),
+                degrees * DEGREE_SCALE,
+                "{degrees}"
+            );
+        }
+    }
+
+    /// A Fantom Pro's no-transmit zone of 99.9°–277.9°, as its plotter sends it
+    #[test]
+    fn xhd_angle_keeps_a_fraction_of_a_degree() {
+        for (degrees, wire) in [(99.9f64, 3197), (-82.1, -2627), (0.5, 16)] {
+            assert_eq!(xhd_angle(degrees.to_radians()), wire, "{degrees}");
+        }
+    }
+
+    #[test]
+    fn hd_bearing_alignment_counts_half_degrees_from_the_bow() {
+        for (degrees, wire) in [(0., 0), (13., 26), (5.5, 11), (-15., 690), (-0.1, 0)] {
+            assert_eq!(
+                hd_bearing_alignment(f64::to_radians(degrees)),
+                wire,
+                "{degrees}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_request_layout() {
         assert_eq!(
-            buf,
-            [
-                0xfc, 0x02, 0x00, 0x00, // packet_type = 0x02fc
-                0x02, 0x00, 0x00, 0x00, // payload_len = 2
-                0x32, // gain = 50
-                0x01, // on
-            ]
+            build_request(CMD_HD_REQUEST_SETTINGS),
+            [0xee, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
         );
     }
 
@@ -798,5 +855,58 @@ mod tests {
         // that hit the wire and they're easy to typo.
         assert_eq!(NoTxZone::One.opcodes(), (0x093f, 0x0940, 0x0941));
         assert_eq!(NoTxZone::Two.opcodes(), (0x096a, 0x096b, 0x096c));
+    }
+
+    /// A client's angle in radians reaches the radar as the radar's own
+    /// steps: half degrees on an HD, degrees x 32 on an xHD.
+    #[tokio::test]
+    async fn client_radians_reach_the_radar_in_its_steps() {
+        use crate::brand::garmin::capabilities::GarminCapabilities;
+        use clap::Parser;
+
+        let args = crate::Cli::parse_from(["mayara-server"]);
+        let caps = GarminCapabilities::parse(&[0xff; 48]).expect("a full 0x09B1 body");
+        let radar = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let std::net::SocketAddr::V4(radar_addr) = radar.local_addr().unwrap() else {
+            unreachable!("bound to an IPv4 address")
+        };
+
+        for (radar_type, id, expected) in [
+            (
+                GarminRadarType::HD,
+                ControlId::BearingAlignment,
+                build_packet_10(CMD_HD_SET_BEARING_ALIGNMENT, 720 - 40),
+            ),
+            (
+                GarminRadarType::XHD,
+                ControlId::BearingAlignment,
+                build_packet_12(MSG_BEARING_ALIGNMENT, (-20 * DEGREE_SCALE) as u32),
+            ),
+            (
+                GarminRadarType::XHD,
+                ControlId::ParkPosition,
+                build_packet_12(MSG_PARK_POSITION, (-20 * DEGREE_SCALE) as u32),
+            ),
+        ] {
+            let controls = crate::brand::garmin::settings::new(
+                "gar1234".to_string(),
+                tokio::sync::broadcast::Sender::new(1),
+                &args,
+                radar_type,
+                &caps,
+                false,
+            );
+            let mut to_radar = controls.control_update_subscribe();
+            let (reply_tx, _reply_rx) = tokio::sync::mpsc::channel(8);
+            let request = ControlValue::new(id, (-20f64).to_radians().into());
+            controls.process_client_request(request, reply_tx).unwrap();
+            let cv = to_radar.try_recv().unwrap().control_value;
+
+            let mut command = Command::new(radar_type, radar_addr);
+            command.set_control(&cv, &controls).await.unwrap();
+            let mut buf = [0u8; 64];
+            let len = radar.recv(&mut buf).await.unwrap();
+            assert_eq!(&buf[..len], expected.as_slice(), "{radar_type} {id}");
+        }
     }
 }

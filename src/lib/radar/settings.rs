@@ -183,6 +183,7 @@ pub enum ControlId {
     TimedIdleStandby,
     TimedIdleCountdown,
     TargetTracking,
+    RestoreDefaults,
 }
 
 impl Display for ControlId {
@@ -273,7 +274,9 @@ impl ControlId {
             | ControlId::Supply5Voltage
             | ControlId::DeviceTemperature => Category::Info,
             ControlId::ScanAverageMode | ControlId::ScanAverageSensitivity => Category::Advanced,
-            ControlId::ParkPosition | ControlId::AutoStandby => Category::Installation,
+            ControlId::ParkPosition | ControlId::AutoStandby | ControlId::RestoreDefaults => {
+                Category::Installation
+            }
             ControlId::TransmitChannel => Category::Advanced,
             ControlId::ImageResolution => Category::Advanced,
             ControlId::NoiseRejection
@@ -335,6 +338,7 @@ impl ControlId {
             ControlId::TargetTracking => {
                 "Whether target tracking has the GPS position and true heading it needs"
             }
+            ControlId::RestoreDefaults => "Put the radar's own settings back to factory defaults",
             ControlId::ExclusionZone1 => "First exclusion zone (stationary only)",
             ControlId::ExclusionZone2 => "Second exclusion zone (stationary only)",
             ControlId::ExclusionZone3 => "Third exclusion zone (stationary only)",
@@ -408,7 +412,7 @@ impl ControlId {
             ControlId::ParkPosition => "Antenna park position when entering standby",
             ControlId::TransmitChannel => "Transmit frequency channel selection (auto or manual)",
             ControlId::ImageResolution => {
-                "Samples per spoke and spokes per rotation the radar sends"
+                "Samples per spoke and spokes per rotation of the radar picture"
             }
             ControlId::NearStcCurve => "Near-range STC suppression curve",
             ControlId::MiddleStcCurve => "Middle-range STC suppression curve",
@@ -448,6 +452,7 @@ impl ControlId {
             ControlId::GuardZone1 => "Guard zone",
             ControlId::GuardZone2 => "Guard zone (2)",
             ControlId::TargetTracking => "Target tracking",
+            ControlId::RestoreDefaults => "Restore defaults",
             ControlId::ExclusionZone1 => "Exclusion zone",
             ControlId::ExclusionZone2 => "Exclusion zone (2)",
             ControlId::ExclusionZone3 => "Exclusion zone (3)",
@@ -543,6 +548,7 @@ impl ControlId {
             ControlId::GuardZone1 => ControlDestination::Target,
             ControlId::GuardZone2 => ControlDestination::Target,
             ControlId::TargetTracking => ControlDestination::ReadOnly,
+            ControlId::RestoreDefaults => ControlDestination::Command,
             ControlId::ExclusionZone1 => ControlDestination::Target,
             ControlId::ExclusionZone2 => ControlDestination::Target,
             ControlId::ExclusionZone3 => ControlDestination::Target,
@@ -683,8 +689,7 @@ impl Controls {
     /// going unreachable and coming back cannot leave a stale flag behind.
     fn effective(&self, control: &Control) -> Control {
         let mut control = control.clone();
-        control.item.is_read_only |=
-            !self.command_reachable && self.sent_to_radar(&control.item.control_id);
+        control.item.is_read_only |= !self.command_reachable && self.sent_to_radar(&control);
 
         control
     }
@@ -707,16 +712,17 @@ impl Controls {
         }
     }
 
-    fn sent_to_radar(&self, control_id: &ControlId) -> bool {
-        control_id.get_destination() == ControlDestination::Command
-            && !self.replay_local.contains(control_id)
+    fn sent_to_radar(&self, control: &Control) -> bool {
+        control.item.destination() == ControlDestination::Command
+            && !self.replay_local.contains(&control.item.control_id)
     }
 
     fn insert(&mut self, control_id: ControlId, value: Control) {
         // A replay cannot reach a radar, but mayara's own target controls
         // still act on the recording, as `new_base` allows.
-        let replay_locked =
-            self.replay && control_id.get_destination() != ControlDestination::Target;
+        let replay_locked = self.replay
+            && control_id.get_destination() != ControlDestination::Target
+            && !value.item.applied_by_mayara;
         let v = Control {
             item: ControlDefinition {
                 is_read_only: replay_locked || value.item.is_read_only,
@@ -756,7 +762,9 @@ impl Controls {
 
         if args.is_replay() {
             controls.iter_mut().for_each(|(_k, v)| {
-                if v.item.control_id.get_destination() != ControlDestination::Target {
+                if v.item.control_id.get_destination() != ControlDestination::Target
+                    && !v.item.applied_by_mayara
+                {
                     v.item.is_read_only = true;
                 }
             });
@@ -1177,6 +1185,28 @@ impl SharedControls {
                     cv
                 );
 
+                // A fraction for a control that only takes whole numbers is
+                // most likely a value meant for another control, so refuse it
+                // rather than truncate or round it to a setting nobody chose:
+                // 1.5 would switch an Off/On control on.
+                // A list's options are numbered whatever units come with
+                // the request; a number in explicit units is converted, and
+                // may then rightly be a fraction.
+                if c.takes_whole_numbers_only()
+                    && (c.item.data_type == ControlDataType::Enum || cv_orig.units.is_none())
+                    && let Some(f) = cv_orig
+                        .value
+                        .as_ref()
+                        .and_then(|v| Self::normalize_value(v, &c).ok())
+                        .and_then(|v| v.as_f64())
+                    && f.fract() != 0.
+                {
+                    return Err(RadarError::ControlError(ControlError::Invalid(
+                        cv_orig.id,
+                        format!("{}", f),
+                    )));
+                }
+
                 // Reject a value the control does not offer, when "nearest"
                 // would be a guess: an Enum's valid values are distinct
                 // options, not points on a scale. Numbers are snapped
@@ -1228,7 +1258,7 @@ impl SharedControls {
                     return self.send_to_command_handler(cv, reply_tx);
                 }
 
-                match cv.id.get_destination() {
+                match c.item.destination() {
                     ControlDestination::Internal => {
                         if let Some(value) = cv.value {
                             self.set_value(&cv.id, value)
@@ -1459,8 +1489,8 @@ impl SharedControls {
             // keep working and stay settable; only those that end up as a
             // datagram to the radar read differently now. Ones that are stored
             // read-only anyway did not change, so clients need not hear of them.
-            for (id, control) in locked.controls.iter() {
-                if locked.sent_to_radar(id) && !control.item.is_read_only {
+            for control in locked.controls.values() {
+                if locked.sent_to_radar(control) && !control.item.is_read_only {
                     delta.add_meta_for_control(&radar_id, &locked.effective(control));
                 }
             }
@@ -2052,21 +2082,34 @@ impl SharedControls {
     }
 
     /// Spoke processing exists for a radar that reports more spokes than it
-    /// sends; one that sends every spoke is drawn as it arrives.
-    pub(crate) fn add_spoke_processing(&self) {
-        let (id, control) = new_list(
+    /// sends; one that sends every spoke is drawn as it arrives. Clean draws
+    /// only the spokes sent, which is no choice where they are always far
+    /// apart.
+    pub(crate) fn add_spoke_processing(&self, offer_clean: bool) {
+        let mut builder = new_list(
             ControlId::SpokeProcessing,
             &["Clean", "Fill", "Reduce", "Smooth"],
-        )
-        .take();
+        );
+        if !offer_clean {
+            builder = builder
+                .set_valid_values(SPOKE_PROCESSING_FILLED.to_vec())
+                .default_value(SPOKE_PROCESSING_SMOOTH as f64);
+        }
+        let (id, control) = builder.take();
         // Straight into the map: a display setting stays settable on a replay.
         self.controls.write().unwrap().controls.insert(id, control);
     }
 
-    /// No-op on a radar that does not offer the control.
+    /// No-op on a radar that does not offer the control or that value.
     pub fn set_spoke_processing(&self, value: i32) {
         let mut locked = self.controls.write().unwrap();
-        if let Some(control) = locked.controls.get_mut(&ControlId::SpokeProcessing) {
+        if let Some(control) = locked.controls.get_mut(&ControlId::SpokeProcessing)
+            && control
+                .item
+                .valid_values
+                .as_ref()
+                .is_none_or(|valid| valid.contains(&value))
+        {
             let _ = control.set(value as f64, None, None, None);
         }
     }
@@ -2885,6 +2928,14 @@ impl ControlBuilder {
         self
     }
 
+    /// Keep the control in mayara instead of sending it to the radar: on this
+    /// radar mayara does what it asks. Settable on a replay too.
+    pub(crate) fn applied_by_mayara(mut self) -> Self {
+        self.control.item.applied_by_mayara = true;
+
+        self
+    }
+
     /// Show the control in another category than its id's own, for a radar
     /// where it does something else: Koden's pulse width is a setting.
     pub(crate) fn category(mut self, category: Category) -> Self {
@@ -3006,6 +3057,11 @@ const AUTO_STANDBY_CHOICES: [(&str, Option<Duration>); 5] = [
     ("30 min", Some(Duration::from_secs(30 * 60))),
 ];
 pub(crate) const DEFAULT_AUTO_STANDBY: usize = 1;
+
+/// Spoke processing that fills the angles between the spokes sent: all but
+/// Clean, which leaves them empty. Smooth draws far-apart spokes nicest.
+pub(crate) const SPOKE_PROCESSING_SMOOTH: i32 = 3;
+const SPOKE_PROCESSING_FILLED: [i32; 3] = [1, 2, SPOKE_PROCESSING_SMOOTH];
 
 // RangeUnits values. Every brand with the control offers nautical and
 // metric; statute miles and kiloyards only where the radar ranges in them.
@@ -3513,6 +3569,25 @@ impl Control {
     /// Return Ok(Some(())) when the value changed or it always needs
     /// to be broadcast to listeners.
     ///
+    /// Whether every value of this control is a whole number: the options of
+    /// a list, or a unitless number between whole bounds that steps by one,
+    /// such as gain. Ranges, numbers with units or a finer step, and angles in
+    /// radians such as Garmin's bearing alignment take fractions.
+    fn takes_whole_numbers_only(&self) -> bool {
+        match self.item.data_type {
+            ControlDataType::Enum => true,
+            ControlDataType::Number => {
+                let whole = |bound: Option<f64>| bound.is_none_or(|b| b.fract() == 0.);
+                self.item.step_value.unwrap_or(1.0) == 1.0
+                    && self.item.units.unwrap_or(Units::None) == Units::None
+                    && self.item.valid_values.is_none()
+                    && whole(self.item.min_value)
+                    && whole(self.item.max_value)
+            }
+            _ => false,
+        }
+    }
+
     /// The nearest value this control will accept, or `value` unchanged
     /// when it accepts anything.
     fn snap_to_valid_value(&self, value: f64) -> f64 {
@@ -4171,6 +4246,11 @@ pub struct ControlDefinition {
     is_send_always: bool, // Whether the controlvalue is sent out to client in all state messages
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) max_distance: Option<f64>, // For Zone controls: maximum distance in meters
+    /// mayara applies this control itself on this radar, where other radars
+    /// send it to the radar: a Quantum's image resolution is resampled here,
+    /// a Koden's is set in the radar.
+    #[serde(skip)]
+    applied_by_mayara: bool,
 }
 
 fn is_false(v: &bool) -> bool {
@@ -4239,6 +4319,16 @@ impl ControlDefinition {
             is_read_only,
             is_send_always,
             max_distance: None,
+            applied_by_mayara: false,
+        }
+    }
+
+    /// Where a client's request for this control goes.
+    pub(crate) fn destination(&self) -> ControlDestination {
+        if self.applied_by_mayara {
+            ControlDestination::Internal
+        } else {
+            self.control_id.get_destination()
         }
     }
 }
@@ -4896,6 +4986,115 @@ mod test {
         );
     }
 
+    /// A list control refuses a fraction instead of truncating it to one of
+    /// its options: 1.5 for Power would otherwise be Standby, and 0.5 for an
+    /// Off/On control Off. A whole number written with a fraction part of
+    /// zero is still that number.
+    #[test]
+    fn a_client_request_with_a_fraction_for_a_list_control_is_refused() {
+        let mut controls = test_controls();
+        controls.add(new_list(ControlId::DopplerAutoTrack, &["Off", "On"]));
+
+        // A number sent as text is read as that number, so it is refused too.
+        for (id, value) in [
+            (ControlId::Power, serde_json::json!(1.5)),
+            (ControlId::Power, serde_json::json!("1.5")),
+            (ControlId::DopplerAutoTrack, serde_json::json!(0.5)),
+        ] {
+            let result = request(&controls, ControlValue::new(id, value.clone()));
+            assert!(
+                matches!(
+                    result,
+                    Err(RadarError::ControlError(ControlError::Invalid(refused, _))) if refused == id
+                ),
+                "{id} {value}: {result:?}"
+            );
+        }
+        for value in [
+            serde_json::json!(1.0),
+            serde_json::json!("1.0"),
+            serde_json::json!("On"),
+        ] {
+            assert!(
+                request(
+                    &controls,
+                    ControlValue::new(ControlId::DopplerAutoTrack, value.clone())
+                )
+                .is_ok(),
+                "{value}"
+            );
+        }
+    }
+
+    /// A unitless number that steps by one, such as gain, refuses a fraction
+    /// as well rather than rounding it.
+    #[test]
+    fn a_client_request_with_a_fraction_for_a_whole_number_control_is_refused() {
+        let mut controls = test_controls();
+        controls.add(new_numeric(ControlId::Gain, 0., 100.));
+
+        let result = request(&controls, ControlValue::new(ControlId::Gain, 50.5.into()));
+        assert!(
+            matches!(
+                result,
+                Err(RadarError::ControlError(ControlError::Invalid(
+                    ControlId::Gain,
+                    _
+                )))
+            ),
+            "{result:?}"
+        );
+        assert!(request(&controls, ControlValue::new(ControlId::Gain, 50.into())).is_ok());
+    }
+
+    /// A list refuses a fraction whatever units the request names.
+    #[test]
+    fn a_fraction_for_a_list_control_is_refused_with_units() {
+        let controls = test_controls();
+        let cv = ControlValue {
+            units: Some(Units::Meters),
+            ..ControlValue::new(ControlId::Power, 1.5.into())
+        };
+        assert!(matches!(
+            request(&controls, cv),
+            Err(RadarError::ControlError(ControlError::Invalid(
+                ControlId::Power,
+                _
+            )))
+        ));
+    }
+
+    /// Garmin keeps its bearing alignment in radians, without units: a
+    /// fraction there is an ordinary angle.
+    #[test]
+    fn a_client_request_with_a_fraction_for_an_angle_in_radians_is_accepted() {
+        use std::f64::consts::PI;
+        let mut controls = test_controls();
+        controls.add(
+            new_numeric(ControlId::BearingAlignment, -PI, PI).wire_scale_factor(180. / PI, false),
+        );
+        let result = request(
+            &controls,
+            ControlValue::new(ControlId::BearingAlignment, 0.5.into()),
+        );
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    /// A range still takes a fraction, and is snapped to the nearest one the
+    /// radar offers.
+    #[test]
+    fn a_client_request_with_a_fraction_for_a_range_is_accepted() {
+        let controls = test_controls();
+        controls.add_valid_value(&ControlId::Range, 1852);
+        assert!(
+            request(
+                &controls,
+                ControlValue::new(ControlId::Range, 1851.5.into())
+            )
+            .is_ok()
+        );
+    }
+
     /// Navico radars driving their range from a chart overlay sweep
     /// whatever suits the chart: 9888 m sits between the 4 nm and 6 nm
     /// entries and is in no table at all. Observed on a HALO24 — 2700,
@@ -5338,6 +5537,44 @@ mod test {
         let read_only = |id: &ControlId| all.get(id).map(|c| c.item().is_read_only);
         assert_eq!(read_only(&ControlId::Doppler), Some(false));
         assert_eq!(read_only(&ControlId::Range), Some(true));
+    }
+
+    fn controls_with_image_resolution(args: &[&str]) -> SharedControls {
+        let args = Cli::parse_from(args);
+        let tx = tokio::sync::broadcast::Sender::new(10);
+        let mut controls = SharedControls::new("ray1234".to_string(), tx, &args, HashMap::new());
+        controls.add(new_list(ControlId::ImageResolution, &["Native", "Fine"]).applied_by_mayara());
+        controls
+    }
+
+    /// A control mayara applies itself is set here, and the radar never
+    /// hears of it.
+    #[test]
+    fn a_control_mayara_applies_is_kept_from_the_radar() {
+        let controls = controls_with_image_resolution(&["mayara-server"]);
+        let mut sent = controls.control_update_subscribe();
+        let (reply_tx, _reply_rx) = tokio::sync::mpsc::channel(8);
+
+        let cv = ControlValue::new(ControlId::ImageResolution, 1.into());
+        controls.process_client_request(cv, reply_tx).unwrap();
+
+        assert!(sent.try_recv().is_err(), "nothing went to the radar");
+        let value = controls.get(&ControlId::ImageResolution).unwrap().value;
+        assert_eq!(value, Some(1.));
+    }
+
+    /// Neither a replay nor an unreachable radar stops what mayara does
+    /// itself.
+    #[test]
+    fn a_control_mayara_applies_stays_settable() {
+        for args in [&["mayara-server"][..], &["mayara-server", "--replay"]] {
+            let controls = controls_with_image_resolution(args);
+            controls.set_command_reachable(false, "on another subnet");
+
+            let all = controls.get_controls();
+            let image_resolution = all.get(&ControlId::ImageResolution).unwrap();
+            assert!(!image_resolution.item().is_read_only, "{args:?}");
+        }
     }
 
     /// Outside a replay the radar decides, so nothing is unlocked.

@@ -14,6 +14,7 @@ use std::str::FromStr;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     net::Ipv4Addr,
+    time::{SystemTime, UNIX_EPOCH},
 };
 use strum::EnumCount;
 use tokio::sync::{
@@ -390,6 +391,10 @@ struct ServerStatus {
     /// radar this server could never find.
     #[schema(example = json!(["Navico", "Furuno"]))]
     brands: Vec<Brand>,
+    /// This server's clock, in milliseconds since the UNIX epoch. Spokes are
+    /// stamped with it, so a client can tell how late a spoke reaches it.
+    #[schema(example = 1765939200123u64)]
+    time: u64,
 }
 
 /// A radar the user has had working before.
@@ -430,6 +435,9 @@ impl ServerStatus {
             settings_path,
             known_radars: known_radars.into_iter().map(KnownRadarApi::from).collect(),
             brands: Brand::compiled_in(),
+            time: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as u64),
         }
     }
 }
@@ -752,8 +760,8 @@ impl Capabilities {
                 .iter()
                 .map(|r| r.distance() as u32)
                 .collect(),
-            spokes_per_revolution: info.spokes_per_revolution,
-            max_spoke_length: info.max_spoke_len,
+            spokes_per_revolution: info.picture_spokes(),
+            max_spoke_length: info.picture_spoke_len(),
             pixel_values: info.pixel_values,
             legend: info.get_legend(),
             has_doppler: info.doppler,
@@ -2403,6 +2411,19 @@ mod tests {
             radar_ip_address: Ipv4Addr::new(10, 56, 0, 24),
             replay: false,
         }
+    }
+
+    /// The status carries this server's clock, which stamps the spokes, so a
+    /// client can tell how late spokes reach it.
+    #[test]
+    fn the_status_tells_the_server_time() {
+        let before = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let status = ServerStatus::new(SettingsStorage::NotWanted, Vec::new());
+        let after = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+
+        assert!((before.as_millis() as u64..=after.as_millis() as u64).contains(&status.time));
+        let json = serde_json::to_value(&status).unwrap();
+        assert_eq!(json["time"], status.time);
     }
 
     /// Every answer of the route endpoint, the route or why there is none,
