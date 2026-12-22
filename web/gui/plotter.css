@@ -52,10 +52,10 @@ main { position: relative; flex: 1; display: flex; min-height: 0; }
 /* A menu lies over the page and takes no room, so nothing moves when it opens. As on a Zeus3 the radar's own menu is on the
    right, over the data bar, and Home with its Settings on the left, over the picture; View, the plotter and Scenario are the
    simulator's own and stand in the middle of the window (data-place, set in plotter.js) */
-#menu { position: absolute; right: 0; top: 0; z-index: 4; width: 280px; min-height: 0; background: #101418; overflow-y: auto; color-scheme: dark; scrollbar-width: thin;
+#menu { position: absolute; right: 0; top: 0; bottom: 0; z-index: 4; width: 280px; min-height: 0; background: #101418; overflow-y: auto; color-scheme: dark; scrollbar-width: thin;
   box-shadow: 0 0 18px rgba(0, 0, 0, 0.8); }
 #menu[data-place="left"] { left: 0; right: auto; }
-#menu[data-place="centre"] { position: fixed; left: 50%; right: auto; top: 50%; transform: translate(-50%, -50%); width: 340px; height: auto !important; max-height: 88%;
+#menu[data-place="centre"] { position: fixed; left: 50%; right: auto; top: 50%; transform: translate(-50%, -50%); width: 340px; bottom: auto; max-height: 88%;
   border: 1px solid #666; border-radius: 10px; }
 #menu[hidden] { display: none; }
 :is(#menu, .quick) button { display: block; width: 100%; min-height: 52px; padding: 6px 14px; text-align: right; font-size: 19px; background: none; border-bottom: 1px solid #444; }
@@ -112,8 +112,6 @@ main { position: relative; flex: 1; display: flex; min-height: 0; }
 /* upright, the clock sits in the room between the keys on the left and Menu */
 body.tall header { padding: 0 120px 0 484px; }
 body.tall main { flex-direction: column; }
-body.tall #menu { bottom: 0; }
-body.tall #menu[data-place="centre"] { bottom: auto; }
 
 /* A finger: no pinch or double tap that zooms the page by accident, no text selection bubble, a header high enough to hit */
 html, body { touch-action: pan-x pan-y; -webkit-user-select: none; -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent; }
@@ -130,6 +128,7 @@ body.layer #layer-window { display: block; visibility: hidden; order: 2; flex: n
   border: 3px solid #f08c00; font-size: 15px; line-height: 1.25; }
 body.layer #panes { margin-right: 0; }
 body.layer-window #layer-window { visibility: visible; }
+body.layer.dual:not(.tall) #layer-window { display: none; }
 /* one radar: the data window lies inside the picture's orange edge, as on a Zeus3 */
 body.layer:not(.dual) #layer-window { margin-left: -3px; border-left: 0; }
 body.layer-window:not(.dual) .pane.active { border-right-color: transparent; }

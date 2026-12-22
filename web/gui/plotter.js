@@ -523,23 +523,28 @@ function fit() {
   Object.assign(document.body.style, { zoom: scale, width: `${innerWidth / scale}px`, height: `${innerHeight / scale}px` });
 }
 
-/* Each radar picture is a square, as large as the room beside the menu or the data bar allows, and the menu is as high */
+/* One radar: a square picture, as large as the room allows, with the plotter layer's data window and bar beside it. Two, as on
+   a Zeus3: no data window, and the pictures share the whole height and width up to the data bar, cut off at their sides.
+   Upright, both are squares with the data under them */
 function size() {
   const room = $("panes");
   const under = tall();
-  const height = under ? room.parentElement.clientHeight - MENU_UNDER : room.clientHeight;
-  // the data window's column and the data bar stand beside the pictures
-  const beside = !under && plotterLayer.layer.on ? WINDOW_WIDTH + BAR_WIDTH : 0;
-  const side = Math.floor(Math.min(height, (room.parentElement.clientWidth - beside) / (single ? 1 : panes.length || 1)));
-  room.style.height = under ? `${side}px` : "";
-  document.body.style.setProperty("--side", `${side}px`);
-  document.body.classList.toggle("dual", !single && panes.length > 1);
+  const dual = !single && panes.length > 1;
+  document.body.classList.toggle("dual", dual);
+  const count = dual ? panes.length : 1;
+  const beside = !under && plotterLayer.layer.on ? BAR_WIDTH + (dual ? 0 : WINDOW_WIDTH) : 0;
+  const across = Math.floor((room.parentElement.clientWidth - beside) / count);
+  const high = under ? room.parentElement.clientHeight - MENU_UNDER : room.clientHeight;
+  const height = dual && !under ? high : Math.floor(Math.min(high, across));
+  const width = dual && !under ? across : height;
+  room.style.height = under ? `${height}px` : "";
+  document.body.style.setProperty("--side", `${height}px`);
   for (const it of panes) {
-    it.element.style.width = it.element.style.height = `${side}px`;
+    it.element.style.width = `${width}px`;
+    it.element.style.height = `${height}px`;
     // the corner texts shrink with a small picture
-    it.element.style.setProperty("--k", Math.max(0.5, Math.min(1, side / 750)));
+    it.element.style.setProperty("--k", Math.max(0.5, Math.min(1, Math.min(width, height) / 750)));
   }
-  if (panes.length) $("menu").style.height = under ? "" : `${side}px`;
 }
 
 function show() {
