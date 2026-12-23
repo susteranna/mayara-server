@@ -686,10 +686,28 @@ impl EmulatorWorld {
                 intensity: BOAT_INTENSITY,
             }
         };
-        // a scene given from outside takes the place of everything else
+        let radius = MARK_RADIUS.max(min_radius);
+        let marks = self.marks.iter().filter_map(|mark| {
+            let (x, y) = to_local(&mark.position);
+            (x.hypot(y) <= reach + radius).then_some(LocalBoat {
+                x,
+                y,
+                vx: 0.0,
+                vy: 0.0,
+                radius,
+                intensity: if mark.strong {
+                    STRONG_MARK_INTENSITY
+                } else {
+                    WEAK_MARK_INTENSITY
+                },
+            })
+        });
+
+        // a scene given from outside takes the place of everything else, but
+        // for the marks when it asks for them
         if let Some((given, age)) = scene::current() {
             let turn = (age_of_world() / SWEEP_S) as usize;
-            let (boats, blocking) = given
+            let (mut boats, mut blocking): (Vec<_>, Vec<_>) = given
                 .boats
                 .iter()
                 .enumerate()
@@ -709,6 +727,10 @@ impl EmulatorWorld {
                     (local, b.blocks)
                 })
                 .unzip();
+            if given.marks {
+                boats.extend(marks);
+                blocking.resize(boats.len(), false);
+            }
             let local = |lat, lon| to_local(&GeoPosition::new(lat, lon));
             self.cache = Some(LocalCache {
                 land_center: None,
@@ -729,23 +751,6 @@ impl EmulatorWorld {
             let t = &echo.target;
             boat(&t.position, t.heading, t.speed, echo.radius)
         });
-        let radius = MARK_RADIUS.max(min_radius);
-        let marks = self.marks.iter().filter_map(|mark| {
-            let (x, y) = to_local(&mark.position);
-            (x.hypot(y) <= reach + radius).then_some(LocalBoat {
-                x,
-                y,
-                vx: 0.0,
-                vy: 0.0,
-                radius,
-                intensity: if mark.strong {
-                    STRONG_MARK_INTENSITY
-                } else {
-                    WEAK_MARK_INTENSITY
-                },
-            })
-        });
-
         self.cache = Some(if self.test_scenario {
             let circling = &self.circling_target;
             LocalCache {

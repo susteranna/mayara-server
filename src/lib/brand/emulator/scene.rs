@@ -9,8 +9,11 @@
 //!  "land": [{"outline": [[lat, lon]], "strength": 14}],
 //!  "rain": [[lat, lon, course_deg, speed_ms, radius_m]],
 //!  "birds": [[lat, lon, radius_m]],
-//!  "sea": 0.6, "interference": false, "lobes": false}
+//!  "sea": 0.6, "interference": false, "lobes": false, "marks": false}
 //! ```
+//!
+//! With `"marks": true` the emulator's own navigation marks stay beside the
+//! scene's boats, for a sender that knows the boats but not the chart.
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
@@ -59,6 +62,8 @@ pub(super) struct Scene {
     pub(super) interference: bool,
     /// Big targets throw side lobes even with suppression on auto
     pub(super) lobes: bool,
+    /// Keep the emulator's own navigation marks
+    pub(super) marks: bool,
 }
 
 fn numbers<const N: usize>(value: &Value) -> Option<[f64; N]> {
@@ -112,6 +117,7 @@ fn parse(value: &Value) -> Option<Scene> {
         sea: value["sea"].as_f64(),
         interference: value["interference"].as_bool().unwrap_or(false),
         lobes: value["lobes"].as_bool().unwrap_or(false),
+        marks: value["marks"].as_bool().unwrap_or(false),
     })
 }
 
@@ -249,6 +255,9 @@ mod tests {
         // the course comes in degrees
         assert!((scene.boats[0].course - std::f64::consts::FRAC_PI_2).abs() < 1e-9);
         assert_eq!((scene.land[0].1, scene.sea), (12, Some(0.6)));
+        // the marks stay only when the scene asks for them
+        assert!(!scene.marks);
+        assert!(parse(&json!({"marks": true})).unwrap().marks);
         assert!(parse(&Value::Null).is_none());
     }
 
