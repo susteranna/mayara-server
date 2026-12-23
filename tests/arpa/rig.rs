@@ -110,6 +110,7 @@ fn test_args(pcap: &Path, voyage: &Voyage, own: &[NavFix]) -> Cli {
         emulator_model: Vec::new(),
         emulator_land: None,
         emulator_marks: None,
+        emulator_one_model: false,
         merge_targets: false,
         no_websocket_compression: false,
         mdns_hostname: None,
