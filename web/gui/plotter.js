@@ -836,7 +836,7 @@ function scenarioMenu(it) {
     // with a bench there is no water without an owner: the first row is the way back to the anchor watch's test
     if (i === 0 && scenes.holder) {
       const back = scenes.holder === "radar";
-      const row = item(back ? "Back to anchor-watch test" : "Anchor-watch test", back ? "from its start; arm the watch again" : "running", () => back && askScenes({ back: true }), { className: back ? "" : "chosen" });
+      const row = item(back ? "Back to anchor-watch test" : "Anchor-watch test", back ? "from its start; arm the watch again" : "running", () => back && askScenes({ own: 0, on: [], back: true }), { className: back ? "" : "chosen" });
       items.push(row);
       return;
     }
