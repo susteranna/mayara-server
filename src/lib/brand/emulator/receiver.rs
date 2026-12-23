@@ -47,6 +47,8 @@ const SEA_CLUTTER_RANGE: f64 = 500.0;
 /// How much full sea control takes off close in; as clutter, it fades
 /// with range, so far targets keep their strength
 const SEA_CONTROL_AT_BOAT: f64 = 24.0;
+/// Room for rounding under the speckle below which clutter cannot be seen
+const QUIET_MARGIN: f64 = 1e-9;
 /// What sea control auto settles on: enough to clear most of the clutter
 const AUTO_SEA: f64 = 45.0;
 /// Sea control auto by sea state: calm, moderate, rough (not measured)
@@ -96,6 +98,36 @@ impl Default for Receiver {
             world_sea: None,
         }
     }
+}
+
+/// What the sea asks of one pixel. It depends on the distance and the sea state
+/// only, so it is worked out once for a picture range and not for every spoke.
+#[derive(Clone, Copy)]
+struct Reach {
+    /// How much of the clutter at the boat is left this far out
+    close_in: f64,
+    /// Below this speckle an empty pixel's clutter stays under [`DETECTION`]
+    quiet_below: f64,
+}
+
+impl Reach {
+    fn new(sea_state: f64, distance: f64) -> Self {
+        let close_in = (-distance / SEA_CLUTTER_RANGE).exp();
+        let mean = sea_state * SEA_CLUTTER_AT_BOAT * close_in;
+        Reach {
+            close_in,
+            // just under the exact limit, so rounding cannot hide a pixel
+            quiet_below: 1.0 - (-DETECTION / mean).exp() - QUIET_MARGIN,
+        }
+    }
+}
+
+/// [`Reach`] for every pixel of a spoke, kept until the range or the sea changes
+#[derive(Default)]
+pub(crate) struct SeaTable {
+    meters_per_pixel: f64,
+    sea_state: f64,
+    pixels: Vec<Reach>,
 }
 
 impl Receiver {
@@ -197,8 +229,35 @@ impl Receiver {
             * NOISE_SHARE_AT_FULL_GAIN
     }
 
+    /// The sea state the picture is drawn with: a scene's, else the emulator's own
+    fn sea_state_shown(&self) -> f64 {
+        match self.world_sea {
+            Some(sea) => sea,
+            None if self.clean_auto && self.sea_auto => 0.0,
+            None => self.sea_state,
+        }
+    }
+
+    /// Bring `table` up to this range and sea
+    pub(crate) fn fill_sea_table(&self, table: &mut SeaTable, meters_per_pixel: f64, len: usize) {
+        let sea_state = self.sea_state_shown();
+        if table.pixels.len() == len
+            && table.meters_per_pixel == meters_per_pixel
+            && table.sea_state == sea_state
+        {
+            return;
+        }
+        table.meters_per_pixel = meters_per_pixel;
+        table.sea_state = sea_state;
+        table.pixels.clear();
+        table
+            .pixels
+            .extend((0..len).map(|pixel| Reach::new(sea_state, pixel as f64 * meters_per_pixel)));
+    }
+
     /// The echo shown at pixel `pixel` of spoke `spoke`, `distance` meters
     /// out, in rotation `rotation`, for what came back there.
+    #[cfg(test)]
     pub(crate) fn pixel(
         &self,
         echo: Echo,
@@ -207,18 +266,37 @@ impl Receiver {
         pixel: usize,
         rotation: u32,
     ) -> Echo {
-        let close_in = (-distance / SEA_CLUTTER_RANGE).exp();
+        let reach = Reach::new(self.sea_state_shown(), distance);
+        self.shown(echo, reach, spoke, pixel, rotation)
+    }
+
+    /// As [`Self::pixel`], with the distance's share taken from a table that
+    /// [`Self::fill_sea_table`] filled for this receiver
+    pub(crate) fn pixel_from(
+        &self,
+        table: &SeaTable,
+        echo: Echo,
+        spoke: u16,
+        pixel: usize,
+        rotation: u32,
+    ) -> Echo {
+        self.shown(echo, table.pixels[pixel], spoke, pixel, rotation)
+    }
+
+    fn shown(&self, echo: Echo, reach: Reach, spoke: u16, pixel: usize, rotation: u32) -> Echo {
+        let close_in = reach.close_in;
         let speckle = |seed: u64| lattice(spoke as i64, pixel as i64, seed ^ rotation as u64);
 
         // Sea clutter flickers from sweep to sweep: an exponential speckle
         // around its mean, as the waves move
-        let sea_state = match self.world_sea {
-            Some(sea) => sea,
-            None if self.clean_auto && self.sea_auto => 0.0,
-            None => self.sea_state,
+        let roll = speckle(CLUTTER_SEED);
+        // Most pixels are open water where the clutter cannot be seen: no
+        // need to work out how strong it is there
+        let clutter = if echo.intensity == 0 && roll < reach.quiet_below {
+            0.0
+        } else {
+            self.sea_state_shown() * SEA_CLUTTER_AT_BOAT * close_in * -(1.0 - roll).ln()
         };
-        let clutter =
-            sea_state * SEA_CLUTTER_AT_BOAT * close_in * -(1.0 - speckle(CLUTTER_SEED)).ln();
         let (mut strength, mut closing_speed) = if clutter > echo.intensity as f64 {
             (clutter, 0.0)
         } else {
@@ -594,5 +672,29 @@ mod tests {
             ..Receiver::calm()
         };
         assert_eq!(auto.pixel(echo(9), 3000.0, 0, 300, 0).intensity, 9);
+    }
+
+    /// A spoke drawn from the table is the spoke drawn pixel by pixel, also
+    /// after the sea or the range changed under the same table
+    #[test]
+    fn a_table_draws_what_each_pixel_alone_would() {
+        let mut table = SeaTable::default();
+        let mut receiver = Receiver::default();
+        for (sea_state, step) in [(0.35, 2.0), (0.0, 2.0), (2.0, 2.0), (2.0, 20.0)] {
+            receiver.world_sea = Some(sea_state);
+            receiver.fill_sea_table(&mut table, step, PIXELS);
+            for spoke in 0..SPOKES {
+                for pixel in 0..PIXELS {
+                    for intensity in [0, 1, 14] {
+                        let alone =
+                            receiver.pixel(echo(intensity), pixel as f64 * step, spoke, pixel, 3);
+                        assert_eq!(
+                            receiver.pixel_from(&table, echo(intensity), spoke, pixel, 3),
+                            alone
+                        );
+                    }
+                }
+            }
+        }
     }
 }

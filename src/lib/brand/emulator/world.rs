@@ -902,7 +902,12 @@ impl EmulatorWorld {
 
         // Check targets - they appear as point targets with some spread
         for boat in boats {
-            let off = (distance - boat.along).hypot(boat.across);
+            let ahead = distance - boat.along;
+            // further off than the radius one way is further off: no need for the root
+            if ahead.abs() >= boat.radius || boat.across.abs() >= boat.radius {
+                continue;
+            }
+            let off = ahead.hypot(boat.across);
             if off < boat.radius {
                 let edge = boat.intensity.saturating_sub(ECHO_EDGE_DROP) as f64;
                 let intensity = boat.intensity as f64 - (off / boat.radius) * ECHO_FALLOFF;
