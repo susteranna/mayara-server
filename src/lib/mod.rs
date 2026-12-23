@@ -23,7 +23,8 @@ pub mod course;
 pub mod locator;
 pub mod navdata;
 pub mod network;
-#[cfg(feature = "pcap-replay")]
+// NND recordings are Furuno's, and decoding them needs its code
+#[cfg(all(feature = "pcap-replay", feature = "furuno"))]
 pub(crate) mod nnd;
 #[cfg(feature = "pcap-replay")]
 pub mod pcap;

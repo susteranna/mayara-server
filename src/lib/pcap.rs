@@ -122,6 +122,7 @@ pub fn parse_file_anchored(path: &Path) -> io::Result<(Vec<PcapPacket>, Duration
         .take(PCAP_HEADER_LEN as u64)
         .read_to_end(&mut head)?;
 
+    #[cfg(feature = "furuno")]
     if crate::nnd::is_nnd(&head) {
         file.read_to_end(&mut head)?;
         return Ok((crate::nnd::parse_bytes(&head, path)?, Duration::ZERO));
