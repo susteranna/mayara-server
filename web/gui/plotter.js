@@ -800,7 +800,7 @@ function layerRows() {
 }
 
 function scenarioMenu(it) {
-  if (!scenes) return [...layerRows(), absent("Scenarios", "start the simulator with its desktop icon")];
+  if (!scenes) return [...layerRows(), absent("Scenarios", "start the Radar simulator with its desktop icon")];
   const { own, list } = scenes;
   // radar scenarios only: the anchor watch's own are not offered, and are not kept running
   const radar = list.filter((s) => s.group !== "Anchor watch");
