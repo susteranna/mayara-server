@@ -107,6 +107,12 @@ main { position: relative; flex: 1; display: flex; min-height: 0; }
 .window .head button { width: 56px; height: 48px; font-size: 30px; background: none; }
 .window p, .window label { display: block; padding: 12px 16px 0; }
 .window select { display: block; width: calc(100% - 32px); height: 48px; margin: 6px 16px 0; font: inherit; color: #fff; background: #000; border: 1px solid #666; }
+.window label.check { display: flex; justify-content: space-between; align-items: center; min-height: 44px; }
+.window label.check input { width: 26px; height: 26px; accent-color: #8ab000; }
+.window .entry { margin: 8px 16px; padding: 8px 12px; border: 1px solid #8ab000; font-size: 36px; text-align: right; white-space: pre; }
+.window .entry mark { background: #fff; color: #000; }
+.window .pad { display: grid; grid-template-columns: repeat(3, 1fr); gap: 2px; padding: 0 16px; }
+.window .pad button { height: 56px; font-size: 24px; }
 .window .keys { display: flex; margin-top: 16px; }
 .window .keys button { flex: 1; height: 56px; border-right: 1px solid #222; }
 

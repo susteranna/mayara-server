@@ -23,6 +23,11 @@ const LOST_STEPS = [10 * 60, 10, 30, 60, 3 * 60];
 // distances under this are shown in metres, above it in nautical miles
 const SHORT = NM / 10;
 const BEARINGS = ["auto", "T", "M", "R"];
+// Settings > Vessels > Extension lines > Length, the choices of a Zeus3: a distance, or the way made in a time
+const LENGTHS = ["1 nm", "10 nm", "100 nm", "1 min", "2 min", "10 min", "30 min", "60 min", "120 min", "Infinite"];
+const EXTENSION_TICKS = ["ownCog", "ownHeading", "otherCog"];
+// Settings > Vessels > History length, as on a Zeus3: the way a vessel has come, in seconds back
+const HISTORY = { off: 0, "30 secs": 30, "1 min": 60, "3 min": 180, "6 min": 360, "15 min": 900, "30 min": 1800 };
 const HIDE_STEPS = [1, 0, 0.5, 2, 3, 5];
 const MARKER_COLOURS = ["#1bc4c4", "#3a6fe0"];
 // what a marker starts at when it is first put on, as on a Zeus3: VRM, and EBL in degrees magnetic
@@ -44,9 +49,21 @@ const layer = {
   lost: LOST_STEPS[0],
   // the radar data window (a Zeus3 calls it "Show data bar") and the safe ring, a disc of the CPA limit while transmitting
   dataBar: true,
-  safeRing: true,
+  safeRing: false,
   // how bearings are shown: "auto" (°T/°M: magnetic when the variation is known), "T", "M" or "R" (from the bow)
   bearings: "auto",
+  // the extension lines, starting as on the desk Zeus3 (2026-12-23)
+  ownCog: true,
+  ownHeading: false,
+  ownLength: "10 min",
+  otherCog: true,
+  otherLength: "10 min",
+  history: "3 min",
+  // our own MMSI, typed in this browser: her AIS report is not a target ("" is none)
+  mmsi: "",
+  // "Absolute" or "Relative" (to our own movement), and which way an AIS symbol points: "COG" or "Heading"
+  motion: "Absolute",
+  orientation: "COG",
   markers: [{ on: false, range: 0, bearing: 0 }, { on: false, range: 0, bearing: 0 }],
   // which marker the pointer is moving, or -1
   adjusting: -1,
@@ -77,6 +94,12 @@ function load() {
     }
     for (const name of ["dataBar", "safeRing"]) if (typeof saved[name] === "boolean") layer[name] = saved[name];
     if (BEARINGS.includes(saved.bearings)) layer.bearings = saved.bearings;
+    for (const name of EXTENSION_TICKS) if (typeof saved[name] === "boolean") layer[name] = saved[name];
+    for (const name of ["ownLength", "otherLength"]) if (LENGTHS.includes(saved[name])) layer[name] = saved[name];
+    if (Object.hasOwn(HISTORY, saved.history)) layer.history = saved.history;
+    if (/^\d{9}$/.test(saved.mmsi)) layer.mmsi = saved.mmsi;
+    if (["Absolute", "Relative"].includes(saved.motion)) layer.motion = saved.motion;
+    if (["COG", "Heading"].includes(saved.orientation)) layer.orientation = saved.orientation;
   } catch (error) {
     // not remembered: the layer starts off, hiding vessels under 1 kn
   }
@@ -84,8 +107,9 @@ function load() {
 
 function save() {
   try {
-    const { on, hideSlow, cpa, tcpa, range, lost, dataBar, safeRing, bearings } = layer;
-    localStorage.setItem(STORE, JSON.stringify({ on, hideSlow, cpa, tcpa, range, lost, dataBar, safeRing, bearings }));
+    const { on, hideSlow, cpa, tcpa, range, lost, dataBar, safeRing, bearings, ownCog, ownHeading, ownLength, otherCog, otherLength, history, mmsi, motion, orientation } = layer;
+    const kept = { on, hideSlow, cpa, tcpa, range, lost, dataBar, safeRing, bearings, ownCog, ownHeading, ownLength, otherCog, otherLength, history, mmsi, motion, orientation };
+    localStorage.setItem(STORE, JSON.stringify(kept));
   } catch (error) {
     // storage may be absent or refuse
   }
@@ -114,12 +138,32 @@ function handle(update, who) {
       else if (path === "navigation.courseRhumbline.nextPoint.bearingMagnetic") own.waypoint = degrees(value);
     } else if (path === "") {
       if (typeof value.name === "string") boat.name = value.name;
-    } else if (path === "navigation.position") [boat.lat, boat.lon] = [value.latitude, value.longitude];
+    } else if (path === "navigation.position") {
+      [boat.lat, boat.lon] = [value.latitude, value.longitude];
+      remember(boat);
+    }
     else if (path === "navigation.courseOverGroundTrue") boat.cog = degrees(value);
     else if (path === "navigation.speedOverGround") boat.sog = value;
     else if (path === "navigation.headingTrue") boat.heading = degrees(value);
   }
   if (boat) vessels.set(who, boat);
+}
+
+/* Where a vessel has been since this page was opened, kept as long as the longest History length asks */
+function remember(boat) {
+  if (boat.lat === null || boat.lat === undefined) return;
+  const now = Date.now();
+  boat.trail = (boat.trail || []).filter(([at]) => now - at <= HISTORY["30 min"] * 1000);
+  boat.trail.push([now, boat.lat, boat.lon]);
+}
+
+/* A vessel's speed and course as they are shown: over the ground, or seen from our own moving boat */
+function shownMotion(boat) {
+  if (layer.motion !== "Relative" || boat.sog === null || boat.cog === null || own.sog === null) return { sog: boat.sog, cog: boat.cog };
+  const course = radians(own.cog ?? 0);
+  const east = boat.sog * Math.sin(radians(boat.cog)) - own.sog * Math.sin(course);
+  const north = boat.sog * Math.cos(radians(boat.cog)) - own.sog * Math.cos(course);
+  return { sog: Math.hypot(east, north), cog: wrap360(degrees(Math.atan2(east, north))) };
 }
 
 /* The AIS layer switch of the Scenario menu: off, no vessel is drawn or listed; the radar's echoes are not this layer's */
@@ -251,6 +295,7 @@ function listed() {
   const now = Date.now();
   const out = [];
   for (const [id, boat] of vessels) {
+    if (id === layer.mmsi) continue;
     if (now - boat.seen > STALE) {
       vessels.delete(id);
       continue;
@@ -286,6 +331,56 @@ function hull(c, px, py, nose) {
   c.closePath();
 }
 
+/* How long an extension line is, in metres, for a vessel making `sog` metres a second */
+function extension(chosen, sog) {
+  if (chosen === "Infinite") return 1000 * NM;
+  const [figure, unitName] = chosen.split(" ");
+  return unitName === "nm" ? Number(figure) * NM : (sog ?? 0) * Number(figure) * 60;
+}
+
+/* Our own lines: the course over the ground dashed, the heading solid. The radar's heading line is not one of these */
+function drawOwnLines(c, pane, x, y, perMetre) {
+  const line = (bearing, dash) => {
+    const metres = extension(layer.ownLength, own.sog);
+    if (bearing === null || metres <= 0) return;
+    const at = rad(pane, bearing);
+    c.setLineDash(dash);
+    c.beginPath();
+    c.moveTo(x, y);
+    c.lineTo(x + metres * perMetre * Math.sin(at), y - metres * perMetre * Math.cos(at));
+    c.stroke();
+  };
+  c.save();
+  c.strokeStyle = "#fff";
+  c.lineWidth = 1.5;
+  // lying still there is no course to speak of
+  if (layer.ownCog && own.sog > 0.05) line(own.cog, [6, 4]);
+  if (layer.ownHeading) line(own.heading, []);
+  c.restore();
+}
+
+/* The blue line behind a vessel: where she was, up to the History length ago */
+function drawHistory(c, pane, x, y, perMetre, boat) {
+  const seconds = HISTORY[layer.history];
+  if (!seconds || !boat.trail || own.lat === null) return;
+  const since = Date.now() - seconds * 1000;
+  const points = boat.trail.filter(([at]) => at >= since);
+  if (points.length < 2) return;
+  c.save();
+  c.strokeStyle = "#6f86d6";
+  c.lineWidth = 2.5;
+  c.beginPath();
+  for (const [i, [, lat, lon]] of points.entries()) {
+    const sees = relative({ lat, lon, sog: null, cog: null });
+    const at = rad(pane, sees.bearing);
+    const to = [x + sees.range * perMetre * Math.sin(at), y - sees.range * perMetre * Math.cos(at)];
+    if (i) c.lineTo(...to);
+    else c.moveTo(...to);
+  }
+  c.stroke();
+  c.restore();
+}
+
 function drawVessels(c, pane, x, y, perMetre) {
   const stale = Date.now();
   c.save();
@@ -295,6 +390,7 @@ function drawVessels(c, pane, x, y, perMetre) {
   for (const { boat, range, bearing, danger } of listed()) {
     const at = rad(pane, bearing);
     const [px, py] = [x + range * perMetre * Math.sin(at), y - range * perMetre * Math.cos(at)];
+    drawHistory(c, pane, x, y, perMetre, boat);
     const colour = danger ? "#ffd800" : "#ffffff";
     c.strokeStyle = c.fillStyle = colour;
     c.globalAlpha = stale - boat.seen > 60 * 1000 ? 0.5 : 1;
@@ -305,9 +401,10 @@ function drawVessels(c, pane, x, y, perMetre) {
       c.fill();
       c.globalAlpha = stale - boat.seen > 60 * 1000 ? 0.5 : 1;
     }
-    if (boat.sog !== null && boat.cog !== null) {
-      const course = rad(pane, boat.cog);
-      const ahead = boat.sog * 120 * perMetre;
+    const motion = shownMotion(boat);
+    if (layer.otherCog && motion.cog !== null && motion.sog > 0.05) {
+      const course = rad(pane, motion.cog);
+      const ahead = extension(layer.otherLength, motion.sog) * perMetre;
       c.lineWidth = 1.5;
       c.setLineDash([6, 4]);
       c.beginPath();
@@ -318,14 +415,17 @@ function drawVessels(c, pane, x, y, perMetre) {
       c.lineWidth = 2;
     }
     // without a heading the symbol points the way she goes, or north
-    hull(c, px, py, rad(pane, boat.heading ?? boat.cog ?? 0));
+    hull(c, px, py, rad(pane, (layer.orientation === "COG" ? (boat.cog ?? boat.heading) : (boat.heading ?? boat.cog)) ?? 0));
     c.stroke();
     if (layer.selected === boat.id) {
       c.strokeStyle = "#fff";
       c.strokeRect(px - 22, py - 22, 44, 44);
     }
-    c.fillStyle = colour;
-    c.fillText(boat.name || boat.id, px + 14, py - 8);
+    // a Zeus3 writes no name or number beside a target; the made-up boats of a training scenario keep theirs
+    if (boat.id.startsWith("9999") || /^sim\b/i.test(boat.name || "")) {
+      c.fillStyle = colour;
+      c.fillText(boat.name || boat.id, px + 14, py - 8);
+    }
   }
   c.restore();
 }
@@ -385,6 +485,7 @@ function draw(c, pane, x, y, perMetre) {
   // bearings are true: without a heading there is no telling where north stands
   if (pane.heading === null) return;
   if (layer.safeRing && context.transmitting(pane)) drawSafeRing(c, x, y, perMetre);
+  drawOwnLines(c, pane, x, y, perMetre);
   drawVessels(c, pane, x, y, perMetre);
   drawMarkers(c, pane, x, y, perMetre);
   drawCursor(c, pane, x, y, perMetre);
@@ -419,8 +520,8 @@ function vesselBox({ boat, range, bearing, cpa, tcpa, danger }) {
     `<div class="ais${layer.selected === boat.id ? " selected" : ""}"><h4>AIS VESSEL</h4>` +
     `<p class="who"><span>${escape(boat.name || boat.id)}</span><span>${danger ? "danger" : "safe"}</span></p>` +
     `<div class="grid">` +
-    `${pair("SOG", boat.sog === null ? none : knots(boat.sog), boat.sog === null ? "" : "kn")}` +
-    `${pair("COG", boat.cog === null ? none : bearingText(boat.cog), boat.cog === null ? "" : ownRelative)}` +
+    `${pair("SOG", shownMotion(boat).sog === null ? none : knots(shownMotion(boat).sog), boat.sog === null ? "" : "kn")}` +
+    `${pair("COG", shownMotion(boat).cog === null ? none : bearingText(shownMotion(boat).cog), boat.cog === null ? "" : ownRelative)}` +
     `${pair("CPA", cpaFigure, cpaUnit)}` +
     `${pair("TCPA", tcpa === null ? "" : clock(tcpa))}` +
     `${pair("RNG", rangeFigure, rangeUnit)}` +
@@ -478,7 +579,7 @@ function cursorHtml() {
   if (boat) {
     details =
       `<div class="who">${escape(boat.boat.name || boat.boat.id)}</div>` +
-      `<div>SOG ${boat.boat.sog === null ? "no data" : `${knots(boat.boat.sog)} kn`}, COG ${boat.boat.cog === null ? "no data" : `${bearingText(boat.boat.cog)} ${unit()}`}</div>` +
+      `<div>SOG ${boat.boat.sog === null ? "no data" : `${knots(shownMotion(boat.boat).sog)} kn`}, COG ${boat.boat.cog === null ? "no data" : `${bearingText(shownMotion(boat.boat).cog)} ${unit()}`}</div>` +
       `<div>CPA ${boat.cpa === null ? "no data" : length(boat.cpa).join(" ")}, TCPA ${boat.tcpa === null ? "no data" : clock(boat.tcpa)}</div>`;
   }
   return `${details}${place}<div>${figure} ${unitName}, ${bearingText(layer.cursor.bearing)} ${unit()}</div><button type="button" data-clear aria-label="Clear cursor">×</button>`;
@@ -662,4 +763,4 @@ function setBearings(mode) {
 /* What the picture's drawing depends on, so that the page draws it again when it changes */
 const key = () => `${layer.on} ${layer.version}`;
 
-export { layer, STEPS, BEARINGS, apply, setBearings, flip, labelOf, start, attach, geometry, draw, setOn, toggle, adjust, key, render, unit, bearingText, length };
+export { layer, STEPS, BEARINGS, LENGTHS, HISTORY, extension, apply, setBearings, flip, labelOf, start, attach, geometry, draw, setOn, toggle, adjust, key, render, unit, bearingText, length };

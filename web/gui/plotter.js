@@ -334,7 +334,8 @@ function scale(pane, width, height, x, y, pixels, range) {
   c.lineWidth = 1.5;
   c.beginPath();
   c.moveTo(x, y);
-  const long = y - middle + radius;
+  // to the range, as a Zeus3 draws it, not on to the bearing scale
+  const long = Math.min(pixels, y - middle + radius);
   c.lineTo(x + long * Math.sin((bow * Math.PI) / 180), y - long * Math.cos((bow * Math.PI) / 180));
   c.stroke();
 }
@@ -866,7 +867,7 @@ function scenarioMenu(it) {
   return items;
 }
 
-/* What AIS says is about: a triangle where the last report put her, pointing where it says, two minutes of speed ahead */
+/* What AIS says is about: a triangle where the last report put her, pointing where it says, with her extension line */
 function drawAis(c, pane, x, y, perMetre) {
   if (!view.ais || !view.symbology || pane.heading === null || !scenes?.ais?.length) return;
   const bow = turned(pane) * 360;
@@ -882,7 +883,8 @@ function drawAis(c, pane, x, y, perMetre) {
     const at = rad(boat.bearing);
     const [px, py] = [x + boat.range * perMetre * Math.sin(at), y - boat.range * perMetre * Math.cos(at)];
     const course = rad(boat.cog);
-    const ahead = boat.sog * 120 * perMetre;
+    const { otherCog, otherLength } = plotterLayer.layer;
+    const ahead = otherCog && boat.sog > 0.05 ? plotterLayer.extension(otherLength, boat.sog) * perMetre : 0;
     c.globalAlpha = scenes.status.includes("AIS lost") && boat.age > 20 ? 0.4 : 1;
     c.setLineDash([6, 4]);
     c.beginPath();
@@ -1557,7 +1559,19 @@ const PAGES = {
     ),
   sources,
   // as on a Zeus3: Home, Settings, then the group
-  settings: () => [to("Radar", "radarSettings")],
+  settings: () => [to("Radar", "radarSettings"), to("Vessels", "vesselsSettings")],
+  // as on a Zeus3; what this page does not have is only named
+  vesselsSettings: () => [
+    item("MMSI...", plotterLayer.layer.mmsi || "none", () => mmsiDialog()),
+    item("Extension lines...", "", () => extensionDialog()),
+    item("Vessels and Tracked Targets...", "", () => vesselsDialog()),
+    to("Speed and course", "speedCourse", plotterLayer.layer.motion),
+    to("AIS icon orientation", "aisOrientation", plotterLayer.layer.orientation),
+    to("History length", "historyLength", plotterLayer.layer.history),
+  ],
+  speedCourse: () => choices("motion", ["Absolute", "Relative"]),
+  aisOrientation: () => choices("orientation", ["Heading", "COG"]),
+  historyLength: () => choices("history", Object.keys(plotterLayer.HISTORY)),
   radarSettings() {
     const shows = (text, key) => tick(text, view[key], () => (view[key] = !view[key]));
     return [
@@ -1647,6 +1661,10 @@ const MENU_TITLES = {
   home: "Home",
   settings: "Settings",
   radarSettings: "Radar",
+  vesselsSettings: "Vessels",
+  historyLength: "History length",
+  speedCourse: "Speed and course",
+  aisOrientation: "AIS icon orientation",
   view: "View",
   plotter: "Plotter",
   sidelobe: "Sidelobe suppression",
@@ -1797,6 +1815,112 @@ function vesselsDialog() {
   app.append(window_);
 }
 
+/* A short list of a Zeus3: the choice is kept at once and the list closes */
+function choices(name, texts) {
+  return texts.map((text) =>
+    item(text, "", () => (plotterLayer.apply({ [name]: text }), path.pop()), { className: plotterLayer.layer[name] === text ? "chosen" : "" }),
+  );
+}
+
+/* Settings > Vessels > MMSI..., the number pad of a Zeus3: a digit writes over the one under the cursor */
+function mmsiDialog() {
+  const window_ = make("div", "", { className: "window" });
+  let digits = plotterLayer.layer.mmsi;
+  let at = 0;
+  const shown = make("div", "", { className: "entry" });
+  const show = () => shown.replaceChildren(digits.slice(0, at), make("mark", digits[at] ?? "\u00a0"), digits.slice(at + 1));
+  const close = () => {
+    removeEventListener("keydown", typed, true);
+    window_.remove();
+  };
+  const move = (by) => {
+    at = Math.min(Math.max(at + by, 0), Math.min(digits.length, 8));
+    show();
+  };
+  const press = (digit) => {
+    digits = (digits.slice(0, at) + digit + digits.slice(at + 1)).slice(0, 9);
+    move(1);
+  };
+  const erase = () => {
+    digits = digits.slice(0, Math.max(at - 1, 0)) + digits.slice(at);
+    move(-1);
+  };
+  // nine digits, or none at all
+  const done = () => {
+    if (digits && !/^\d{9}$/.test(digits)) return void warn("An MMSI has nine digits.");
+    plotterLayer.apply({ mmsi: digits });
+    close();
+    refresh();
+  };
+  const typed = (event) => {
+    const act = { Enter: done, Escape: close, Backspace: erase, ArrowLeft: () => move(-1), ArrowRight: () => move(1) }[event.key];
+    if (/^\d$/.test(event.key)) press(event.key);
+    else if (act) act();
+    else return;
+    event.preventDefault();
+    event.stopPropagation();
+  };
+  const pad = make("div", "", { className: "pad" });
+  const key = (text, act, label) => pad.append(make("button", text, { type: "button", onclick: act, title: label || text }));
+  for (const digit of "123456789") key(digit, () => press(digit));
+  key("\u25c0", () => move(-1), "Left");
+  key("0", () => press("0"));
+  key("\u25b6", () => move(1), "Right");
+  key("Clear", () => ((digits = ""), (at = 0), show()));
+  const head = make("div", "", { className: "head" });
+  head.append(make("h2", "MMSI"), make("button", "\u00d7", { type: "button", title: "Close", onclick: close }));
+  const keys = make("div", "", { className: "keys" });
+  keys.append(make("button", "OK", { type: "button", onclick: done }), make("button", "Cancel", { type: "button", onclick: close }));
+  const box = make("div", "", { className: "box" });
+  box.append(head, make("p", "Enter this vessel's MMSI"), shown, pad, keys);
+  window_.append(box);
+  show();
+  addEventListener("keydown", typed, true);
+  app.append(window_);
+}
+
+/* Settings > Vessels > Extension lines..., with the names, the choices and Save and Cancel of a Zeus3 */
+function extensionDialog() {
+  const window_ = make("div", "", { className: "window" });
+  const close = () => window_.remove();
+  const chosen = {};
+  const body = make("div", "", { className: "scroll" });
+  const group = (text) => body.append(make("h3", text, { className: "group" }));
+  const ticked = (text, name) => {
+    const box = make("input", "", { type: "checkbox", checked: plotterLayer.layer[name] });
+    box.onchange = () => (chosen[name] = box.checked);
+    const label = make("label", text, { className: "check" });
+    label.append(box);
+    body.append(label);
+  };
+  const length = (name) => {
+    const select = make("select");
+    select.setAttribute("aria-label", "Length");
+    for (const v of plotterLayer.LENGTHS) select.append(make("option", v, { value: v }));
+    select.value = plotterLayer.layer[name];
+    select.onchange = () => (chosen[name] = select.value);
+    body.append(make("label", "Length"), select);
+  };
+  group("This vessel");
+  ticked("Course Over Ground", "ownCog");
+  ticked("Heading", "ownHeading");
+  length("ownLength");
+  group("Other vessels");
+  ticked("Course Over Ground", "otherCog");
+  length("otherLength");
+  const head = make("div", "", { className: "head" });
+  head.append(make("h2", "Extension lines"), make("button", "\u00d7", { type: "button", title: "Close", onclick: close }));
+  const keys = make("div", "", { className: "keys" });
+  keys.append(
+    make("button", "Save", { type: "button", onclick: () => (plotterLayer.apply(chosen), close(), refresh()) }),
+    make("button", "Cancel", { type: "button", onclick: close }),
+  );
+  const box = make("div", "", { className: "box" });
+  box.append(head, body, keys);
+  window_.append(box);
+  app.append(window_);
+}
+
 /* The radar's settings and guard zones as the layer's data window shows them */
 function facts(it) {
   const zone = (id) => {
@@ -1912,6 +2036,7 @@ async function start() {
   }
   // ?dialog=vessels opens the Vessels and Tracked Targets dialog, for the checks
   if (asked.get("dialog") === "vessels") vesselsDialog();
+  if (asked.get("dialog") === "extension") extensionDialog();
   if (asked.has("menu")) {
     path = asked.get("menu").split(",").filter(Boolean);
     $("menu").hidden = false;
