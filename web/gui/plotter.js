@@ -742,6 +742,20 @@ const OWN_BOATS = ["No scenario", "Moored in harbour", "At anchor", "Under way a
 let scenes = null;
 let scenesShown = "";
 let restarted = "";
+// a choice that would stop a running anchor-watch test, until it is confirmed or dropped
+let toConfirm = null;
+
+/* The boat simulator's bench holds one world, owned by the anchor watch's test or by a radar scenario: it says who
+   (`holder`), whether a test is running (`testRunning`) and whether it still waits for the watch (`waiting`).
+   `serve-radar` has no test and says none of these. */
+function chooseScene(choice) {
+  if (scenes?.testRunning) {
+    toConfirm = choice;
+    refresh();
+  } else {
+    return askScenes(choice);
+  }
+}
 
 async function askScenes(choice) {
   try {
@@ -749,13 +763,19 @@ async function askScenes(choice) {
     const options = choice ? { method: "POST", headers: { "Content-Type": "text/plain" }, body: JSON.stringify(choice) } : {};
     const answer = await fetch(SCENARIOS, options);
     scenes = answer.ok ? await answer.json() : null;
+    // the bench saw a test running that this page did not know of yet
+    if (choice && scenes?.confirmNeeded) {
+      toConfirm = choice;
+      refresh();
+      return;
+    }
     // a choice made here, or (below) on another screen: the vessels of the old one go
     if (choice) plotterLayer.forget(choice.own !== 0);
   } catch (error) {
     scenes = null;
   }
   // the menu is built again on a change of the choice only: a button replaced under the finger loses the tap
-  const shown = scenes ? `${scenes.own} ${scenes.on}` : "none";
+  const shown = scenes ? `${scenes.own} ${scenes.on} ${scenes.holder} ${Boolean(scenes.waiting)}` : "none";
   if (shown !== scenesShown) {
     if (scenesShown && !choice) plotterLayer.forget(scenes?.own !== 0);
     scenesShown = shown;
@@ -787,22 +807,46 @@ function scenarioMenu(it) {
   const on = scenes.on.filter((n) => radar.some((s) => s.n === n));
   const head = (text) => make("h3", text, { className: "group" });
   // empty water needs a scenario boat of our own: without one the harbour's boats are there
-  const clear = item("Clear scenarios", "empty water", () => askScenes({ own: own || 1, on: [] }));
+  const clear = item("Clear scenarios", "empty water", () => chooseScene({ own: own || 1, on: [] }));
   const restart = item("Restart scenario", restarted, async () => {
-    await askScenes({ own, on });
+    await chooseScene({ own, on });
     restarted = `from the start at ${new Date().toLocaleTimeString("en-GB")}`;
     refresh();
   });
   restart.disabled = !own;
-  const items = [...layerRows(), clear, restart, head("Our own boat")];
-  OWN_BOATS.forEach((name, i) =>
-    items.push(item(name, i ? "" : "the harbour's own boats", () => askScenes({ own: i, on }), { className: own === i ? "chosen" : "" })),
-  );
+  if (toConfirm) {
+    const answer = (stop) => async () => {
+      const choice = toConfirm;
+      toConfirm = null;
+      if (stop) await askScenes({ ...choice, stopTest: true });
+      refresh();
+    };
+    return [
+      head("An anchor-watch test is running"),
+      make("p", "Stop it? Its result so far is lost.", { className: "ask" }),
+      item("Stop the test", "the radar scenario takes over", answer(true)),
+      item("Keep it", "nothing changes", answer(false)),
+    ];
+  }
+  const holder = [];
+  if (scenes.holder) holder.push(head(scenes.holder === "radar" ? "Radar scenario" : "Anchor-watch test"));
+  if (scenes.waiting) holder.push(absent("Waiting for anchor-watch", "it lets go within seconds"));
+  const items = [...holder, ...layerRows(), clear, restart, head("Our own boat")];
+  OWN_BOATS.forEach((name, i) => {
+    // with a bench there is no water without an owner: the first row is the way back to the anchor watch's test
+    if (i === 0 && scenes.holder) {
+      const back = scenes.holder === "radar";
+      const row = item(back ? "Back to anchor-watch test" : "Anchor-watch test", back ? "from its start; arm the watch again" : "running", () => back && askScenes({ back: true }), { className: back ? "" : "chosen" });
+      items.push(row);
+      return;
+    }
+    items.push(item(name, i ? "" : "the harbour's own boats", () => chooseScene({ own: i, on }), { className: own === i ? "chosen" : "" }));
+  });
   let group = "";
   for (const s of radar) {
     if (s.group !== group) items.push(head((group = s.group)));
     const ticked = on.includes(s.n);
-    const toggle = () => askScenes({ own: own || s.needs || 1, on: ticked ? on.filter((n) => n !== s.n) : [...on, s.n] });
+    const toggle = () => chooseScene({ own: own || s.needs || 1, on: ticked ? on.filter((n) => n !== s.n) : [...on, s.n] });
     const only = s.halo && !it.halo ? " (HALO only)" : "";
     // S1 is the layer itself; the three boats it came with have a row of their own
     if (s.n === 1) {

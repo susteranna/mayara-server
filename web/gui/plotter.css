@@ -74,6 +74,7 @@ main { position: relative; flex: 1; display: flex; min-height: 0; }
 :is(#menu, .quick) button.tick.on::after { background: #8ab000; border-color: #8ab000; }
 :is(#menu, .quick) button.stop { background: #b42318; }
 #menu h3.group { margin: 6px 10px 8px; font-size: 15px; font-weight: 700; color: #f08c00; }
+#menu p.ask { margin: 0 12px 10px; font-size: 15px; }
 #menu button.back { background-color: #232b31; }
 /* Raised 3D on the menu only: keys stand up and go down when pressed; the menu's name is pressed in, so it is no key */
 #menu { padding: 4px 0; }

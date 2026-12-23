@@ -61,16 +61,28 @@ async fn write(State(web): State<Web>, headers: HeaderMap, body: Bytes) -> Respo
     if body.len() > MOST {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     }
-    // the boats of another choice must not stay on the picture: the emulator's
-    // come again within a second
-    if web.args.emulator
-        && let Some(store) = mayara::navdata::get_ais_store()
-    {
-        let wanted: Option<serde_json::Value> = serde_json::from_slice(&body).ok();
-        // "No scenario" goes back to the water underneath
-        store.forget(wanted.is_none_or(|w| w["own"] != 0));
+    match tokio::time::timeout(Duration::from_secs(3), ask("POST /scenes", &body)).await {
+        Ok(Ok(json)) => {
+            // the boats of another choice must not stay on the picture: the
+            // emulator's come again within a second
+            if web.args.emulator
+                && accepted(&json)
+                && let Some(store) = mayara::navdata::get_ais_store()
+            {
+                let wanted: Option<serde_json::Value> = serde_json::from_slice(&body).ok();
+                // "No scenario" goes back to the water underneath
+                store.forget(wanted.is_none_or(|w| w["own"] != 0));
+            }
+            ([(header::CONTENT_TYPE, "application/json")], json).into_response()
+        }
+        _ => StatusCode::BAD_GATEWAY.into_response(),
     }
-    answer("POST /scenes", &body).await
+}
+
+/// The holder of the scenarios may want a choice confirmed first: then nothing
+/// has changed yet
+fn accepted(answer: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(answer).map_or(true, |a| a["confirmNeeded"] != true)
 }
 
 /// A page of another site must not change anything: a browser names the page's
@@ -113,6 +125,12 @@ async fn ask(what: &str, body: &[u8]) -> std::io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_choice_still_to_confirm_changes_nothing() {
+        assert!(accepted(r#"{"own":1,"on":[]}"#));
+        assert!(!accepted(r#"{"own":0,"on":[],"confirmNeeded":true}"#));
+    }
 
     #[test]
     fn a_reader_serves_the_scenes_only_when_asked_to() {
