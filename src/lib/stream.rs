@@ -326,6 +326,9 @@ impl SignalKDelta {
                 push("sensors.ais.fromCenter", json!(from_center));
             }
         }
+        for (path, value) in &vessel.details {
+            push(path, value.clone());
+        }
 
         SignalKDelta {
             context: Some(ais_context(&vessel.mmsi)),

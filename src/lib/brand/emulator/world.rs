@@ -1066,6 +1066,7 @@ mod tests {
             heading: None,
             cog: Some(0.0),
             sog: Some(5.0),
+            details: Default::default(),
         }
     }
 

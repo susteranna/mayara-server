@@ -1009,7 +1009,19 @@ const SUBSCRIBE_ALL: &str = concat!(
     "{\"path\":\"design.length\"},",
     "{\"path\":\"design.beam\"},",
     "{\"path\":\"sensors.ais.fromBow\"},",
-    "{\"path\":\"sensors.ais.fromCenter\"}",
+    "{\"path\":\"sensors.ais.fromCenter\"},",
+    "{\"path\":\"communication.callsignVhf\"},",
+    "{\"path\":\"registrations.imo\"},",
+    "{\"path\":\"navigation.rateOfTurn\"},",
+    "{\"path\":\"navigation.state\"},",
+    "{\"path\":\"navigation.destination.commonName\"},",
+    "{\"path\":\"navigation.destination.eta\"},",
+    "{\"path\":\"design.draft\"},",
+    "{\"path\":\"design.aisShipType\"},",
+    "{\"path\":\"sensors.ais.class\"},",
+    "{\"path\":\"sensors.ais.accuracy\"},",
+    "{\"path\":\"sensors.ais.raim\"},",
+    "{\"path\":\"sensors.ais.dte\"}",
     "]}\r\n"
 );
 
@@ -1029,7 +1041,19 @@ const SUBSCRIBE_VESSELS: &str = concat!(
     "{\"path\":\"design.length\"},",
     "{\"path\":\"design.beam\"},",
     "{\"path\":\"sensors.ais.fromBow\"},",
-    "{\"path\":\"sensors.ais.fromCenter\"}",
+    "{\"path\":\"sensors.ais.fromCenter\"},",
+    "{\"path\":\"communication.callsignVhf\"},",
+    "{\"path\":\"registrations.imo\"},",
+    "{\"path\":\"navigation.rateOfTurn\"},",
+    "{\"path\":\"navigation.state\"},",
+    "{\"path\":\"navigation.destination.commonName\"},",
+    "{\"path\":\"navigation.destination.eta\"},",
+    "{\"path\":\"design.draft\"},",
+    "{\"path\":\"design.aisShipType\"},",
+    "{\"path\":\"sensors.ais.class\"},",
+    "{\"path\":\"sensors.ais.accuracy\"},",
+    "{\"path\":\"sensors.ais.raim\"},",
+    "{\"path\":\"sensors.ais.dte\"}",
     "]}\r\n"
 );
 

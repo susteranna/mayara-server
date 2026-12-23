@@ -1696,6 +1696,22 @@ function menu() {
   if (page !== "adjust") it.draft = null;
   if (page !== "markerAdjust") plotterLayer.adjust(-1);
   const items = PAGES[page](it, id).filter(Boolean);
+  // with a cursor on the picture the menu begins with what a Zeus3 offers for it
+  if (!path.length && plotterLayer.layer.on && plotterLayer.layer.cursor) {
+    items.unshift(
+      ...[
+        item("Clear cursor", "", () => {
+          $("menu").hidden = true;
+          plotterLayer.clearCursor();
+        }),
+        plotterLayer.layer.selected &&
+          item("AIS details", "", () => {
+            $("menu").hidden = true;
+            plotterLayer.showDetails();
+          }, { disabled: !plotterLayer.hasVessel() }),
+      ].filter(Boolean),
+    );
+  }
   if (path.length) {
     // Settings and View are opened from the header bar, so Back from their first page closes the menu
     const leave = () => {
@@ -1824,6 +1840,65 @@ function choices(name, texts) {
   );
 }
 
+/* Threshold is a Zeus3's upright slider with + and -; a tap beside it closes it */
+function thresholdSlider(it) {
+  const window_ = make("div", "", { className: "window" });
+  window_.onclick = (event) => {
+    if (event.target === window_) window_.remove();
+  };
+  const slider = make("input", "", { type: "range", min: 0, max: 100, step: 10 });
+  slider.value = it.threshold;
+  slider.setAttribute("aria-label", "Threshold");
+  const figure = make("p", `${it.threshold}%`);
+  const to = (v) => {
+    it.threshold = Math.min(100, Math.max(0, v));
+    slider.value = it.threshold;
+    figure.textContent = `${it.threshold}%`;
+    refresh();
+  };
+  slider.oninput = () => to(Number(slider.value));
+  const box = make("div", "", { className: "upright" });
+  box.append(
+    make("h2", "Threshold"),
+    make("button", "+", { type: "button", onclick: () => to(it.threshold + 10) }),
+    slider,
+    make("button", "\u2212", { type: "button", onclick: () => to(it.threshold - 10) }),
+    figure,
+  );
+  window_.append(box);
+  app.append(window_);
+}
+
+/* A value of the data window opens its list, as on a Zeus3; the chosen one has a tick */
+const POPUPS = { interferenceRejection: "Interference rejection", targetExpansion: "Target expansion", seaState: "Sea state", threshold: "Threshold" };
+
+function valueDialog(id) {
+  if (id === "threshold") return thresholdSlider(panes[active]);
+  const it = panes[active];
+  const window_ = make("div", "", { className: "window" });
+  const close = () => window_.remove();
+  const head = make("div", "", { className: "head" });
+  head.append(make("h2", POPUPS[id]), make("button", "\u00d7", { type: "button", title: "Close", onclick: close }));
+  const body = make("div", "", { className: "scroll list" });
+  const entry = (label, chosen, act) =>
+    make("button", `${chosen ? "\u2713 " : ""}${label}`, {
+      type: "button",
+      className: chosen ? "chosen" : "",
+      onclick: () => {
+        close();
+        act();
+      },
+    });
+  const labels = names(it, id);
+  const allowed = it.definitions[id].validValues || Object.keys(labels).map(Number);
+  for (const choice of allowed.slice().sort((a, b) => a - b))
+    body.append(entry(labels[choice], value(it, id) === choice, () => set(it, id, { value: choice })));
+  const box = make("div", "", { className: "box" });
+  box.append(head, body);
+  window_.append(box);
+  app.append(window_);
+}
+
 /* Settings > Vessels > MMSI..., the number pad of a Zeus3: a digit writes over the one under the cursor */
 function mmsiDialog() {
   const window_ = make("div", "", { className: "window" });
@@ -1932,7 +2007,16 @@ function facts(it) {
     return `${to(z.range - z.depth)} - ${to(z.range)}\n${z.circle ? "± 179" : `${String(z.bearing).padStart(3, "0")} ± ${Math.round(z.width / 2)}`}`;
   };
   const word = (id) => (it.definitions[id] ? now(it, id) : "no data");
+  // which values open their list: on a Halo only Custom mode leaves the last three free, as on a Zeus3 in Harbour mode
+  const free = !it.halo || value(it, "mode") === 0;
+  const opens = (id) => Boolean(it.definitions[id]) && it.controls[id]?.allowed !== false;
   return {
+    open: {
+      interferenceRejection: opens("interferenceRejection"),
+      threshold: free,
+      targetExpansion: free && opens("targetExpansion"),
+      seaState: free && opens("seaState"),
+    },
     ir: word("interferenceRejection"),
     th: `${it.threshold}%`,
     te: word("targetExpansion"),
@@ -1948,6 +2032,7 @@ async function start() {
     pane: () => panes[active],
     panes: () => panes,
     facts,
+    setting: valueDialog,
     held: () => held,
     transmitting: (pane) => value(pane, "power") === 2,
     adjustOpen: () => !$("menu").hidden && String(path[path.length - 1]).startsWith("markerAdjust"),

@@ -5,7 +5,7 @@
 
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
@@ -46,6 +46,25 @@ impl Dimensions {
     }
 }
 
+/// What a vessel says about itself beyond where she is, for a viewer's details page: kept and passed on as it came
+const DETAIL_PATHS: &[&str] = &[
+    "communication.callsignVhf",
+    "registrations.imo",
+    "navigation.rateOfTurn",
+    "navigation.state",
+    "navigation.destination.commonName",
+    "navigation.destination.eta",
+    "design.draft",
+    "design.aisShipType",
+    "sensors.ais.class",
+    "sensors.ais.accuracy",
+    "sensors.ais.raim",
+    "sensors.ais.dte",
+];
+
+/// A position that repeats is passed on again after this long
+const REPEAT_AFTER: Duration = Duration::from_secs(5);
+
 /// AIS vessel data accumulated over time
 #[derive(Clone, Debug)]
 pub struct AisVessel {
@@ -56,7 +75,9 @@ pub struct AisVessel {
     pub heading: Option<f64>,
     pub cog: Option<f64>,
     pub sog: Option<f64>,
+    details: BTreeMap<&'static str, Value>,
     last_update: Instant,
+    position_told: Instant,
 }
 
 /// Serializable view of AisVessel (only includes dimensions when known).
@@ -81,6 +102,9 @@ pub struct AisVesselApi {
     pub cog: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sog: Option<f64>,
+    /// By Signal K path, see `DETAIL_PATHS`
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub details: BTreeMap<&'static str, Value>,
 }
 
 impl From<&AisVessel> for AisVesselApi {
@@ -97,6 +121,7 @@ impl From<&AisVessel> for AisVesselApi {
             heading: vessel.heading,
             cog: vessel.cog,
             sog: vessel.sog,
+            details: vessel.details.clone(),
         }
     }
 }
@@ -111,7 +136,9 @@ impl AisVessel {
             heading: None,
             cog: None,
             sog: None,
+            details: BTreeMap::new(),
             last_update: Instant::now(),
+            position_told: Instant::now(),
         }
     }
 
@@ -138,8 +165,13 @@ impl AisVessel {
                                         latitude: lat,
                                         longitude: lon,
                                     });
-                                    if self.position != new_pos {
+                                    // a repeat is passed on too, now and then: a viewer ages a vessel out
+                                    // by the reports, and a moored boat repeats herself
+                                    if self.position != new_pos
+                                        || self.position_told.elapsed() >= REPEAT_AFTER
+                                    {
                                         self.position = new_pos;
+                                        self.position_told = Instant::now();
                                         changed = true;
                                     }
                                 }
@@ -210,7 +242,15 @@ impl AisVessel {
                                     }
                                 }
                             }
-                            _ => {}
+                            _ => {
+                                if let Some(&known) = DETAIL_PATHS.iter().find(|p| **p == path)
+                                    && !value.is_null()
+                                    && self.details.get(known) != Some(value)
+                                {
+                                    self.details.insert(known, value.clone());
+                                    changed = true;
+                                }
+                            }
                         }
                     }
                 }
@@ -430,6 +470,18 @@ mod tests {
     /// How far past [`AIS_TIMEOUT`] a test backdates a vessel to put it
     /// unambiguously beyond the timeout.
     const TIMEOUT_MARGIN: Duration = Duration::from_secs(1);
+
+    #[test]
+    fn a_repeated_position_report_counts_again_after_a_while() {
+        let mut vessel = AisVessel::new("244000001".to_string());
+        let report = serde_json::json!([{ "values": [
+            { "path": "navigation.position", "value": { "latitude": 52.5, "longitude": 5.4 } }
+        ] }]);
+        assert!(vessel.update_from_signalk(&report));
+        assert!(!vessel.update_from_signalk(&report));
+        vessel.position_told -= REPEAT_AFTER;
+        assert!(vessel.update_from_signalk(&report));
+    }
 
     #[test]
     fn test_extract_mmsi() {

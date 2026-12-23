@@ -11,6 +11,8 @@ import { wsBase } from "./api.js";
 const NM = 1852;
 const KNOT = NM / 3600;
 const DEGREE = NM * 60; // metres to a degree of latitude
+// how long a vessel's name stays beside the cursor
+const BUBBLE = 6000;
 const STORE = "plotter.layer";
 // a vessel not heard from for this long is forgotten, whatever "hide lost" says
 const STALE = 60 * 60 * 1000;
@@ -70,10 +72,12 @@ const layer = {
   // where the cursor is, from own ship: metres and true bearing; and the vessel it is on
   cursor: null,
   selected: null,
+  selectedAt: 0,
   // counts changes that the picture must be drawn again for
   version: 0,
 };
 let context = null;
+const clearButton = document.createElement("button");
 let socket = null;
 let drawn = "";
 
@@ -140,6 +144,8 @@ function handle(update, who) {
       else if (path === "navigation.courseRhumbline.nextPoint.bearingMagnetic") own.waypoint = degrees(value);
     } else if (path === "") {
       if (typeof value.name === "string") boat.name = value.name;
+    } else if (/^(design|sensors|communication|registrations)\.|^navigation\.(rateOfTurn|state|destination)/.test(path)) {
+      boat.details = { ...boat.details, [path]: value };
     } else if (path === "navigation.position") {
       [boat.lat, boat.lon] = [value.latitude, value.longitude];
       remember(boat);
@@ -384,6 +390,22 @@ function drawHistory(c, pane, x, y, perMetre, boat) {
   c.restore();
 }
 
+/* The yellow corners a Zeus3 puts round the vessel under the cursor */
+function brackets(c, px, py) {
+  c.save();
+  c.globalAlpha = 1;
+  c.strokeStyle = "#ffd800";
+  c.lineWidth = 2;
+  c.beginPath();
+  for (const [sx, sy] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) {
+    c.moveTo(px + sx * 22, py + sy * 12);
+    c.lineTo(px + sx * 22, py + sy * 22);
+    c.lineTo(px + sx * 12, py + sy * 22);
+  }
+  c.stroke();
+  c.restore();
+}
+
 function drawVessels(c, pane, x, y, perMetre) {
   const stale = Date.now();
   c.save();
@@ -420,10 +442,7 @@ function drawVessels(c, pane, x, y, perMetre) {
     // without a heading the symbol points the way she goes, or north
     hull(c, px, py, rad(pane, (layer.orientation === "COG" ? (boat.cog ?? boat.heading) : (boat.heading ?? boat.cog)) ?? 0));
     c.stroke();
-    if (layer.selected === boat.id) {
-      c.strokeStyle = "#fff";
-      c.strokeRect(px - 22, py - 22, 44, 44);
-    }
+    if (layer.selected === boat.id) brackets(c, px, py);
     // a Zeus3 writes no name or number beside a target; the made-up boats of a training scenario keep theirs
     if (boat.id.startsWith("9999") || /^sim\b/i.test(boat.name || "")) {
       c.fillStyle = colour;
@@ -466,20 +485,55 @@ function drawMarkers(c, pane, x, y, perMetre) {
   c.restore();
 }
 
+/* A Zeus3's cursor: thin lines across the picture and an outlined cross; on a vessel her name in a bubble for a while */
 function drawCursor(c, pane, x, y, perMetre) {
   if (!layer.cursor) return;
   const a = rad(pane, layer.cursor.bearing);
   const [px, py] = [x + layer.cursor.range * perMetre * Math.sin(a), y - layer.cursor.range * perMetre * Math.cos(a)];
   c.save();
-  c.strokeStyle = "#fff";
+  c.strokeStyle = "rgba(255, 255, 255, 0.55)";
   c.lineWidth = 1;
   c.beginPath();
-  c.moveTo(px - 14, py);
-  c.lineTo(px + 14, py);
-  c.moveTo(px, py - 14);
-  c.lineTo(px, py + 14);
+  c.moveTo(0, py);
+  c.lineTo(c.canvas.width, py);
+  c.moveTo(px, 0);
+  c.lineTo(px, c.canvas.height);
   c.stroke();
+  c.strokeStyle = "#fff";
+  c.fillStyle = "#000";
+  c.beginPath();
+  for (const [i, [dx, dy]] of [[-2, -8], [2, -8], [2, -2], [8, -2], [8, 2], [2, 2], [2, 8], [-2, 8], [-2, 2], [-8, 2], [-8, -2], [-2, -2]].entries()) {
+    if (i) c.lineTo(px + dx, py + dy);
+    else c.moveTo(px + dx, py + dy);
+  }
+  c.closePath();
+  c.fill();
+  c.stroke();
+  const boat = chosen();
+  if (boat && Date.now() - layer.selectedAt < BUBBLE) bubble(c, px, py, boat.boat.name || boat.boat.id);
   c.restore();
+}
+
+function bubble(c, px, py, name) {
+  c.font = "24px sans-serif";
+  c.textAlign = "left";
+  c.textBaseline = "middle";
+  const width = c.measureText(name).width + 28;
+  const left = px + 80 + width < c.canvas.width ? px + 80 : Math.max(4, px - 80 - width);
+  const top = Math.max(4, py - 110);
+  c.fillStyle = "rgba(60, 64, 68, 0.9)";
+  c.strokeStyle = "#999";
+  c.beginPath();
+  c.moveTo(px, py);
+  c.lineTo(left + width * 0.3, top + 40);
+  c.lineTo(left + width * 0.55, top + 40);
+  c.closePath();
+  c.fill();
+  c.stroke();
+  c.fillRect(left, top, width, 40);
+  c.strokeRect(left, top, width, 40);
+  c.fillStyle = "#fff";
+  c.fillText(name, left + 14, top + 21);
 }
 
 /* Everything of the layer that goes on the picture; the page calls it where it draws its own symbols */
@@ -520,7 +574,7 @@ function vesselBox({ boat, range, bearing, cpa, tcpa, danger }) {
   const [cpaFigure, cpaUnit] = distance(cpa);
   const ownRelative = unit();
   return (
-    `<div class="ais${layer.selected === boat.id ? " selected" : ""}"><h4>AIS VESSEL</h4>` +
+    `<div class="ais${layer.selected === boat.id ? " selected" : ""}" data-boat="${escape(boat.id)}"><h4>AIS VESSEL</h4>` +
     `<p class="who"><span>${escape(boat.name || boat.id)}</span><span>${danger ? "danger" : "safe"}</span></p>` +
     `<div class="grid">` +
     `${pair("SOG", shownMotion(boat).sog === null ? none : knots(shownMotion(boat).sog), boat.sog === null ? "" : "kn")}` +
@@ -534,9 +588,12 @@ function vesselBox({ boat, range, bearing, cpa, tcpa, danger }) {
 }
 
 function windowHtml(facts) {
-  const row = (label, text) => `<span class="l">${label}</span><span class="v">${escape(text)}</span>`;
+  // two to a line, as a Zeus3: IR and Th, TE and SEA
+  const row = (label, text, id) =>
+    `<p><span class="l">${label}</span><span class="v"${facts.open[id] ? ` data-setting="${id}"` : ""}>${escape(text)}</span></p>`;
   return (
-    `<div class="radar">${row("IR", facts.ir)}${row("Th", facts.th)}${row("TE", facts.te)}${row("SEA", facts.sea)}</div>` +
+    `<div class="radar">${row("IR", facts.ir, "interferenceRejection")}${row("Th", facts.th, "threshold")}` +
+    `${row("TE", facts.te, "targetExpansion")}${row("SEA", facts.sea, "seaState")}</div>` +
     `<h4 class="bar">MARKERS</h4><div class="markers">${markerBlock(0)}${markerBlock(1)}</div>` +
     `<div class="zones">${facts.zones.map(zoneBlock).join("")}</div>` +
     listed().map(vesselBox).join("")
@@ -577,20 +634,123 @@ function cursorHtml() {
           const lon = own.lon + east / (DEGREE * Math.cos(radians(own.lat)));
           return `<div>${dms(lat, "lat")}</div><div>${dms(lon, "lon")}</div>`;
         })();
-  let details = "";
-  const boat = layer.selected && listed().find((v) => v.boat.id === layer.selected);
-  if (boat) {
-    details =
-      `<div class="who">${escape(boat.boat.name || boat.boat.id)}</div>` +
-      `<div>SOG ${boat.boat.sog === null ? "no data" : `${knots(shownMotion(boat.boat).sog)} kn`}, COG ${boat.boat.cog === null ? "no data" : `${bearingText(shownMotion(boat.boat).cog)} ${unit()}`}</div>` +
-      `<div>CPA ${boat.cpa === null ? "no data" : length(boat.cpa).join(" ")}, TCPA ${boat.tcpa === null ? "no data" : clock(boat.tcpa)}</div>`;
-  }
-  return `${details}${place}<div>${figure} ${unitName}, ${bearingText(layer.cursor.bearing)} ${unit()}</div><button type="button" data-clear aria-label="Clear cursor">×</button>`;
+  return `${place}<div>${figure} ${unitName}, ${bearingText(layer.cursor.bearing)} ${unit()}</div>`;
+}
+
+/* ---------- the vessel under the cursor ---------- */
+
+const chosen = () => (layer.selected ? listed().find((v) => v.boat.id === layer.selected) : undefined);
+export const hasVessel = () => Boolean(chosen());
+
+export function clearCursor() {
+  layer.cursor = layer.selected = null;
+  layer.version++;
+  render(true);
+}
+
+/* From her box in the side list: the cursor goes to her, as on a Zeus3 */
+function select(id) {
+  const found = listed().find((v) => v.boat.id === id);
+  if (!found) return;
+  layer.selected = id;
+  layer.selectedAt = Date.now();
+  layer.cursor = { range: found.range, bearing: found.bearing };
+  layer.version++;
+  render(true);
+}
+
+const SHIP_TYPES = {
+  30: "Fishing", 31: "Towing", 32: "Towing", 33: "Dredging", 34: "Diving", 35: "Military", 36: "Sailing", 37: "Pleasure",
+  50: "Pilot", 51: "Search and rescue", 52: "Tug", 53: "Port tender", 54: "Anti-pollution", 55: "Law enforcement", 58: "Medical",
+};
+const TENS = { 2: "Wing in ground", 4: "High speed craft", 6: "Passenger", 7: "Cargo", 8: "Tanker", 9: "Other" };
+
+/* A Zeus3's AIS Vessel Details; what the vessel has not said reads "no data" */
+function detailsHtml({ boat, range, bearing, cpa, tcpa, danger }) {
+  const said = boat.details || {};
+  const none = '<span class="none">no data</span>';
+  const rows = (list) =>
+    `<div class="box">${list.map(([label, text]) => `<p><span>${label}:</span><b>${text === undefined || text === null || text === "" ? none : escape(text)}</b></p>`).join("")}</div>`;
+  const yes = (value, on, off) => (value === undefined ? undefined : value ? on : off);
+  const figure = (value, digits) => (value === undefined || value === null ? undefined : value.toFixed(digits));
+  const type = said["design.aisShipType"]?.id;
+  const eta = said["navigation.destination.eta"];
+  const motion = shownMotion(boat);
+  const sog = boat.sog === null ? undefined : knots(boat.sog);
+  const course = boat.cog === null ? undefined : `${bearingText(boat.cog)} ${unit()}`;
+  return (
+    `<p class="name">${escape(boat.name || "no name")} (MMSI: ${escape(boat.id)})</p><div class="columns"><div>` +
+    rows([
+      ["Callsign", said["communication.callsignVhf"]],
+      ["IMO", said["registrations.imo"]],
+      ["AIS class", said["sensors.ais.class"]],
+      ["Type", SHIP_TYPES[type] ?? TENS[Math.floor(type / 10)]],
+      ["Length (m)", figure(said["design.length"]?.overall, 1)],
+      ["Beam (m)", figure(said["design.beam"], 1)],
+    ]) +
+    rows([
+      ["Bearing", `${bearingText(bearing)} ${unit()}`],
+      ["Distance", length(range).join(" ")],
+      ["CPA", cpa === null ? undefined : length(cpa).join(" ")],
+      ["TCPA", tcpa === null ? undefined : clock(tcpa)],
+      ["Relative speed (kn)", motion.sog === null ? undefined : knots(motion.sog)],
+      ["Relative course", motion.cog === null ? undefined : `${bearingText(motion.cog)} ${unit()}`],
+    ]) +
+    `</div><div>` +
+    rows([
+      ["Status", danger ? "Dangerous" : "Safe"],
+      ["NavStatus", said["navigation.state"]],
+      ["Draught (m)", figure(said["design.draft"]?.current, 1)],
+      ["Latitude", boat.lat === null ? undefined : dms(boat.lat, "lat")],
+      ["Longitude", boat.lon === null ? undefined : dms(boat.lon, "lon")],
+      ["RAIM", yes(said["sensors.ais.raim"], "In use", "Not in use")],
+      ["Accuracy", yes(said["sensors.ais.accuracy"], "High (10 m or better)", "Low (over 10 m)")],
+      ["ROT (°/s)", figure(said["navigation.rateOfTurn"] === undefined ? undefined : degrees(said["navigation.rateOfTurn"]), 1)],
+      ["SOG (kn)", sog],
+      ["COG", course],
+      ["Heading", boat.heading === null ? undefined : `${bearingText(boat.heading)} ${unit()}`],
+      ["Destination", said["navigation.destination.commonName"]],
+      ["ETA (UTC)", eta === undefined ? undefined : new Date(eta * 1000).toISOString().slice(0, 16).replace("T", " ")],
+      ["DTE", yes(said["sensors.ais.dte"], "Available", "Not available")],
+    ]) +
+    `</div></div>`
+  );
+}
+
+let details = null;
+
+export function showDetails() {
+  const found = chosen();
+  if (!found) return;
+  details?.element.remove();
+  const element = document.createElement("div");
+  element.className = "window ais-details";
+  element.innerHTML =
+    '<div class="page"><div class="head"><h2>AIS vessel details</h2><button type="button" title="Close">×</button></div>' +
+    '<div class="scroll"></div><div class="foot"><button type="button" disabled>Call</button><span>DSC function is disabled: there is no VHF</span></div></div>';
+  element.querySelector(".head button").onclick = () => {
+    element.remove();
+    details = null;
+  };
+  details = { element, id: found.boat.id, html: "" };
+  // #app is in the browser's top layer: only what is inside it shows
+  document.getElementById("app").append(element);
+  updateDetails();
+}
+
+function updateDetails() {
+  if (!details) return;
+  const found = listed().find((v) => v.boat.id === details.id);
+  // a vessel that is gone keeps her last figures, and says so
+  const html = found ? detailsHtml(found) : details.html.replace(/^(<p class="lost">.*?<\/p>)?/, '<p class="lost">No longer received: the last figures.</p>');
+  if (html !== details.html) details.element.querySelector(".scroll").innerHTML = details.html = html;
 }
 
 function render(force) {
   if (!context) return;
   document.body.classList.toggle("layer", layer.on);
+  clearButton.hidden = !layer.on || !layer.cursor;
+  updateDetails();
   document.body.classList.toggle("layer-window", layer.on && layer.dataBar);
   if (!layer.on) return;
   const pane = context.pane();
@@ -642,9 +802,10 @@ function tap(pane, event) {
     if (d < best) [near, best] = [{ boat, range, bearing }, d];
   }
   layer.selected = near ? near.boat.id : null;
+  layer.selectedAt = Date.now();
   layer.cursor = near ? { range: near.range, bearing: near.bearing } : { range: at.range, bearing: at.bearing };
   layer.version++;
-  render();
+  render(true);
 }
 
 function attach(pane) {
@@ -652,14 +813,7 @@ function attach(pane) {
   box.className = "cursor";
   box.hidden = true;
   pane.element.append(box);
-  box.addEventListener("click", (event) => {
-    event.stopPropagation();
-    if (event.target.closest("[data-clear]")) {
-      layer.cursor = layer.selected = null;
-      layer.version++;
-      render();
-    }
-  });
+  box.addEventListener("click", (event) => event.stopPropagation());
   let dragging = false;
   pane.element.addEventListener("pointerdown", (event) => {
     if (layer.adjusting >= 0 && !context.adjustOpen()) layer.adjusting = -1;
@@ -687,10 +841,20 @@ function attach(pane) {
    words), `held()` (a button is down), `adjustOpen()` (the page where a marker is moved is open), `transmitting(pane)` */
 function start(given) {
   context = given;
+  clearButton.id = "clear-cursor";
+  clearButton.type = "button";
+  clearButton.textContent = "Clear cursor";
+  clearButton.hidden = true;
+  clearButton.onclick = clearCursor;
+  document.getElementById("app").append(clearButton);
   load();
   context.window.addEventListener("click", (event) => {
     const mark = event.target.closest("[data-marker]");
     if (mark) toggle(Number(mark.dataset.marker));
+    const vessel = event.target.closest("[data-boat]");
+    if (vessel) select(vessel.dataset.boat);
+    const setting = event.target.closest("[data-setting]");
+    if (setting) context.setting(setting.dataset.setting);
   });
   setInterval(() => {
     render();

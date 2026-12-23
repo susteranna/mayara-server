@@ -16,6 +16,7 @@ use tokio::sync::broadcast;
 /// Helper to create a test AIS vessel
 fn create_test_vessel(mmsi: &str, name: &str, lat: f64, lon: f64) -> AisVesselApi {
     AisVesselApi {
+        details: Default::default(),
         mmsi: mmsi.to_string(),
         name: Some(name.to_string()),
         position: Some(Position {
