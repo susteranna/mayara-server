@@ -524,6 +524,8 @@ function frame() {
     if (!width) continue;
     const w = Math.round(width) - 6;
     const h = Math.round(height) - 6;
+    // in standby no spoke says where north is: own heading does, so that the vessels and true bearings stay
+    if (value(it, "power") !== 2 && !scenes?.noHeading) it.heading = plotterLayer.ownHeading() ?? it.heading;
     const range = value(it, "range") || 1000;
     const x = w / 2;
     const y = view.lookAhead ? h * 0.83 : h / 2 + 6;
@@ -1969,7 +1971,16 @@ async function start() {
     it.legend = capabilities.legend || {};
     all.push(it);
   }
-  if (!all.length) $("panes").textContent = "No Radar";
+  if (!all.length) {
+    $("panes").textContent = "No Radar";
+    // opened before the reader has found the radar: look again, and start over when there is one
+    const look = setInterval(async () => {
+      if ((await radarsThere().catch(() => [])).length) {
+        clearInterval(look);
+        location.reload();
+      }
+    }, 2000);
+  }
   let picked = null;
   try {
     picked = JSON.parse(sessionStorage.getItem(PICKED));

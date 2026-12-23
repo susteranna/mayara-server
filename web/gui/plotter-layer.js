@@ -18,8 +18,8 @@ const STALE = 60 * 60 * 1000;
 const CPA_STEPS = [2000, 200, 500, 1000, 3000, 5000];
 const TCPA_STEPS = [30 * 60, 5 * 60, 10 * 60, 15 * 60, 60 * 60];
 const RANGE_STEPS = [0, NM, 2 * NM, 5 * NM, 10 * NM];
-// a Zeus3 hides a lost target after 10 s; AIS reports come far less often than that, so this starts at 10 minutes
-const LOST_STEPS = [10 * 60, 10, 30, 60, 3 * 60];
+// as on a Zeus3 it starts at 10 s, which also keeps moored vessels out: they report only now and then
+const LOST_STEPS = [10, 30, 60, 3 * 60, 10 * 60];
 // distances under this are shown in metres, above it in nautical miles
 const SHORT = NM / 10;
 const BEARINGS = ["auto", "T", "M", "R"];
@@ -87,6 +87,8 @@ const escape = (text) => String(text).replace(/[&<>"]/g, (c) => ({ "&": "&amp;",
 function load() {
   try {
     const saved = JSON.parse(localStorage.getItem(STORE) || "{}");
+    // kept by a page from before 2026-12-23: its starting values for these two were not the Zeus3's
+    if (saved.v !== 2) [saved.lost, saved.safeRing] = [];
     if (typeof saved.on === "boolean") layer.on = saved.on;
     if (HIDE_STEPS.includes(saved.hideSlow)) layer.hideSlow = saved.hideSlow;
     for (const [name, steps] of [["cpa", CPA_STEPS], ["tcpa", TCPA_STEPS], ["range", RANGE_STEPS], ["lost", LOST_STEPS]]) {
@@ -108,7 +110,7 @@ function load() {
 function save() {
   try {
     const { on, hideSlow, cpa, tcpa, range, lost, dataBar, safeRing, bearings, ownCog, ownHeading, ownLength, otherCog, otherLength, history, mmsi, motion, orientation } = layer;
-    const kept = { on, hideSlow, cpa, tcpa, range, lost, dataBar, safeRing, bearings, ownCog, ownHeading, ownLength, otherCog, otherLength, history, mmsi, motion, orientation };
+    const kept = { v: 2, on, hideSlow, cpa, tcpa, range, lost, dataBar, safeRing, bearings, ownCog, ownHeading, ownLength, otherCog, otherLength, history, mmsi, motion, orientation };
     localStorage.setItem(STORE, JSON.stringify(kept));
   } catch (error) {
     // storage may be absent or refuse
@@ -229,6 +231,7 @@ function reference() {
 }
 
 const unit = () => `°${reference()}`;
+export const ownHeading = () => own.heading;
 
 function shown(trueBearing) {
   const mode = reference();
