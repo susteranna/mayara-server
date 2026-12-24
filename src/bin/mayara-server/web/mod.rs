@@ -244,7 +244,8 @@ impl Web {
         let router = Router::new()
             .route("/", get(root_redirect))
             .route("/signalk", get(endpoints))
-            .route("/quit", get(quit_handler));
+            .route("/quit", get(quit_handler))
+            .route("/gui/chart.json", get(chart_handler));
         let router = signalk::v2::routes(router);
         let router = scenes::routes(router);
         #[cfg(all(feature = "emulator", feature = "navico"))]
@@ -364,6 +365,20 @@ async fn api_fallback(uri: Uri) -> Response {
         ),
     )
         .into_response()
+}
+
+/// The file of `--chart`, for the plotter view's Chart page
+async fn chart_handler(State(web): State<Web>) -> Response {
+    let Some(path) = web.args.chart.as_deref() else {
+        return http::StatusCode::NOT_FOUND.into_response();
+    };
+    match tokio::fs::read(path).await {
+        Ok(read) => ([(header::CONTENT_TYPE, "application/json")], read).into_response(),
+        Err(e) => {
+            log::warn!("Cannot read the chart {}: {e}", path.display());
+            http::StatusCode::NOT_FOUND.into_response()
+        }
+    }
 }
 
 async fn root_redirect() -> Redirect {

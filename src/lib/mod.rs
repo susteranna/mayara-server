@@ -241,6 +241,12 @@ pub struct Cli {
     #[arg(long, requires = "emulator")]
     pub emulator_marks: Option<std::path::PathBuf>,
 
+    /// A simple chart for the plotter view's Chart page: a JSON file with a
+    /// `water` list of areas, each a list of rings of [longitude, latitude]
+    /// pairs, drawn even-odd with land as the background
+    #[arg(long)]
+    pub chart: Option<std::path::PathBuf>,
+
     /// The radar model the emulator stands in for, with that model's controls
     /// and ranges; several, separated by commas, run side by side. Without it
     /// the emulator offers a generic HALO-like radar
