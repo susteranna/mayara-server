@@ -3,7 +3,8 @@
 //!
 //! The artefacts are approximations, made so that each setting has a visible
 //! effect; they are not measured on a radar. At the starting settings of
-//! [`Processing::default`] the picture shows none of them.
+//! [`Processing::default`] the picture shows none of them. Interference shows
+//! only while a scene says there is some, whatever the rejection is set to.
 
 use super::coast_echo::lattice;
 use crate::radar::settings::{ControlId, SharedControls};
@@ -18,7 +19,8 @@ const RAIN_CUT_HALO: f64 = 6.0;
 const OFFSHORE_CUT: [u8; 2] = [9, 4];
 /// Close in: this many pixels from the boat
 const OFFSHORE_NEAR: usize = 340;
-/// Interference rejection, off and low: one spoke in so many carries dashes
+/// Interference in a scene, rejection off and low: one spoke in so many carries
+/// dashes
 const INTERFERENCE_EVERY: [u16; 2] = [64, 256];
 const INTERFERENCE_STRENGTH: u8 = 9;
 /// Local interference, from the boat's own electronics: dots close in
@@ -152,8 +154,9 @@ impl Processing {
         (self.side_lobes * 5.0).round() as u8
     }
 
-    /// Work on the echoes of spoke `spoke` in rotation `rotation`
-    pub(super) fn apply(&self, pixels: &mut [u8], spoke: u16, rotation: u32) {
+    /// Work on the echoes of spoke `spoke` in rotation `rotation`; `interfered`
+    /// while the scene has interference for the rejection to take away
+    pub(super) fn apply(&self, pixels: &mut [u8], spoke: u16, rotation: u32, interfered: bool) {
         let rain = (self.rain / 100.0 * self.rain_cut).floor() as u8;
         if rain > 0 {
             for p in pixels.iter_mut() {
@@ -187,9 +190,10 @@ impl Processing {
             }
         }
         let turned = spoke.wrapping_add((rotation as u16).wrapping_mul(13));
-        let dashed = INTERFERENCE_EVERY
-            .get(self.interference as usize)
-            .is_some_and(|every| turned % every < 2);
+        let dashed = interfered
+            && INTERFERENCE_EVERY
+                .get(self.interference as usize)
+                .is_some_and(|every| turned % every < 2);
         for (i, p) in pixels.iter_mut().enumerate() {
             let chance = |seed: u64| lattice(spoke as i64, i as i64, seed ^ rotation as u64);
             if dashed && (i / 8) % 3 == 0 {
@@ -243,7 +247,7 @@ mod tests {
 
     fn shown(p: Processing, at: u16) -> Vec<u8> {
         let mut s = spoke();
-        p.apply(&mut s, at, 0);
+        p.apply(&mut s, at, 0, true);
         s
     }
 
@@ -268,6 +272,20 @@ mod tests {
         assert_eq!(shown(Processing::default(), 0), spoke());
     }
 
+    /// A clean picture stays clean with the rejection turned down: there is no
+    /// other radar unless a scene says so
+    #[test]
+    fn without_interference_no_dashes_appear_whatever_the_rejection() {
+        for level in 0..=3 {
+            let p = with(|p| p.interference = level);
+            for at in 0..2048 {
+                let mut s = spoke();
+                p.apply(&mut s, at, 0, false);
+                assert_eq!(s, spoke(), "rejection {level}, spoke {at}");
+            }
+        }
+    }
+
     #[test]
     fn each_rejection_turned_down_lets_its_artefact_in() {
         let off = artefacts(with(|p| p.interference = 0));
@@ -279,7 +297,7 @@ mod tests {
     #[test]
     fn noise_rejection_high_drops_weak_echoes() {
         let mut s = vec![4, 5];
-        with(|p| p.noise = 2).apply(&mut s, 0, 0);
+        with(|p| p.noise = 2).apply(&mut s, 0, 0, false);
         assert_eq!(s, [0, 5]);
     }
 
@@ -300,7 +318,7 @@ mod tests {
     fn offshore_clears_weak_echoes_and_most_close_in() {
         let mut s = vec![0; 1024];
         (s[10], s[11], s[800], s[801]) = (8, 12, 3, 8);
-        with(|p| p.offshore = true).apply(&mut s, 0, 0);
+        with(|p| p.offshore = true).apply(&mut s, 0, 0, false);
         assert_eq!((s[10], s[11], s[800], s[801]), (0, 12, 0, 8));
     }
 

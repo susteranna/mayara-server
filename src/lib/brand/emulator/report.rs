@@ -1092,7 +1092,8 @@ impl Sweep<'_> {
             })
             .collect();
         if self.processing.is_some() {
-            processing.apply(&mut pixels, spoke, self.rotation);
+            let interfered = given.as_ref().is_some_and(|s| s.interference);
+            processing.apply(&mut pixels, spoke, self.rotation, interfered);
         }
         if given.is_some_and(|s| s.interference) {
             for (pixel, p) in pixels.iter_mut().enumerate() {
