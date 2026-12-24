@@ -198,8 +198,16 @@ function who(contextName) {
   return contextName.slice("vessels.".length).replace("urn:mrn:imo:mmsi:", "");
 }
 
+// the Chart page needs own ship's position, with or without the layer
+let followed = false;
+export function follow() {
+  if (followed) return;
+  followed = true;
+  connect();
+}
+
 function connect() {
-  if (socket || !layer.on) return;
+  if (socket || !(layer.on || followed)) return;
   const opened = new WebSocket(wsBase("/signalk/v1/stream?subscribe=none"));
   socket = opened;
   opened.onopen = () => {
@@ -238,6 +246,7 @@ function reference() {
 
 const unit = () => `°${reference()}`;
 export const ownHeading = () => own.heading;
+export const ownPosition = () => (own.lat === null ? null : { lat: own.lat, lon: own.lon });
 
 function shown(trueBearing) {
   const mode = reference();
@@ -288,6 +297,7 @@ function relative(boat) {
   const time = -(east * ve + north * vn) / speed;
   if (time <= 0) {
     // going away: the closest it came is behind us
+    result.past = true;
     result.cpa = result.range;
     return result;
   }
@@ -297,8 +307,9 @@ function relative(boat) {
   return result;
 }
 
-/* The vessels on show: not stale, not slower than the limit, the dangerous first, then the nearest */
-function listed() {
+/* The vessels on show, the dangerous first, then the nearest. The data window lists all of them; the picture leaves out
+   those slower than the limit, unless they are dangerous (as a Zeus3) */
+function listed(onPicture) {
   if (!aisShown) return [];
   const limit = layer.hideSlow * KNOT;
   const now = Date.now();
@@ -310,8 +321,8 @@ function listed() {
       continue;
     }
     if (now - boat.seen > layer.lost * 1000) continue;
-    if (layer.hideSlow && boat.sog !== null && boat.sog < limit) continue;
     const sees = relative(boat);
+    if (onPicture && layer.hideSlow && boat.sog !== null && boat.sog < limit && !sees?.danger) continue;
     if (sees && (!layer.range || sees.range <= layer.range)) out.push({ boat, ...sees });
   }
   return out.sort((a, b) => Number(b.danger) - Number(a.danger) || a.range - b.range);
@@ -412,7 +423,7 @@ function drawVessels(c, pane, x, y, perMetre) {
   c.lineWidth = 2;
   c.font = "14px sans-serif";
   c.textAlign = "left";
-  for (const { boat, range, bearing, danger } of listed()) {
+  for (const { boat, range, bearing, danger } of listed(true)) {
     const at = rad(pane, bearing);
     const [px, py] = [x + range * perMetre * Math.sin(at), y - range * perMetre * Math.cos(at)];
     drawHistory(c, pane, x, y, perMetre, boat);
@@ -565,7 +576,7 @@ function markerBlock(index) {
   );
 }
 
-function vesselBox({ boat, range, bearing, cpa, tcpa, danger }) {
+function vesselBox({ boat, range, bearing, cpa, tcpa, danger, past }) {
   const none = '<span class="none">no data</span>';
   const pair = (label, text, unitName = "") =>
     `<div class="cell"><span class="l">${label}</span><span class="v">${text}</span><span class="u">${unitName}</span></div>`;
@@ -574,13 +585,13 @@ function vesselBox({ boat, range, bearing, cpa, tcpa, danger }) {
   const [cpaFigure, cpaUnit] = distance(cpa);
   const ownRelative = unit();
   return (
-    `<div class="ais${layer.selected === boat.id ? " selected" : ""}" data-boat="${escape(boat.id)}"><h4>AIS VESSEL</h4>` +
+    `<div class="ais${layer.selected === boat.id ? " selected" : ""}" data-boat="${escape(boat.id)}"><h4${danger ? ' class="danger"' : ""}>AIS VESSEL</h4>` +
     `<p class="who"><span>${escape(boat.name || boat.id)}</span><span>${danger ? "danger" : "safe"}</span></p>` +
     `<div class="grid">` +
     `${pair("SOG", shownMotion(boat).sog === null ? none : knots(shownMotion(boat).sog), boat.sog === null ? "" : "kn")}` +
     `${pair("COG", shownMotion(boat).cog === null ? none : bearingText(shownMotion(boat).cog), boat.cog === null ? "" : ownRelative)}` +
     `${pair("CPA", cpaFigure, cpaUnit)}` +
-    `${pair("TCPA", tcpa === null ? "" : clock(tcpa))}` +
+    `${pair("TCPA", past ? "PAST" : tcpa === null ? "" : clock(tcpa))}` +
     `${pair("RNG", rangeFigure, rangeUnit)}` +
     `${pair("BRG", bearingText(bearing), ownRelative)}` +
     `</div></div>`
@@ -796,7 +807,7 @@ function tap(pane, event) {
   const at = place(pane, event);
   let near = null;
   let best = TAP;
-  for (const { boat, range, bearing } of listed()) {
+  for (const { boat, range, bearing } of listed(true)) {
     const a = rad(pane, bearing);
     const d = Math.hypot(at.px - range * pane.geom.perMetre * Math.sin(a), at.py + range * pane.geom.perMetre * Math.cos(a));
     if (d < best) [near, best] = [{ boat, range, bearing }, d];

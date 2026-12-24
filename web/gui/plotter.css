@@ -90,6 +90,13 @@ main { position: relative; flex: 1; display: flex; min-height: 0; }
 #menu .slider { margin: 0 8px 9px; padding-bottom: 4px; border: 0; border-radius: 8px;
   background-image: linear-gradient(rgba(255, 255, 255, 0.035), rgba(0, 0, 0, 0.12)); background-color: #1a2127;
   box-shadow: 0 6px 14px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.06); }
+.pane.on-chart .dials, .pane.on-chart .title .range, .pane.on-chart .title .mode { display: none; }
+.pane.on-chart .title, .pane.on-chart .standby { color: #000; }
+.pane.no-overlay .standby { display: none; }
+#menu .slider.vertical { display: flex; flex-direction: column; align-items: center; }
+#menu .slider.vertical input { writing-mode: vertical-lr; direction: rtl; width: 56px; height: 240px; margin: 8px 0; }
+#menu .slider.vertical button.nudge { width: 56px; height: 56px; min-height: 56px; border-radius: 28px; font-size: 30px;
+  text-align: center; justify-content: center; padding: 0; margin: 0; flex: none; }
 /* Power Save: the clock in the top bar, the frozen grey picture, the timer beside the gain, and its settings window */
 #saving { margin-right: 8px; }
 #saving[hidden] { display: none; }
@@ -162,7 +169,8 @@ body.layer-window:not(.dual) .pane.active { border-right-color: transparent; }
 #layer-window .z0 p { color: #1bc4c4; }
 #layer-window .z1 p { color: #3a6fe0; }
 #layer-window .zone + .zone { border-left: 1px solid #444; }
-#layer-window .ais h4 { background: #7a6a00; color: #fff; }
+#layer-window .ais h4 { background: #555; color: #fff; }
+#layer-window .ais h4.danger { background: #7a6a00; }
 #layer-window .ais .who { display: flex; justify-content: space-between; padding: 2px 6px; border-bottom: 1px solid #444; }
 #layer-window .ais .who span:first-child { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; margin-right: 6px; }
 #layer-window .ais.selected { outline: 2px solid #fff; outline-offset: -2px; }

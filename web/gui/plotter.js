@@ -5,6 +5,7 @@
 
 import { apiBase, wsBase } from "./api.js";
 import * as plotterLayer from "./plotter-layer.js";
+import * as chart from "./plotter-chart.js";
 
 const RADARS = "/signalk/v2/api/vessels/self/radars";
 const SPOKES = 2048;
@@ -12,11 +13,20 @@ const SAMPLES = 1024;
 const NM = 1852;
 // the selected range reaches this far from the boat, as a share of half the pane's height (less in a narrow pane)
 const RANGE_SHARE = 0.89;
-// strength 0..15 to a colour: faint blue-green edges, solid red from a good echo up
+// strength 0..15 to a colour, as a Zeus3 draws it: blue edges, yellow and orange, solid red from a good echo up (no green,
+// which some eyes cannot tell from the red)
 const COLOURS = [
-  [0, 0, 0, 0], [0, 60, 120, 110], [0, 110, 170, 140], [0, 160, 160, 180], [0, 200, 90, 255], [60, 220, 30, 255],
-  [200, 220, 0, 255], [240, 140, 0, 255], ...Array(8).fill([225, 22, 8, 255]),
+  [0, 0, 0, 0], [0, 40, 150, 120], [0, 70, 190, 160], [0, 110, 220, 200], [0, 160, 235, 255], [80, 200, 240, 255],
+  [230, 220, 0, 255], [240, 140, 0, 255], ...Array(8).fill([225, 22, 8, 255]),
 ];
+// the palettes of a radar overlay on the chart, as a Zeus3 names them
+const OVERLAY_PALETTES = {
+  "Full colour": COLOURS,
+  Red: COLOURS.map(([, , , a], i) => [i ? 230 : 0, i ? 40 : 0, 0, a]),
+  Magenta: COLOURS.map(([, , , a], i) => [i ? 235 : 0, i ? 60 : 0, i ? 200 : 0, a]),
+};
+const TRANSPARENCY = 15; // the slider's end, "Max"; its start is "Min"
+
 // past the strengths: as the strongest up to where this radar's legend starts its trails, but VelocityTrack's two kinds
 // in the plotter's colours (yellow approaching, purple going away; red stays what is still or moves with us), then the
 // 32 ages of a target trail in mayara's grey, newest first
@@ -44,6 +54,8 @@ let single = true;
 // what the plotter itself remembers, for every radar
 const view = {
   rings: true, markers: true, compass: true, headingLine: true, lookAhead: false, palette: 0, plotter: "Zeus3", zoneTrack: false,
+  // the Chart page and its radar overlay
+  chart: false, overlay: false, transparency: 9, overlayPalette: "Red",
   // 0 heading up, 1 north up, 2 course up
   orientation: 0, thresholdForAll: true, symbology: true, northIndicator: true, relativeBearings: false,
   // the AIS layer: symbols and vessel figures; the radar's echoes stay without it
@@ -155,6 +167,8 @@ const PALETTES = [
   { name: "Yellow", back: "#000", colours: COLOURS.map(([r, g, b, a]) => [Math.max(r, g), Math.max(r, g), 0, a]) },
 ];
 
+const echoColours = () => (view.chart ? OVERLAY_PALETTES[view.overlayPalette] || OVERLAY_PALETTES.Red : PALETTES[view.palette].colours);
+
 function renderer(canvas) {
   const gl = canvas.getContext("webgl", { preserveDrawingBuffer: false });
   if (!gl) return null;
@@ -185,7 +199,7 @@ function renderer(canvas) {
   gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
   let trails = 19;
   let marks = {};
-  texture(1, gl.RGBA, SHADES, 1, new Uint8Array(shades(PALETTES[view.palette].colours, trails).flat()));
+  texture(1, gl.RGBA, SHADES, 1, new Uint8Array(shades(echoColours(), trails).flat()));
   const empty = new Uint8Array(SAMPLES * SPOKES);
   texture(0, gl.LUMINANCE, SAMPLES, SPOKES, empty);
   gl.uniform1i(gl.getUniformLocation(program, "picture"), 0);
@@ -264,9 +278,28 @@ function scale(pane, width, height, x, y, pixels, range) {
   c.textBaseline = "middle";
   // where the boat stands on the screen, for the plotter layer's pointer and symbols
   plotterLayer.geometry(pane, x, y, pixels / range, turned(pane) * 360 - (pane.heading || 0));
+  // on the chart: no rings or scale of the radar, only the heading line and the vessels
+  if (view.chart) {
+    if (plotterLayer.layer.on) plotterLayer.draw(c, pane, x, y, pixels / range);
+    if (pane.heading === null) {
+      c.fillStyle = "#000";
+      c.textAlign = "left";
+      c.fillText("No heading", 6, height - 28);
+      return;
+    }
+    const a = turned(pane) * 2 * Math.PI;
+    c.strokeStyle = "#063";
+    c.lineWidth = 2;
+    c.beginPath();
+    c.moveTo(x, y);
+    c.lineTo(x + height * Math.sin(a), y - height * Math.cos(a));
+    c.stroke();
+    return;
+  }
   // Symbology off leaves the echoes only
   if (!view.symbology) return;
-  const rings = range <= NM / 4 + 1 ? 2 : 4;
+  // at 3 nm a Zeus3 rings every mile
+  const rings = range <= NM / 4 + 1 ? 2 : Math.abs(range - 3 * NM) < 30 ? 3 : 4;
   const beyond = Math.floor((Math.hypot(width, height) / pixels) * rings);
   for (let i = 1; i <= beyond; i++) {
     const r = (pixels * i) / rings;
@@ -341,13 +374,15 @@ function scale(pane, width, height, x, y, pixels, range) {
 }
 
 function dial(letter, text, share) {
+  // "Mode" is a word, the others one letter
+  const word = letter.length > 1;
   const angle = Math.PI * (1 + share);
   const end = `${34 + 20 * Math.cos(angle)} ${24 + 20 * Math.sin(angle)}`;
   return `<svg width="76" height="42" viewBox="0 0 76 42">
     <path d="M14 24A20 20 0 0 1 54 24" fill="none" stroke="#555" stroke-width="4"/>
     <path d="M14 24A20 20 0 0 1 ${end}" fill="none" stroke="#1a9a1a" stroke-width="4"/>
-    <text x="6" y="38" fill="#bbb" font-size="17" text-anchor="middle">${letter}</text>
-    <text x="38" y="38" fill="#bbb" font-size="15" text-anchor="middle">${text}</text></svg>`;
+    <text x="${word ? 0 : 6}" y="38" fill="#bbb" font-size="${word ? 15 : 17}" text-anchor="${word ? "start" : "middle"}">${letter}</text>
+    <text x="${word ? 58 : 38}" y="38" fill="#bbb" font-size="15" text-anchor="middle">${text}</text></svg>`;
 }
 
 /* ---------- one pane per channel ---------- */
@@ -358,11 +393,11 @@ const PROVEN = ["4G", "Halo20+"];
 function pane(id, name, type) {
   const element = document.createElement("section");
   element.className = "pane";
-  element.innerHTML = `<canvas class="echoes"></canvas><canvas class="scale"></canvas>
+  element.innerHTML = `<canvas class="chart" hidden></canvas><canvas class="echoes"></canvas><canvas class="scale"></canvas>
     <div class="title"><div class="name"></div><div class="proof"></div><div class="range"></div><div class="mode">HU<br>RM</div><div class="scene"></div></div>
     <div class="dials"></div><div class="timer"></div><div class="quick" hidden></div><div class="standby"></div>
-    <div class="zoom"><button type="button" data-step="-1" aria-label="Range in">−</button>
-    <button type="button" data-step="1" aria-label="Range out">+</button></div>`;
+    <div class="zoom"><button type="button" data-step="1" aria-label="Range out">−</button>
+    <button type="button" data-step="-1" aria-label="Range in">+</button></div>`;
   $("panes").append(element);
   element.querySelector(".name").textContent = name;
   element.querySelector(".proof").textContent = PROVEN.includes(type) ? "" : "not verified";
@@ -372,6 +407,7 @@ function pane(id, name, type) {
     element,
     echoes,
     overlay: element.querySelector(".scale"),
+    chart: element.querySelector(".chart"),
     // the picture and its spokes are there only while the radar is on a pane
     picture: null,
     socket: null,
@@ -432,15 +468,27 @@ function pane(id, name, type) {
   return it;
 }
 
+const transparencyText = (v) => (Number(v) === 0 ? "Min" : Number(v) === TRANSPARENCY ? "Max" : String(v));
+
+/* The Chart page or the Radar page, from Home */
+function openPage(onChart) {
+  view.chart = onChart;
+  path = [];
+  $("menu").hidden = true;
+  for (const it of panes) it.picture?.paint(echoColours());
+}
+
 function value(it, id) {
   return it.controls[id]?.value;
 }
 
 function zoom(it, step) {
-  const now = value(it, "range");
+  const now = view.chart ? (it.chartRange ?? value(it, "range")) : value(it, "range");
   const nearest = it.ranges.reduce((best, r, i) => (Math.abs(r - now) < Math.abs(it.ranges[best] - now) ? i : best), 0);
   const next = it.ranges[nearest + step];
-  if (next !== undefined) set(it, "range", { value: next });
+  if (next === undefined) return;
+  if (view.chart) it.chartRange = next;
+  if (!view.chart || view.overlay) set(it, "range", { value: next });
 }
 
 async function set(it, control, body) {
@@ -464,7 +512,7 @@ async function set(it, control, body) {
 function wake(it) {
   if (it.socket) return;
   it.picture = renderer(it.echoes);
-  it.picture?.paint(PALETTES[view.palette].colours, it.legend.historyStart, it.legend);
+  it.picture?.paint(echoColours(), it.legend.historyStart, it.legend);
   it.spokeRange = 0;
   it.drawn = "";
   listen(it);
@@ -510,6 +558,8 @@ function listen(it) {
 
 /* How far the picture stands turned from heading up, in turns */
 function turned(it) {
+  // the chart stands north up
+  if (view.chart) return it.heading === null ? 0 : ((it.heading + 360) % 360) / 360;
   if (it.heading === null || !view.orientation) return 0;
   const up = view.orientation === 1 ? 0 : it.course;
   return (((it.heading - up + 360) % 360) / 360);
@@ -527,22 +577,35 @@ function frame() {
     // in standby no spoke says where north is: own heading does, so that the vessels and true bearings stay
     if (value(it, "power") !== 2 && !scenes?.noHeading) it.heading = plotterLayer.ownHeading() ?? it.heading;
     const range = value(it, "range") || 1000;
+    if (view.chart) it.chartRange ??= value(it, "range");
+    // what the screen's scale stands for: on the chart its own zoom
+    const shown = (view.chart && it.chartRange) || range;
     const x = w / 2;
-    const y = view.lookAhead ? h * 0.83 : h / 2 + 6;
-    const pixels = Math.min((h / 2) * RANGE_SHARE, (w / 2) * 1.2);
+    const y = view.chart ? h / 2 : view.lookAhead ? h * 0.83 : h / 2 + 6;
+    // on the chart the range reaches from the boat to the side edge, as a Zeus3 picks it
+    const pixels = view.chart ? w / 2 : Math.min((h / 2) * RANGE_SHARE, (w / 2) * 1.2);
+    if (view.chart) plotterLayer.follow();
+    const boat = view.chart ? plotterLayer.ownPosition() : null;
     const sectors = JSON.stringify(SECTORS.map((id) => it.controls[id]));
     const zones = JSON.stringify([...ZONES.map((id) => it.controls[id]), it.draft]);
-    const key = `${w} ${h} ${y} ${range} ${Object.values(view)} ${path} ${$("menu").hidden} ${sectors} ${zones} ${lost(it)} ${Math.round(turned(it) * 720)} ${it.heading === null ? "" : Math.round(it.heading)} ${JSON.stringify(scenes?.ais)} ${plotterLayer.key()}`;
+    const key = `${w} ${h} ${y} ${range} ${shown} ${Object.values(view)} ${path} ${$("menu").hidden} ${sectors} ${zones} ${lost(it)} ${Math.round(turned(it) * 720)} ${it.heading === null ? "" : Math.round(it.heading)} ${JSON.stringify(scenes?.ais)} ${plotterLayer.key()} ${chart.key()} ${JSON.stringify(boat)}`;
     if (key !== it.drawn) {
-      for (const canvas of [it.echoes, it.overlay]) [canvas.width, canvas.height] = [w, h];
-      scale(it, w, h, x, y, pixels, range);
+      for (const canvas of [it.chart, it.echoes, it.overlay]) [canvas.width, canvas.height] = [w, h];
+      it.element.classList.toggle("on-chart", view.chart);
+      it.element.classList.toggle("no-overlay", view.chart && !view.overlay);
+      it.chart.hidden = !view.chart;
+      if (view.chart) chart.draw(it.chart.getContext("2d"), w, h, x, y, pixels / shown, boat);
+
+      it.echoes.style.opacity = view.chart ? 1 - (0.85 * view.transparency) / TRANSPARENCY : "";
+      scale(it, w, h, x, y, pixels, shown);
       it.drawn = key;
     }
     const transmitting = value(it, "power") === 2;
     // in Power Save the last picture stays on the screen, grey, until the radar transmits again
     if ((!transmitting && !saving(it)) || scenes?.radarLost) it.picture?.clear();
     it.echoes.classList.toggle("frozen", !transmitting && saving(it));
-    it.picture?.draw(x, y, pixels * ((it.spokeRange || range) / range), turned(it), Math.round(threshold(it) * 0.08));
+    it.echoes.hidden = view.chart && !(view.overlay && boat && it.heading !== null);
+    it.picture?.draw(x, y, pixels * ((it.spokeRange || range) / shown), turned(it), Math.round(threshold(it) * 0.08));
   }
   requestAnimationFrame(frame);
 }
@@ -559,7 +622,7 @@ function level(it, id) {
   const control = it.controls[id] || {};
   if (id === "mode") return MODE_SHORT[control.value] ?? "";
   if (id === "sea" && control.auto && it.type === "4G") return control.autoValue >= 1 ? "Ofsh" : "Hrbr";
-  return control.auto ? "AUTO" : String(Math.round(control.value ?? 0));
+  return control.auto ? (id === "sea" ? "Auto" : "AUTO") : String(Math.round(control.value ?? 0));
 }
 
 /* The page is laid out once, for this much room, and scaled as a whole to the window: header, menu and picture keep
@@ -624,7 +687,7 @@ function show() {
       .map((id) => {
         const full = id === "mode" ? 5 : 100;
         const share = lost(it) ? 0 : it.controls[id]?.auto ? 0.75 : (value(it, id) || 0) / full;
-        const letter = id === "mode" ? "M" : id[0].toUpperCase();
+        const letter = id === "mode" ? "Mode" : id[0].toUpperCase();
         return `<button type="button" data-dial="${id}" aria-label="${id}">${dial(letter, lost(it) ? "0" : level(it, id), share)}</button>`;
       })
       .join("");
@@ -918,6 +981,8 @@ function choosePlotter(name) {
   const none = name === NO_PLOTTER;
   $("plotter-button").textContent = none ? "Plotter" : name;
   $("home-button").style.visibility = none ? "hidden" : "";
+  if (none) view.chart = false;
+  for (const it of panes) it.picture?.paint(echoColours());
   if (none && layerWas === null) {
     layerWas = plotterLayer.layer.on;
     plotterLayer.setOn(false, false);
@@ -1059,9 +1124,9 @@ function options(it, id) {
 }
 
 /* A slider with its figure; `act` gets the number when the slider is let go */
-function bar(label, low, high, step, at, unit, act, show = (v) => `${v}${unit}`) {
+function bar(label, low, high, step, at, unit, act, show = (v) => `${v}${unit}`, first = show(at)) {
   const box = make("div", "", { className: "slider" });
-  const figure = make("output", show(at));
+  const figure = make("output", first);
   const slider = make("input", "", { type: "range", min: low, max: high, step });
   slider.value = at;
   slider.setAttribute("aria-label", label);
@@ -1074,6 +1139,24 @@ function bar(label, low, high, step, at, unit, act, show = (v) => `${v}${unit}`)
   return box;
 }
 
+/* Gain, sea and rain stand upright with + and -, as on a Zeus3; a key goes at the end it would pass */
+function upright(box, act) {
+  const [title, slider, figure] = box.children;
+  const key = (text, by, end) =>
+    make("button", text, {
+      type: "button",
+      className: "nudge",
+      onclick: async () => {
+        await act(Math.min(Number(slider.max), Math.max(Number(slider.min), Number(slider.value) + by)));
+        refresh();
+      },
+      style: Number(slider.value) === Number(end) ? "visibility: hidden" : "",
+    });
+  box.classList.add("vertical");
+  box.append(title, figure, key("+", 1, slider.max), slider, key("\u2212", -1, slider.min));
+  return box;
+}
+
 function slider(it, id) {
   const definition = it.definitions[id];
   const control = it.controls[id] || {};
@@ -1082,12 +1165,14 @@ function slider(it, id) {
   const shown = (v) => (degrees ? Math.round((v * 180) / Math.PI) : Math.round(v * 10) / 10);
   const step = degrees ? 1 : definition.stepValue || 1;
   const unit = degrees ? "°" : definition.units === "m" ? " m" : "";
-  return bar(NAMES[id] || definition.name, shown(definition.minValue ?? 0), shown(definition.maxValue ?? 100), step,
-    shown(control.value ?? 0), unit, (v) => {
-      const body = { value: degrees ? (v * Math.PI) / 180 : v };
-      if (definition.hasAuto) body.auto = false;
-      return set(it, id, body);
-    });
+  const act = (v) => {
+    const body = { value: degrees ? (v * Math.PI) / 180 : v };
+    if (definition.hasAuto) body.auto = false;
+    return set(it, id, body);
+  };
+  const box = bar(NAMES[id] || definition.name, shown(definition.minValue ?? 0), shown(definition.maxValue ?? 100), step,
+    shown(control.value ?? 0), unit, act, undefined, control.auto ? "AUTO" : undefined);
+  return ["gain", "sea", "rain"].includes(id) ? upright(box, act) : box;
 }
 
 function auto(it, id, text) {
@@ -1099,9 +1184,10 @@ function auto(it, id, text) {
 function seaSlider(it) {
   const definition = it.definitions.sea;
   if (!it.halo || !definition.hasAutoAdjustable || !it.controls.sea?.auto) return slider(it, "sea");
-  return bar(NAMES.sea || definition.name, definition.autoAdjustMinValue, definition.autoAdjustMaxValue, 1,
-    Math.round(it.controls.sea.autoValue ?? 0), "", (v) => set(it, "sea", { auto: true, autoValue: v }),
-    (v) => (Number(v) ? `A${v > 0 ? "+" : ""}${v}` : "Auto"));
+  const act = (v) => set(it, "sea", { auto: true, autoValue: v });
+  return upright(bar(NAMES.sea || definition.name, definition.autoAdjustMinValue, definition.autoAdjustMaxValue, 1,
+    Math.round(it.controls.sea.autoValue ?? 0), "", act,
+    (v) => (Number(v) ? `A${v > 0 ? "+" : ""}${v}` : "Auto")), act);
 }
 
 /* Manual, harbour or offshore: the 4G's kinds of sea clutter */
@@ -1358,7 +1444,51 @@ function gearItem() {
 }
 
 const PAGES = {
-  home: () => [gearItem()],
+  home: () => [
+    item("Chart", "", () => openPage(true), { className: view.chart ? "chosen" : "" }),
+    item("Radar", "", () => openPage(false), { className: view.chart ? "" : "chosen" }),
+    gearItem(),
+  ],
+  overlay: () =>
+    ["Off", "Radar"].map((name) =>
+      item(name, "", () => {
+        view.overlay = name === "Radar";
+        for (const each of panes) if (view.overlay && each.chartRange) set(each, "range", { value: each.chartRange });
+        path.pop();
+      }, { className: view.overlay === (name === "Radar") ? "chosen" : "" }),
+    ),
+  // the radar's settings under the overlay, as a Zeus3 groups them on its chart
+  radarOptions(it) {
+    const power = value(it, "power");
+    if (power !== 2 && power !== 3 && !saving(it))
+      return [item("Transmit", "", () => set(it, "power", { value: 2 })), to("Sources", "sources", it.name), ...powerSave(it)];
+    return [
+      to("Adjust", "overlayAdjust"),
+      to("Advanced", "advanced"),
+      to("Transparency", "transparency", transparencyText(view.transparency)),
+      to("More", "overlayMore"),
+      absent("Range", rangeText(it, value(it, "range"))),
+      item("Standby", "", () => (saving(it) ? stopSaving(it) : set(it, "power", { value: 1 })), { className: "stop" }),
+    ];
+  },
+  overlayAdjust: (it) => [it.halo ? setting(it, "mode") : null, setting(it, "gain", "gain"), setting(it, "sea", "sea"), setting(it, "rain")],
+  overlayMore: (it) => [
+    it.definitions.doppler ? setting(it, "doppler") : null,
+    to("Palette", "overlayPalette", view.overlayPalette),
+  ],
+  overlayPalette: () =>
+    Object.keys(OVERLAY_PALETTES).map((name) =>
+      item(name, "", () => {
+        view.overlayPalette = name;
+        for (const it of panes) it.picture?.paint(echoColours());
+      }, { className: view.overlayPalette === name ? "chosen" : "" }),
+    ),
+  transparency: () => [
+    upright(
+      bar("Transparency", 0, TRANSPARENCY, 1, view.transparency, "", (v) => (view.transparency = v), transparencyText),
+      (v) => (view.transparency = v),
+    ),
+  ],
   scenario: scenarioMenu,
   view: views,
   plotter: () =>
@@ -1368,6 +1498,11 @@ const PAGES = {
         : item(name, "", () => choosePlotter(name), { className: view.plotter === name ? "chosen" : "" }),
     ),
   main(it) {
+    if (view.chart)
+      return [
+        to("Overlay", "overlay", view.overlay ? "Radar" : "Off"),
+        view.overlay ? to("Radar options", "radarOptions") : null,
+      ];
     const power = value(it, "power");
     if (power === 0 && it.switchedOff) return [item("Transmit", "", () => powerOnAndTransmit(it)), to("Sources", "sources", it.name)];
     // as the Zeus3 has it for a radar that is gone: Transmit does nothing, the source is marked
@@ -1554,7 +1689,7 @@ const PAGES = {
       item(palette.name, "", () => {
         view.palette = i;
         for (const it of all) {
-          it.picture?.paint(palette.colours);
+          it.picture?.paint(echoColours());
           it.element.style.background = palette.back;
         }
       }, { className: view.palette === i ? "chosen" : "" }),
@@ -1661,6 +1796,12 @@ const MENU_TITLES = {
   seaMode: "Sea clutter",
   sectors: "Sector blanking",
   home: "Home",
+  overlay: "Overlay",
+  radarOptions: "Radar options",
+  overlayAdjust: "Adjust",
+  overlayMore: "More",
+  overlayPalette: "Palette",
+  transparency: "Transparency",
   settings: "Settings",
   radarSettings: "Radar",
   vesselsSettings: "Vessels",
