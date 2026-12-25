@@ -20,16 +20,21 @@ const GEN4_SINGLE_RPM: [f64; 3] = [23.8, 35.7, 47.7];
 const LONGEST_FAST_RANGE: u32 = 1500;
 
 // Turns a minute measured on a HALO20+
-/// By scan speed, at 1/2 nm: Off, Medium, Medium Plus (not offered), High
-const HALO_RPM: [f64; 4] = [27.5, 31.1, 31.1, 46.7];
+/// By scan speed: Off, Medium, Medium Plus (not measured, taken between its
+/// neighbours), High
+const HALO_RPM: [f64; 4] = [22.5, 30.5, 39.0, 47.5];
 /// The HALO slows in steps as its range grows: the most it turns up to each
 /// range in meters, whatever the scan speed
-const HALO_RANGE_RPM: [(u32, f64); 5] = [
-    (2778, 47.0),
-    (5556, 38.7),
-    (11_112, 33.0),
-    (29_632, 27.0),
-    (u32::MAX, 23.0),
+const HALO_RANGE_RPM: [(u32, f64); 9] = [
+    (2_800, 47.5),
+    (3_800, 38.5),
+    (5_600, 39.2),
+    (7_500, 33.4),
+    (11_200, 32.0),
+    (14_900, 27.8),
+    (22_300, 26.5),
+    (44_500, 22.6),
+    (u32::MAX, 20.9),
 ];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -226,13 +231,37 @@ mod tests {
         let mut antenna = Antenna::new(AntennaKind::Halo, now);
         antenna.set(0, turning(926, 3), now);
         antenna.set(1, turning(926, 0), now);
-        assert_eq!(antenna.rpm(), 46.7);
+        assert_eq!(antenna.rpm(), 47.5);
 
         antenna.set(0, turning(5556, 3), now);
         antenna.set(1, turning(66_672, 3), now);
-        assert_eq!(antenna.rpm(), 38.7);
+        assert_eq!(antenna.rpm(), 39.2);
         antenna.set(0, turning(66_672, 3), now);
-        assert_eq!(antenna.rpm(), 23.0);
+        assert_eq!(antenna.rpm(), 20.9);
+    }
+
+    /// The speeds measured on a HALO20+, and a scan speed never turns it
+    /// faster than the range allows.
+    #[test]
+    fn a_halo_turns_as_measured() {
+        let now = Instant::now();
+        let rpm = |range, scan_speed| {
+            let mut antenna = Antenna::new(AntennaKind::Halo, now);
+            antenna.set(0, turning(range, scan_speed), now);
+            antenna.rpm()
+        };
+        for (range, off, medium, high) in [
+            (50, 22.8, 30.9, 46.9),
+            (5556, 22.3, 30.2, 39.2),
+            (66_672, 20.0, 21.5, 20.9),
+        ] {
+            assert!((rpm(range, 0) - off).abs() < 1.0);
+            assert!((rpm(range, 1) - medium).abs() < 1.0);
+            assert!((rpm(range, 3) - high).abs() < 1.0);
+        }
+        for range in [231, 7408, 14_816, 29_632, 44_448] {
+            assert!([0, 1, 2, 3].map(|scan| rpm(range, scan)).is_sorted());
+        }
     }
 
     #[test]
@@ -272,12 +301,12 @@ mod tests {
             antenna.set(0, Some(turning), at(seconds));
             antenna.timed_transmit(asked, 20.0, standby, at(seconds))
         };
-        // 27.5 turns a minute: 30 s is 13 turns and a part
+        // 22.5 turns a minute: 30 s is 11 turns and a part
         assert_eq!(run(1, 0.0), Some((true, 21)));
         assert_eq!(run(1, 0.0), Some((true, 21)));
-        assert_eq!(run(1, 30.0), Some((true, 8)));
-        assert_eq!(run(2, 30.0), Some((true, 8)));
-        assert_eq!(run(2, 90.0), Some((true, 8)));
+        assert_eq!(run(1, 30.0), Some((true, 10)));
+        assert_eq!(run(2, 30.0), Some((true, 10)));
+        assert_eq!(run(2, 90.0), Some((true, 10)));
         assert_eq!(run(1, 90.0), Some((true, 21)));
         assert_eq!(run(1, 90.0), Some((true, 21)));
         assert_eq!(run(1, 150.0), Some((false, 180)));
