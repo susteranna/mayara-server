@@ -1017,9 +1017,6 @@ function refreshPositionBoxHeading() {
   }
 }
 
-// Coordinate format: 0 = DMS (degrees/minutes/seconds), 1 = DDM (degrees/decimal minutes), 2 = DD (decimal degrees)
-var coordFormat = 0;
-
 // Create position display box above heading toggle
 function createPositionBox() {
   const container = document.querySelector(".myr_ppi");
@@ -1029,16 +1026,14 @@ function createPositionBox() {
   box.id = "myr_position_box";
   box.className = "myr_position_box";
   box.style.display = "none"; // Hidden until we have position data
-  box.style.cursor = "pointer";
   box.innerHTML = `
     <div class="myr_pos_label">Ship Pos</div>
-    <div class="myr_pos_coords">--°--'--" N</div>
-    <div class="myr_pos_coords">--°--'--" E</div>
+    <div class="myr_pos_coords">N --°--′--″</div>
+    <div class="myr_pos_coords">E ---°--′--″</div>
     <div class="myr_pos_heading">HdgT: ---°</div>
   `;
-  box.addEventListener("click", cycleCoordFormat);
   // Clicking the heading line toggles the true/magnetic readout (when both
-  // exist) without also cycling the coordinate format.
+  // exist).
   const hdgEl = box.querySelector(".myr_pos_heading");
   if (hdgEl) {
     hdgEl.addEventListener("click", (e) => {
@@ -1047,15 +1042,6 @@ function createPositionBox() {
     });
   }
   container.appendChild(box);
-}
-
-// Cycle through coordinate formats on click
-function cycleCoordFormat() {
-  coordFormat = (coordFormat + 1) % 3;
-  // Re-render with current position
-  if (lastRadarLat !== null && lastRadarLon !== null) {
-    updatePositionBox(lastRadarLat, lastRadarLon, lastRadarHeading);
-  }
 }
 
 // Toggle the heading readout between true and magnetic. Inert unless both are
@@ -1090,44 +1076,14 @@ function updateHeadingDisplayToggle() {
   hdgEl.classList.toggle("myr_pos_heading_toggleable", canToggle);
 }
 
-// Format degrees to degrees, minutes, seconds (DMS)
+// Format degrees to degrees, minutes and seconds, the hemisphere in front
 function formatDMS(deg, isLat) {
-  const abs = Math.abs(deg);
-  const d = Math.floor(abs);
-  const minFloat = (abs - d) * 60;
-  const m = Math.floor(minFloat);
-  const s = ((minFloat - m) * 60).toFixed(1);
   const dir = isLat ? (deg >= 0 ? "N" : "S") : deg >= 0 ? "E" : "W";
-  return `${d}°${m.toString().padStart(2, "0")}'${s.padStart(4, "0")}" ${dir}`;
-}
-
-// Format degrees to degrees, decimal minutes (DDM)
-function formatDDM(deg, isLat) {
-  const abs = Math.abs(deg);
-  const d = Math.floor(abs);
-  const minFloat = (abs - d) * 60;
-  const dir = isLat ? (deg >= 0 ? "N" : "S") : deg >= 0 ? "E" : "W";
-  return `${d}°${minFloat.toFixed(3)}' ${dir}`;
-}
-
-// Format degrees to decimal degrees (DD)
-function formatDD(deg, isLat) {
-  const dir = isLat ? (deg >= 0 ? "N" : "S") : deg >= 0 ? "E" : "W";
-  return `${Math.abs(deg).toFixed(5)}° ${dir}`;
-}
-
-// Format coordinate based on current format setting
-function formatCoord(deg, isLat) {
-  switch (coordFormat) {
-    case 0:
-      return formatDMS(deg, isLat);
-    case 1:
-      return formatDDM(deg, isLat);
-    case 2:
-      return formatDD(deg, isLat);
-    default:
-      return formatDMS(deg, isLat);
-  }
+  const tenths = Math.round(Math.abs(deg) * 36000);
+  const d = Math.floor(tenths / 36000);
+  const m = Math.floor((tenths % 36000) / 600);
+  const s = ((tenths % 600) / 10).toFixed(1);
+  return `${dir} ${String(d).padStart(isLat ? 2 : 3, "0")}°${String(m).padStart(2, "0")}′${s.padStart(4, "0")}″`;
 }
 
 // Update position display with new data
@@ -1164,8 +1120,8 @@ function updatePositionBox(lat, lon, heading) {
   }
 
   if (coords.length >= 2) {
-    coords[0].textContent = formatCoord(lat, true);
-    coords[1].textContent = formatCoord(lon, false);
+    coords[0].textContent = formatDMS(lat, true);
+    coords[1].textContent = formatDMS(lon, false);
   }
 
   const hdg = positionBoxHeadingDeg();
