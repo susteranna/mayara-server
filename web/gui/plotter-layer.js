@@ -18,7 +18,7 @@ const STORE = "plotter.layer";
 const STALE = 60 * 60 * 1000;
 // the choices of "Vessels and tracked targets", as a Zeus3 has them; the first of each is where it starts there
 const CPA_STEPS = [2000, 200, 500, 1000, 3000, 5000];
-const TCPA_STEPS = [30 * 60, 5 * 60, 10 * 60, 15 * 60, 60 * 60];
+const TCPA_STEPS = [10 * 60, 5 * 60, 15 * 60, 30 * 60, 60 * 60];
 const RANGE_STEPS = [0, NM, 2 * NM, 5 * NM, 10 * NM];
 // as on a Zeus3 it starts at 10 s, which also keeps moored vessels out: they report only now and then
 const LOST_STEPS = [10, 30, 60, 3 * 60, 10 * 60];
@@ -32,11 +32,16 @@ const EXTENSION_TICKS = ["ownCog", "ownHeading", "otherCog"];
 const HISTORY = { off: 0, "30 secs": 30, "1 min": 60, "3 min": 180, "6 min": 360, "15 min": 900, "30 min": 1800 };
 const HIDE_STEPS = [1, 0, 0.5, 2, 3, 5];
 const MARKER_COLOURS = ["#1bc4c4", "#3a6fe0"];
-// what a marker starts at when it is first put on, as on a Zeus3: VRM, and EBL in degrees magnetic
-const MARKER_START = [{ range: 20, bearing: 27 }, { range: 1.2 * NM, bearing: 57 }];
+// where a marker starts when it is first put on: the ring at this share of the range, so that it is in view, and EBL in degrees magnetic
+const MARKER_START = [{ share: 0.6, bearing: 99 }, { share: 0.4, bearing: 57 }];
+// a vessel lying still reports only every three minutes (class B and moored class A), one under way every few seconds to half a minute:
+// she is lost when she has been silent for longer than that, and is then dropped after the "Hide lost targets after" time
+const SILENT_STILL = 7 * 60 * 1000;
+const SILENT_MOVING = 2 * 60 * 1000;
+const MOVING = 2; // knots
 const TAP = 24; // pixels: a tap this close to a vessel's symbol is on that vessel
 
-const own = { lat: null, lon: null, heading: null, magnetic: null, cog: null, sog: null, depth: null, steer: null, waypoint: null };
+const own = { lat: null, lon: null, fixAt: 0, heading: null, magnetic: null, cog: null, sog: null, depth: null, steer: null, waypoint: null };
 const vessels = new Map();
 const layer = {
   on: false,
@@ -82,6 +87,7 @@ let socket = null;
 let drawn = "";
 
 const radians = (degrees) => (degrees * Math.PI) / 180;
+const FROM_GPS = ["navigation.position", "navigation.courseOverGroundTrue", "navigation.speedOverGround"];
 const degrees = (rad) => (rad * 180) / Math.PI;
 const wrap360 = (a) => ((a % 360) + 360) % 360;
 const escape = (text) => String(text).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
@@ -92,7 +98,9 @@ function load() {
   try {
     const saved = JSON.parse(localStorage.getItem(STORE) || "{}");
     // kept by a page from before 2026-12-23: its starting values for these two were not the Zeus3's
-    if (saved.v !== 2) [saved.lost, saved.safeRing] = [];
+    if (!(saved.v >= 2)) [saved.lost, saved.safeRing] = [];
+    // before 2026-12-25 the time to closest approach started at 30 minutes
+    if (!(saved.v >= 3)) delete saved.tcpa;
     if (typeof saved.on === "boolean") layer.on = saved.on;
     if (HIDE_STEPS.includes(saved.hideSlow)) layer.hideSlow = saved.hideSlow;
     for (const [name, steps] of [["cpa", CPA_STEPS], ["tcpa", TCPA_STEPS], ["range", RANGE_STEPS], ["lost", LOST_STEPS]]) {
@@ -114,7 +122,7 @@ function load() {
 function save() {
   try {
     const { on, hideSlow, cpa, tcpa, range, lost, dataBar, safeRing, bearings, ownCog, ownHeading, ownLength, otherCog, otherLength, history, mmsi, motion, orientation } = layer;
-    const kept = { v: 2, on, hideSlow, cpa, tcpa, range, lost, dataBar, safeRing, bearings, ownCog, ownHeading, ownLength, otherCog, otherLength, history, mmsi, motion, orientation };
+    const kept = { v: 3, on, hideSlow, cpa, tcpa, range, lost, dataBar, safeRing, bearings, ownCog, ownHeading, ownLength, otherCog, otherLength, history, mmsi, motion, orientation };
     localStorage.setItem(STORE, JSON.stringify(kept));
   } catch (error) {
     // storage may be absent or refuse
@@ -134,6 +142,7 @@ function handle(update, who) {
   for (const { path = "", value } of update.values) {
     if (value === null || value === undefined) continue;
     if (mine) {
+      if (FROM_GPS.includes(path)) own.fixAt = Date.now();
       if (path === "navigation.position") [own.lat, own.lon] = [value.latitude, value.longitude];
       else if (path === "navigation.headingTrue") own.heading = degrees(value);
       else if (path === "navigation.headingMagnetic") own.magnetic = degrees(value);
@@ -245,6 +254,9 @@ function reference() {
 }
 
 const unit = () => `°${reference()}`;
+/* A GPS fix: something of the GPS not older than ten seconds. A position that does not change is not sent again, the speed is */
+export const gpsFix = () => own.lat !== null && Date.now() - own.fixAt < 10000;
+export const depthText = () => (own.depth === null ? "" : `${own.depth.toFixed(1)} m`);
 export const ownHeading = () => own.heading;
 export const ownPosition = () => (own.lat === null ? null : { lat: own.lat, lon: own.lon });
 
@@ -266,11 +278,13 @@ function dms(value, axis) {
 }
 
 function length(metres) {
-  return metres < SHORT ? [metres.toFixed(1), "m"] : [(metres / NM).toFixed(2), "NM"];
+  // as a Zeus3 writes them: 63.7 m, 102 m, 1.76 NM, 31.3 NM
+  if (metres < SHORT) return [metres.toFixed(metres < 100 ? 1 : 0), "m"];
+  return [(metres / NM).toFixed(metres < 10 * NM ? 2 : 1), "NM"];
 }
 
 const knots = (metresPerSecond) => (metresPerSecond / KNOT).toFixed(2);
-const bearingText = (trueBearing) => String(Math.round(shown(trueBearing)) % 360).padStart(3, "0");
+const bearingText = (trueBearing) => String(Math.round(shown(trueBearing)) % 360);
 
 function clock(seconds) {
   const whole = Math.round(seconds);
@@ -290,18 +304,15 @@ function relative(boat) {
   if (!mine || !theirs || boat.cog === null) return result;
   const [ve, vn] = [theirs[0] - mine[0], theirs[1] - mine[1]];
   const speed = ve * ve + vn * vn;
-  if (speed < 1e-6) {
-    result.cpa = result.range;
-    return result;
-  }
+  // both lying still: a Zeus3 gives no closest approach
+  if (speed < 1e-6) return result;
   const time = -(east * ve + north * vn) / speed;
+  result.cpa = Math.hypot(east + ve * time, north + vn * time);
   if (time <= 0) {
-    // going away: the closest it came is behind us
+    // going away: the closest she came is behind us, and a Zeus3 gives that distance
     result.past = true;
-    result.cpa = result.range;
     return result;
   }
-  result.cpa = Math.hypot(east + ve * time, north + vn * time);
   result.tcpa = time;
   result.danger = result.cpa < layer.cpa && time < layer.tcpa;
   return result;
@@ -320,7 +331,9 @@ function listed(onPicture) {
       vessels.delete(id);
       continue;
     }
-    if (now - boat.seen > layer.lost * 1000) continue;
+    const silent = now - boat.seen - ((boat.sog ?? 0) > MOVING * KNOT ? SILENT_MOVING : SILENT_STILL);
+    if (silent > layer.lost * 1000) continue;
+    boat.lost = silent > 0;
     const sees = relative(boat);
     if (onPicture && layer.hideSlow && boat.sog !== null && boat.sog < limit && !sees?.danger) continue;
     if (sees && (!layer.range || sees.range <= layer.range)) out.push({ boat, ...sees });
@@ -371,7 +384,7 @@ function drawOwnLines(c, pane, x, y, perMetre) {
     c.stroke();
   };
   c.save();
-  c.strokeStyle = "#fff";
+  c.strokeStyle = context.ink();
   c.lineWidth = 1.5;
   // lying still there is no course to speak of
   if (layer.ownCog && own.sog > 0.05) line(own.cog, [6, 4]);
@@ -419,6 +432,7 @@ function brackets(c, px, py) {
 
 function drawVessels(c, pane, x, y, perMetre) {
   const stale = Date.now();
+  const [plain, alarm] = [context.ink(), context.danger()];
   c.save();
   c.lineWidth = 2;
   c.font = "14px sans-serif";
@@ -427,7 +441,7 @@ function drawVessels(c, pane, x, y, perMetre) {
     const at = rad(pane, bearing);
     const [px, py] = [x + range * perMetre * Math.sin(at), y - range * perMetre * Math.cos(at)];
     drawHistory(c, pane, x, y, perMetre, boat);
-    const colour = danger ? "#ffd800" : "#ffffff";
+    const colour = danger ? alarm : plain;
     c.strokeStyle = c.fillStyle = colour;
     c.globalAlpha = stale - boat.seen > 60 * 1000 ? 0.5 : 1;
     if (danger) {
@@ -502,7 +516,7 @@ function drawCursor(c, pane, x, y, perMetre) {
   const a = rad(pane, layer.cursor.bearing);
   const [px, py] = [x + layer.cursor.range * perMetre * Math.sin(a), y - layer.cursor.range * perMetre * Math.cos(a)];
   c.save();
-  c.strokeStyle = "rgba(255, 255, 255, 0.55)";
+  c.strokeStyle = context.ink() === "#000" ? "rgba(0, 0, 0, 0.55)" : "rgba(255, 255, 255, 0.55)";
   c.lineWidth = 1;
   c.beginPath();
   c.moveTo(0, py);
@@ -577,21 +591,21 @@ function markerBlock(index) {
 }
 
 function vesselBox({ boat, range, bearing, cpa, tcpa, danger, past }) {
-  const none = '<span class="none">no data</span>';
+  const none = "-";
   const pair = (label, text, unitName = "") =>
     `<div class="cell"><span class="l">${label}</span><span class="v">${text}</span><span class="u">${unitName}</span></div>`;
-  const distance = (metres) => (metres === null ? [none, ""] : length(metres));
+  const distance = (metres) => (metres === null ? [none, "NM"] : length(metres));
   const [rangeFigure, rangeUnit] = distance(range);
   const [cpaFigure, cpaUnit] = distance(cpa);
   const ownRelative = unit();
   return (
     `<div class="ais${layer.selected === boat.id ? " selected" : ""}" data-boat="${escape(boat.id)}"><h4${danger ? ' class="danger"' : ""}>AIS VESSEL</h4>` +
-    `<p class="who"><span>${escape(boat.name || boat.id)}</span><span>${danger ? "danger" : "safe"}</span></p>` +
+    `<p class="who"><span>${escape(boat.name || boat.id)}</span><span>${boat.lost ? "lost" : danger ? "dangerous" : "safe"}</span></p>` +
     `<div class="grid">` +
-    `${pair("SOG", shownMotion(boat).sog === null ? none : knots(shownMotion(boat).sog), boat.sog === null ? "" : "kn")}` +
-    `${pair("COG", shownMotion(boat).cog === null ? none : bearingText(shownMotion(boat).cog), boat.cog === null ? "" : ownRelative)}` +
+    `${pair("SOG", shownMotion(boat).sog === null ? none : knots(shownMotion(boat).sog), "kn")}` +
+    `${pair("COG", shownMotion(boat).cog === null ? none : bearingText(shownMotion(boat).cog), ownRelative)}` +
     `${pair("CPA", cpaFigure, cpaUnit)}` +
-    `${pair("TCPA", past ? "PAST" : tcpa === null ? "" : clock(tcpa))}` +
+    `${pair("TCPA", past ? "PAST" : tcpa === null ? none : clock(tcpa))}` +
     `${pair("RNG", rangeFigure, rangeUnit)}` +
     `${pair("BRG", bearingText(bearing), ownRelative)}` +
     `</div></div>`
@@ -604,7 +618,8 @@ function windowHtml(facts) {
     `<p><span class="l">${label}</span><span class="v"${facts.open[id] ? ` data-setting="${id}"` : ""}>${escape(text)}</span></p>`;
   return (
     `<div class="radar">${row("IR", facts.ir, "interferenceRejection")}${row("Th", facts.th, "threshold")}` +
-    `${row("TE", facts.te, "targetExpansion")}${row("SEA", facts.sea, "seaState")}</div>` +
+    `${row("TE", facts.te, "targetExpansion")}${row("SEA", facts.sea, "seaState")}` +
+    `${facts.trail ? `${row("Trail", facts.trail)}<p></p>` : ""}</div>` +
     `<h4 class="bar">MARKERS</h4><div class="markers">${markerBlock(0)}${markerBlock(1)}</div>` +
     `<div class="zones">${facts.zones.map(zoneBlock).join("")}</div>` +
     listed().map(vesselBox).join("")
@@ -612,22 +627,22 @@ function windowHtml(facts) {
 }
 
 function barHtml() {
-  const none = '<span class="none">no data</span>';
+  const none = "---";
   const block = (label, unitName, value) =>
     `<div class="item"><div class="top"><span>${label}</span><span>${unitName}</span></div><div class="value">${value}</div></div>`;
   const trueFirst = reference() === "T";
   const heading = trueFirst ? (own.heading ?? own.magnetic) : (own.magnetic ?? own.heading);
   const headingUnit = trueFirst ? (own.heading === null ? "°M" : "°T") : own.magnetic === null ? "°T" : "°M";
   const position =
-    own.lat === null ? none : `<span class="pos"><b>${dms(own.lat, "lat")}</b><b>${dms(own.lon, "lon")}</b></span>`;
+    own.lat === null || !gpsFix() ? none : `<span class="pos"><b>${dms(own.lat, "lat")}</b><b>${dms(own.lon, "lon")}</b></span>`;
   return (
-    block("HDG", heading === null ? "" : headingUnit, heading === null ? none : String(Math.round(wrap360(heading)) % 360).padStart(3, "0")) +
+    block("HDG", headingUnit, heading === null ? none : String(Math.round(wrap360(heading)) % 360).padStart(3, "0")) +
     block("BOAT SPEED", "kn", own.sog === null ? none : (own.sog / KNOT).toFixed(1)) +
     block("POS", "", position) +
     block("DEPTH", "m", own.depth === null ? none : own.depth.toFixed(1)) +
     block("TIME LOC", "", new Date().toLocaleTimeString("en-GB")) +
-    block("STEER", own.steer === null ? "" : "°M", own.steer === null ? none : String(Math.round(wrap360(own.steer))).padStart(3, "0")) +
-    block("WPT BRG", own.waypoint === null ? "" : "°M", own.waypoint === null ? none : String(Math.round(wrap360(own.waypoint))).padStart(3, "0"))
+    block("STEER", "°M", own.steer === null ? none : String(Math.round(wrap360(own.steer))).padStart(3, "0")) +
+    block("WPT BRG", "°M", own.waypoint === null ? none : String(Math.round(wrap360(own.waypoint))).padStart(3, "0"))
   );
 }
 
@@ -891,7 +906,7 @@ function toggle(index) {
   if (marker.on) {
     // the first time, as a Zeus3 starts it; after that where it was
     if (!marker.range) {
-      marker.range = MARKER_START[index].range;
+      marker.range = MARKER_START[index].share * context.range();
       marker.bearing = wrap360(MARKER_START[index].bearing + (variation() ?? 0));
     }
   } else if (layer.adjusting === index) layer.adjusting = -1;

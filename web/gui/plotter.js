@@ -12,18 +12,23 @@ const SPOKES = 2048;
 const SAMPLES = 1024;
 const NM = 1852;
 // the selected range reaches this far from the boat, as a share of half the pane's height (less in a narrow pane)
-const RANGE_SHARE = 0.89;
-// strength 0..15 to a colour, as a Zeus3 draws it: blue edges, yellow and orange, solid red from a good echo up (no green,
-// which some eyes cannot tell from the red)
+const RANGE_SHARE = 0.875;
+// strength 0..15 to a colour, as a Zeus3 draws its palette 1: dark blue, blue, light blue, green, yellow, orange, and red for the
+// strongest only (read from its screen at every threshold, 2026-12-25)
 const COLOURS = [
-  [0, 0, 0, 0], [0, 40, 150, 120], [0, 70, 190, 160], [0, 110, 220, 200], [0, 160, 235, 255], [80, 200, 240, 255],
-  [230, 220, 0, 255], [240, 140, 0, 255], ...Array(8).fill([225, 22, 8, 255]),
+  [0, 0, 0, 0], [0, 0, 140, 255], [0, 20, 190, 255], [0, 60, 230, 255], [0, 110, 235, 255], [60, 180, 235, 255],
+  [60, 200, 90, 255], [190, 215, 0, 255], [240, 215, 0, 255], [250, 185, 0, 255], [250, 160, 0, 255], [245, 130, 0, 255],
+  [240, 95, 0, 255], ...Array(3).fill([225, 22, 8, 255]),
 ];
+// two colours: one for the weak echoes and one for the rest, as in the palettes 3 and 4
+const ON_WHITE = COLOURS.slice();
+const twoTone = (weak, strong) => COLOURS.map((c, i) => (i === 0 ? c : i <= 5 ? weak : strong));
 // the palettes of a radar overlay on the chart, as a Zeus3 names them
+const THIN = [0, 120, 160, 200]; // how solid the weakest echoes are there
 const OVERLAY_PALETTES = {
   "Full colour": COLOURS,
-  Red: COLOURS.map(([, , , a], i) => [i ? 230 : 0, i ? 40 : 0, 0, a]),
-  Magenta: COLOURS.map(([, , , a], i) => [i ? 235 : 0, i ? 60 : 0, i ? 200 : 0, a]),
+  Red: COLOURS.map((_, i) => [i ? 230 : 0, i ? 40 : 0, 0, THIN[i] ?? 255]),
+  Magenta: COLOURS.map((_, i) => [i ? 235 : 0, i ? 60 : 0, i ? 200 : 0, THIN[i] ?? 255]),
 };
 const TRANSPARENCY = 15; // the slider's end, "Max"; its start is "Min"
 
@@ -34,13 +39,15 @@ const SHADES = 64;
 const APPROACHING = [255, 216, 0, 255];
 const RECEDING = [170, 40, 220, 255];
 const shades = (colours, trails, legend = {}) => {
+  // a trail fades from white to grey on black, and from dark to light grey on white
+  const trail = colours === ON_WHITE ? (age) => 70 + 5 * age : (age) => 255 - 6 * age;
   const list = [...colours, ...Array(trails - colours.length).fill(colours[15])];
   for (const [range, colour] of [[legend.dopplerApproaching, APPROACHING], [legend.dopplerReceding, RECEDING]]) {
     for (let i = 0; range && i < range[1]; i++) list[range[0] + i] = colour;
   }
   return [
     ...list,
-    ...Array.from({ length: 32 }, (_, age) => [255 - 6 * age, 255 - 6 * age, 255 - 6 * age, 255]),
+    ...Array.from({ length: 32 }, (_, age) => [trail(age), trail(age), trail(age), 255]),
     ...Array(SHADES - trails - 32).fill([0, 0, 0, 0]),
   ];
 };
@@ -57,7 +64,7 @@ const view = {
   // the Chart page and its radar overlay
   chart: false, overlay: false, transparency: 9, overlayPalette: "Red",
   // 0 heading up, 1 north up, 2 course up
-  orientation: 0, thresholdForAll: true, symbology: true, northIndicator: true, relativeBearings: false,
+  orientation: 0, thresholdForAll: true, symbology: true, northIndicator: false, relativeBearings: false,
   // the AIS layer: symbols and vessel figures; the radar's echoes stay without it
   ais: true,
 };
@@ -66,13 +73,15 @@ const view = {
 const VIEW = "plotter.view";
 try {
   const kept = JSON.parse(localStorage.getItem(VIEW)) || {};
+  // kept by a page from before 2026-12-25: its North indicator was on from the start, where a Zeus3 has it off
+  if (kept.v !== 2) delete kept.northIndicator;
   for (const key of Object.keys(view)) if (typeof kept[key] === typeof view[key]) view[key] = kept[key];
 } catch (error) {
   // nothing kept, or no storage: as from the start
 }
 addEventListener("pagehide", () => {
   try {
-    localStorage.setItem(VIEW, JSON.stringify(view));
+    localStorage.setItem(VIEW, JSON.stringify({ ...view, v: 2 }));
   } catch (error) {
     // not kept
   }
@@ -159,13 +168,23 @@ void main() {
   gl_FragColor = texture2D(colours, vec2((strength + 0.5) / 64.0, 0.5));
 }`;
 
-// the plotter's palettes: red on black, red on white, green, yellow
+// the plotter's palettes, which it numbers: red on black, red on white, green with purple, yellow with light blue. `danger` is
+// the colour of a dangerous vessel, which a Zeus3 changes with the palette so that it stands out
 const PALETTES = [
-  { name: "Red on black", back: "#000", colours: COLOURS },
-  { name: "Red on white", back: "#fff", colours: COLOURS },
-  { name: "Green", back: "#000", colours: COLOURS.map(([r, g, b, a]) => [0, Math.max(r, g), 0, a]) },
-  { name: "Yellow", back: "#000", colours: COLOURS.map(([r, g, b, a]) => [Math.max(r, g), Math.max(r, g), 0, a]) },
+  { name: "1", about: "red on black", back: "#000", colours: COLOURS, danger: "#ffd800" },
+  { name: "2", about: "red on white", back: "#fff", colours: ON_WHITE, danger: "#d020e0" },
+  { name: "3", about: "green and purple", back: "#000", colours: twoTone([150, 30, 165, 255], [0, 190, 20, 255]), danger: "#ffd800" },
+  { name: "4", about: "yellow and light blue", back: "#000", colours: twoTone([0, 165, 205, 255], [230, 220, 0, 255]), danger: "#ff3020" },
 ];
+const light = () => !view.chart && view.palette === 1;
+
+/* The small sample beside a palette's number: a few weak echoes and a strong one */
+function sample({ back, colours }) {
+  const rgb = (i) => `rgb(${colours[i].slice(0, 3)})`;
+  return `<svg viewBox="0 0 64 20" width="64" height="20" aria-hidden="true"><path fill="${back}" d="M0 0h64v20H0z"/>
+    <path fill="${rgb(3)}" d="M6 5h9v2H6zM22 13h8v2h-8z"/><path fill="${rgb(9)}" d="M14 12l9-4v3l-8 4zM30 4h7v3h-7z"/>
+    <path fill="${rgb(15)}" d="M42 4l6-3h13v14l-4 4H46l-4-5z"/></svg>`;
+}
 
 const echoColours = () => (view.chart ? OVERLAY_PALETTES[view.overlayPalette] || OVERLAY_PALETTES.Red : PALETTES[view.palette].colours);
 
@@ -261,7 +280,7 @@ function rangeText(it, range) {
 function distance(metres, range, metric) {
   if (metric) return String(Math.round(metres));
   const parts = Math.round((metres / NM) * 32);
-  if (parts >= 32) return String(Math.round((metres / NM) * 2) / 2);
+  if (parts >= 32) return String(Math.round((metres / NM) * 100) / 100);
   let [top, under] = [parts, 32];
   while (top % 2 === 0 && top > 0) [top, under] = [top / 2, under / 2];
   return `${top}/${under}`;
@@ -271,8 +290,8 @@ function scale(pane, width, height, x, y, pixels, range) {
   const c = pane.overlay.getContext("2d");
   c.clearRect(0, 0, width, height);
   c.lineWidth = 1;
-  c.strokeStyle = "#777";
-  c.fillStyle = "#999";
+  c.strokeStyle = light() ? "#aaa" : "#777";
+  c.fillStyle = light() ? "#666" : "#999";
   c.font = "20px Open Sans, Segoe UI, sans-serif";
   c.textAlign = "center";
   c.textBaseline = "middle";
@@ -298,8 +317,8 @@ function scale(pane, width, height, x, y, pixels, range) {
   }
   // Symbology off leaves the echoes only
   if (!view.symbology) return;
-  // at 3 nm a Zeus3 rings every mile
-  const rings = range <= NM / 4 + 1 ? 2 : Math.abs(range - 3 * NM) < 30 ? 3 : 4;
+  // a Zeus3 divides 3/4, 1.5, 3 and 6 nm in three, and the short ranges in two
+  const rings = range <= NM / 4 + 1 ? 2 : [0.75, 1.5, 3, 6].some((nm) => Math.abs(range / NM - nm) < 0.02) ? 3 : 4;
   const beyond = Math.floor((Math.hypot(width, height) / pixels) * rings);
   for (let i = 1; i <= beyond; i++) {
     const r = (pixels * i) / rings;
@@ -308,15 +327,38 @@ function scale(pane, width, height, x, y, pixels, range) {
       c.arc(x, y, r, 0, 2 * Math.PI);
       c.stroke();
     }
-    const at = [x + r * Math.sin(2.6), y - r * Math.cos(2.6)];
-    if (view.markers && at[0] < width - 20 && at[1] < height - 20) c.fillText(distance((range * i) / rings, range, rangeText(pane, range).endsWith(" m")), at[0] + 16, at[1]);
+    // just inside its ring, as on a Zeus3
+    const at = [x + (r - 14) * Math.sin(2.3), y - (r - 14) * Math.cos(2.3)];
+    if (view.markers && at[0] < width - 20 && at[1] < height - 20) c.fillText(distance((range * i) / rings, range, rangeText(pane, range).endsWith(" m")), at[0], at[1]);
   }
-  // the bearing scale: a circle with its sides cut straight, inside the pane
-  const side = width / 2 - 36;
-  const radius = Math.max(height / 2 - 28, 60);
+  // the bearing scale: a band round the circle of the range in the middle of the pane. It stays there when the boat is moved
+  // down to look ahead, as on a Zeus3; in a narrow pane its sides are cut straight
+  const ink = light() ? "#000" : "#fff";
+  const side = width / 2 - 46;
+  const radius = pixels;
   const middle = height / 2 + 6;
-  c.strokeStyle = "#ccc";
-  c.fillStyle = "#fff";
+  const BAND = 13;
+  if (view.compass) {
+    c.lineWidth = BAND;
+    c.strokeStyle = light() ? "#eee" : "#1d1d1d";
+    c.beginPath();
+    c.arc(x, middle, radius + BAND / 2, 0, 2 * Math.PI);
+    c.stroke();
+    c.lineWidth = 1;
+    c.strokeStyle = light() ? "#888" : "#aaa";
+    c.beginPath();
+    c.arc(x, middle, radius, 0, 2 * Math.PI);
+    c.stroke();
+  }
+  // from the boat to the scale, wherever the boat is in the pane
+  const toScale = (a) => {
+    const [sin, cos] = [Math.sin(a), Math.cos(a)];
+    const up = y - middle;
+    const toCircle = up * cos + Math.sqrt(Math.max(radius * radius - up * up * sin * sin, 0));
+    return Math.min(toCircle, Math.abs(sin) > 1e-6 ? side / Math.abs(sin) : Infinity);
+  };
+  c.strokeStyle = light() ? "#000" : "#ccc";
+  c.fillStyle = ink;
   c.font = "16px Open Sans, Segoe UI, sans-serif";
   // where the bow and north stand on the screen, in degrees clockwise from the top
   const bow = turned(pane) * 360;
@@ -326,17 +368,13 @@ function scale(pane, width, height, x, y, pixels, range) {
   for (let degrees = 0; view.compass && degrees < 360; degrees += 15) {
     const a = ((degrees + zero) * Math.PI) / 180;
     const [sin, cos] = [Math.sin(a), Math.cos(a)];
-    // from the boat to the scale, wherever the boat is in the pane
-    const up = y - middle;
-    const toCircle = up * cos + Math.sqrt(Math.max(radius * radius - up * up * sin * sin, 0));
-    const toSide = Math.abs(sin) > 1e-6 ? side / Math.abs(sin) : Infinity;
-    const r = Math.min(toCircle, toSide);
+    const r = toScale(a);
     const long = degrees % 45 === 0;
     c.beginPath();
     c.moveTo(x + r * sin, y - r * cos);
-    c.lineTo(x + (r - (long ? 16 : 8)) * sin, y - (r - (long ? 16 : 8)) * cos);
+    c.lineTo(x + (r + (long ? BAND + 3 : BAND - 3)) * sin, y - (r + (long ? BAND + 3 : BAND - 3)) * cos);
     c.stroke();
-    if (long) c.fillText(String(degrees).padStart(3, "0"), x + (r + 15) * sin, y - (r + 13) * cos);
+    if (long) c.fillText(String(degrees).padStart(3, "0"), x + (r + BAND + 17) * sin, y - (r + BAND + 13) * cos);
   }
   if (view.northIndicator && pane.heading !== null) {
     const a = (north * Math.PI) / 180;
@@ -363,12 +401,12 @@ function scale(pane, width, height, x, y, pixels, range) {
     }
   }
   if (!view.headingLine) return;
-  c.strokeStyle = "#fff";
+  c.strokeStyle = ink;
   c.lineWidth = 1.5;
   c.beginPath();
   c.moveTo(x, y);
-  // to the range, as a Zeus3 draws it, not on to the bearing scale
-  const long = Math.min(pixels, y - middle + radius);
+  // to the bearing scale, as a Zeus3 draws it
+  const long = toScale((bow * Math.PI) / 180);
   c.lineTo(x + long * Math.sin((bow * Math.PI) / 180), y - long * Math.cos((bow * Math.PI) / 180));
   c.stroke();
 }
@@ -565,7 +603,11 @@ function turned(it) {
   return (((it.heading - up + 360) % 360) / 360);
 }
 
-/* Weather and Bird show everything; else the plotter's threshold, in the radar's strengths */
+/* Up to which of the fifteen strengths the plotter's threshold hides at 0, 10, 20 ... 100 %: 0 to 60 % compared with the Zeus3 on the
+   live Halo20+ (2026-12-25), the rest in line with them */
+const HIDES = [0, 2, 3, 4, 6, 8, 10, 11, 12, 13, 14];
+
+/* Weather and Bird show everything; else the plotter's threshold, in percent */
 const threshold = (it) => (it.halo && [4, 5].includes(value(it, "mode")) ? 0 : it.threshold);
 
 function frame() {
@@ -581,7 +623,8 @@ function frame() {
     // what the screen's scale stands for: on the chart its own zoom
     const shown = (view.chart && it.chartRange) || range;
     const x = w / 2;
-    const y = view.chart ? h / 2 : view.lookAhead ? h * 0.83 : h / 2 + 6;
+    // looking ahead the boat stands low in the bearing scale, which itself stays where it is
+    const y = view.chart ? h / 2 : h / 2 + 6 + (view.lookAhead ? Math.min((h / 2) * RANGE_SHARE, (w / 2) * 1.2) * 0.78 : 0);
     // on the chart the range reaches from the boat to the side edge, as a Zeus3 picks it
     const pixels = view.chart ? w / 2 : Math.min((h / 2) * RANGE_SHARE, (w / 2) * 1.2);
     if (view.chart) plotterLayer.follow();
@@ -605,7 +648,7 @@ function frame() {
     if ((!transmitting && !saving(it)) || scenes?.radarLost) it.picture?.clear();
     it.echoes.classList.toggle("frozen", !transmitting && saving(it));
     it.echoes.hidden = view.chart && !(view.overlay && boat && it.heading !== null);
-    it.picture?.draw(x, y, pixels * ((it.spokeRange || range) / shown), turned(it), Math.round(threshold(it) * 0.08));
+    it.picture?.draw(x, y, pixels * ((it.spokeRange || range) / shown), turned(it), HIDES[Math.round(threshold(it) / 10)]);
   }
   requestAnimationFrame(frame);
 }
@@ -698,9 +741,28 @@ function show() {
     const ring = timer(it);
     if (ring !== it.ringShown) it.element.querySelector(".timer").innerHTML = it.ringShown = ring;
   }
-  // an SVG element has no `hidden` property: the attribute itself is set
-  $("saving").toggleAttribute("hidden", !panes.some(saving));
+  statusIcons();
   size();
+}
+
+/* The status icons of a Zeus3's top bar. Every state differs in shape or movement, never in colour alone: no GPS takes the satellite
+   away and puts a warning triangle, no radar takes the radar icon away, and a radar in standby blinks a pause sign. The elements stay
+   in the page and only their classes change, or the turning sweep would start again at every poll (UI lessons). */
+function statusIcons() {
+  // an SVG element has no `hidden` property: the attribute itself is set
+  const showIf = (id, on) => $(id).toggleAttribute("hidden", !on);
+  const it = panes[active];
+  const none = view.plotter === NO_PLOTTER;
+  const power = it ? value(it, "power") : undefined;
+  const there = Boolean(it) && !scenes?.radarLost && !it.lost && power > 0;
+  const gps = plotterLayer.gpsFix();
+  showIf("icon-gps", !none && gps);
+  showIf("icon-warning", !none && !gps);
+  showIf("icon-radar", !none && there);
+  $("icon-radar").classList.toggle("turning", power === 2);
+  showIf("saving", panes.some(saving));
+  showIf("icon-net", !none && navigator.onLine);
+  document.querySelector("header").classList.toggle("alarm", !none && !gps);
 }
 
 /* While Power Save stands by: the time until the radar transmits again, and a ring that fills as it passes */
@@ -995,7 +1057,7 @@ function choosePlotter(name) {
 // not offered yet
 const LATER = ["Zeus S"];
 const SECTORS = [1, 2, 3, 4].map((n) => `noTransmitSector${n}`);
-const MODE_SHORT = { 0: "Cus", 1: "Hbr", 2: "OfSh", 4: "Wthr", 5: "Bird" };
+const MODE_SHORT = { 0: "Cus", 1: "Hbr", 2: "OfSh", 4: "Wx", 5: "Bird" };
 // names the plotter uses where the radar's differ
 const NAMES = {
   gain: "Gain", sea: "Sea clutter", rain: "Rain clutter", mode: "Mode", seaState: "Sea state",
@@ -1057,7 +1119,20 @@ function warn(text) {
   app.append(window_);
 }
 
+/* The paper of the picture and of the data panel: palette 2 is black on white */
+function paper() {
+  for (const it of all) it.element.style.background = view.chart ? "" : PALETTES[view.palette].back;
+  document.body.classList.toggle("light", light());
+}
+
+const swatch = (button, palette) => {
+  button.classList.add("swatch");
+  button.insertAdjacentHTML("beforeend", sample(palette));
+  return button;
+};
+
 function refresh() {
+  paper();
   pauseWithMenu();
   show();
   panes.forEach(popup);
@@ -1497,6 +1572,8 @@ const PAGES = {
         ? absent(name, "not yet")
         : item(name, "", () => choosePlotter(name), { className: view.plotter === name ? "chosen" : "" }),
     ),
+  // the radar's own menu, one step down while a cursor stands on the picture
+  radar: (it) => PAGES.main(it),
   main(it) {
     if (view.chart)
       return [
@@ -1659,9 +1736,7 @@ const PAGES = {
       ? item("True motion", "", () => warn("True motion mode is not allowed under Head-up mode"))
       : absent("True motion", "not simulated yet"),
   ],
-  threshold: (it) => [
-    bar("Threshold", 0, 100, 10, it.threshold, "%", (v) => (it.threshold = v)),
-  ],
+  threshold: (it) => [thresholdKeys(it, "menu")],
   // the plotter's list
   trails: (it) => [
     ...Object.entries(TRAILS).map(([v, text]) =>
@@ -1671,7 +1746,7 @@ const PAGES = {
   ],
   doppler: (it) => [
     ...options(it, "doppler"),
-    value(it, "doppler") ? to("Settings", "dopplerSettings") : absent("Settings", "VelocityTrack is off"),
+    value(it, "doppler") ? to("Settings...", "dopplerSettings") : absent("Settings...", "VelocityTrack is off"),
   ],
   // the radar takes metres a second; a plotter shows knots
   dopplerSettings: (it) => [
@@ -1686,13 +1761,11 @@ const PAGES = {
   ],
   palette: () =>
     PALETTES.map((palette, i) =>
-      item(palette.name, "", () => {
+      swatch(item(palette.name, "", () => {
         view.palette = i;
-        for (const it of all) {
-          it.picture?.paint(echoColours());
-          it.element.style.background = palette.back;
-        }
-      }, { className: view.palette === i ? "chosen" : "" }),
+        for (const it of all) it.picture?.paint(echoColours());
+        paper();
+      }, { className: view.palette === i ? "chosen" : "", title: palette.about }), palette),
     ),
   sources,
   // as on a Zeus3: Home, Settings, then the group
@@ -1782,6 +1855,7 @@ const PAGES = {
 
 /* The name shown above an opened page; a setting's own page is named after the setting */
 const MENU_TITLES = {
+  radar: "Radar",
   scenario: "Scenario",
   advanced: "Advanced",
   doppler: "VelocityTrack",
@@ -1836,10 +1910,14 @@ function menu() {
   const [page, id] = (path[path.length - 1] || "main").split(":");
   if (page !== "adjust") it.draft = null;
   if (page !== "markerAdjust") plotterLayer.adjust(-1);
+  // with a cursor on the picture a Zeus3 shows the cursor's own menu; the radar's is under More
+  const forCursor = !path.length && plotterLayer.layer.on && plotterLayer.layer.cursor;
   const items = PAGES[page](it, id).filter(Boolean);
-  // with a cursor on the picture the menu begins with what a Zeus3 offers for it
-  if (!path.length && plotterLayer.layer.on && plotterLayer.layer.cursor) {
-    items.unshift(
+  if (forCursor) {
+    const last = items[items.length - 1];
+    items.splice(
+      0,
+      items.length,
       ...[
         item("Clear cursor", "", () => {
           $("menu").hidden = true;
@@ -1850,6 +1928,11 @@ function menu() {
             $("menu").hidden = true;
             plotterLayer.showDetails();
           }, { disabled: !plotterLayer.hasVessel() }),
+        absent("New waypoint", "no charts or routes here"),
+        absent("Goto cursor", "no charts or routes here"),
+        absent("Watch target"),
+        to("More", "radar"),
+        last?.className === "stop" ? last : null,
       ].filter(Boolean),
     );
   }
@@ -1987,27 +2070,40 @@ function thresholdSlider(it) {
   window_.onclick = (event) => {
     if (event.target === window_) window_.remove();
   };
-  const slider = make("input", "", { type: "range", min: 0, max: 100, step: 10 });
-  slider.value = it.threshold;
-  slider.setAttribute("aria-label", "Threshold");
-  const figure = make("p", `${it.threshold}%`);
-  const to = (v) => {
-    it.threshold = Math.min(100, Math.max(0, v));
-    slider.value = it.threshold;
-    figure.textContent = `${it.threshold}%`;
-    refresh();
-  };
-  slider.oninput = () => to(Number(slider.value));
   const box = make("div", "", { className: "upright" });
-  box.append(
-    make("h2", "Threshold"),
-    make("button", "+", { type: "button", onclick: () => to(it.threshold + 10) }),
-    slider,
-    make("button", "\u2212", { type: "button", onclick: () => to(it.threshold - 10) }),
-    figure,
-  );
+  box.append(make("h2", "Threshold"), thresholdKeys(it));
   window_.append(box);
   app.append(window_);
+}
+
+/* The slider itself, in the menu and in the panel's window: the figure stands above the handle, and a key goes at the end it would pass */
+function thresholdKeys(it) {
+  const box = make("div", "", { className: "threshold" });
+  const slider = make("input", "", { type: "range", min: 0, max: 100, step: 10 });
+  slider.setAttribute("aria-label", "Threshold");
+  const figure = make("output", "");
+  const more = make("button", "+", { type: "button", title: "More", onclick: () => to(it.threshold + 10) });
+  const less = make("button", "\u2212", { type: "button", title: "Less", onclick: () => to(it.threshold - 10) });
+  const draw = () => {
+    slider.value = it.threshold;
+    figure.textContent = `${it.threshold}%`;
+    // the handle is 44 high and runs inside the track
+    figure.style.bottom = `calc(${it.threshold / 100} * (100% - 44px) + 46px)`;
+    more.style.visibility = it.threshold >= 100 ? "hidden" : "";
+    less.style.visibility = it.threshold <= 0 ? "hidden" : "";
+  };
+  const to = (v) => {
+    it.threshold = Math.min(100, Math.max(0, v));
+    draw();
+    show();
+    plotterLayer.render(true);
+  };
+  slider.oninput = () => to(Number(slider.value));
+  const track = make("div", "", { className: "track" });
+  track.append(slider, figure);
+  box.append(more, track, less);
+  draw();
+  return box;
 }
 
 /* A value of the data window opens its list, as on a Zeus3; the chosen one has a tick */
@@ -2159,7 +2255,8 @@ function facts(it) {
       seaState: free && opens("seaState"),
     },
     ir: word("interferenceRejection"),
-    th: `${it.threshold}%`,
+    th: `${threshold(it)}%`,
+    trail: value(it, "targetTrails") ? (TRAILS[value(it, "targetTrails")] ?? now(it, "targetTrails")) : "",
     te: word("targetExpansion"),
     sea: word("seaState"),
     zones: ZONES.map(zone),
@@ -2176,10 +2273,15 @@ async function start() {
     setting: valueDialog,
     held: () => held,
     transmitting: (pane) => value(pane, "power") === 2,
+    ink: () => (light() ? "#000" : "#fff"),
+    danger: () => (view.chart ? PALETTES[0] : PALETTES[view.palette]).danger,
+    range: () => (panes[active] ? value(panes[active], "range") : 0) || NM,
     adjustOpen: () => !$("menu").hidden && String(path[path.length - 1]).startsWith("markerAdjust"),
   });
   view.relativeBearings = plotterLayer.layer.bearings === "R";
   plotterLayer.showAis(view.ais);
+  // the GPS icon needs own ship's position, with or without the layer
+  plotterLayer.follow();
   fit();
   addEventListener("resize", fit);
   offer = await askOffer();
@@ -2254,7 +2356,11 @@ async function start() {
   for (const end of ["pointerup", "pointercancel"]) addEventListener(end, () => (held = false), true);
   // the room changes with the window, and when the menu opens or closes
   new ResizeObserver(size).observe($("panes").parentElement);
-  setInterval(() => ($("clock").textContent = new Date().toLocaleTimeString("en-GB")), 500);
+  setInterval(() => {
+    $("clock").textContent = new Date().toLocaleTimeString("en-GB");
+    // the depth stands beside the clock, as on a Zeus3
+    $("depth").textContent = view.plotter === NO_PLOTTER ? "" : plotterLayer.depthText();
+  }, 500);
   requestAnimationFrame(frame);
   await askScenes();
   setInterval(() => askScenes(), 1000);

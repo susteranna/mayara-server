@@ -98,8 +98,28 @@ main { position: relative; flex: 1; display: flex; min-height: 0; }
 #menu .slider.vertical button.nudge { width: 56px; height: 56px; min-height: 56px; border-radius: 28px; font-size: 30px;
   text-align: center; justify-content: center; padding: 0; margin: 0; flex: none; }
 /* Power Save: the clock in the top bar, the frozen grey picture, the timer beside the gain, and its settings window */
-#saving { margin-right: 8px; }
-#saving[hidden] { display: none; }
+/* The status icons of a Zeus3's top bar, left of the clock (plotter.js, statusIcons()) */
+#status { display: flex; align-items: center; margin-right: 14px; }
+#status > * { flex: none; margin-right: 7px; }
+#status [hidden] { display: none; }
+#depth { margin-left: 12px; }
+#depth:empty { display: none; }
+#icon-radar { position: relative; width: 22px; height: 22px; }
+#icon-radar i { position: absolute; inset: 0; border-radius: 50%; }
+/* the sweep: two rings that fade behind the beam, and the boat in the middle */
+#icon-radar .sweep { background: conic-gradient(rgba(255, 255, 255, 0.25), #fff);
+  -webkit-mask: radial-gradient(circle, #000 0 1.5px, transparent 2px 4.5px, #000 5px 6px, transparent 6.5px 8.5px, #000 9px 10.5px, transparent 11px);
+  mask: radial-gradient(circle, #000 0 1.5px, transparent 2px 4.5px, #000 5px 6px, transparent 6.5px 8.5px, #000 9px 10.5px, transparent 11px); }
+#icon-radar .pause { background: linear-gradient(90deg, transparent 6px, #fff 6px 9.5px, transparent 9.5px 12.5px, #fff 12.5px 16px, transparent 16px) center / 22px 11px no-repeat;
+  box-shadow: inset 0 0 0 1.5px #fff; }
+/* transmitting it turns, once in 3.3 s whatever the antenna does; in standby two seconds of pause sign, two seconds of resting sweep */
+#icon-radar.turning .sweep { animation: icon-turn 3.3s linear infinite; will-change: transform; }
+#icon-radar.turning .pause { display: none; }
+#icon-radar:not(.turning) .pause { animation: icon-blink 4s step-end infinite; }
+#icon-radar:not(.turning) .sweep { animation: icon-blink 4s step-end -2s infinite; }
+@keyframes icon-turn { to { transform: rotate(360deg); } }
+@keyframes icon-blink { 0% { opacity: 1; } 50% { opacity: 0; } }
+header.alarm { background: #6a2e00; }
 .pane canvas.frozen { filter: grayscale(1) brightness(1.5); }
 .timer { position: absolute; right: 92px; top: 6px; display: flex; align-items: center; font-size: 22px; pointer-events: none;
   transform: scale(var(--k, 1)); transform-origin: top right; }
@@ -139,7 +159,7 @@ html, body { touch-action: pan-x pan-y; -webkit-user-select: none; -webkit-touch
 /* The plotter layer (plotter-layer.js): a data window in the menu's room, a data bar in a column of its own, and a cursor box on the picture.
    The picture keeps its size; an open menu covers the data window, as on a Zeus3, and not the bar. */
 #layer-bar, #layer-window { display: none; }
-body.layer #layer-bar { display: block; order: 3; flex: none; width: 190px; padding: 0 8px; background: #000; overflow: hidden; }
+body.layer #layer-bar { display: flex; flex-direction: column; order: 3; flex: none; width: 190px; height: var(--side, 100%); padding: 0 8px; background: #000; overflow: hidden; }
 /* the data window's column is there with the layer on, shown or not: the picture does not move when it is switched */
 body.layer #layer-window { display: block; visibility: hidden; order: 2; flex: none; width: 280px; height: var(--side, 100%); margin-right: auto; overflow: hidden; background: #000;
   border: 3px solid #f08c00; font-size: 15px; line-height: 1.25; }
@@ -180,10 +200,12 @@ body.layer-window:not(.dual) .pane.active { border-right-color: transparent; }
 #layer-window .ais .grid .v { font-weight: 600; }
 #layer-window .ais .grid .u { margin-left: 4px; color: #888; }
 #layer-window .none { color: #aaa; font-weight: 400; font-size: 13px; }
-#layer-bar .item { padding-top: 8px; border-bottom: 1px solid #333; }
+/* seven fields as high together as the radar picture, as on a Zeus3 */
+#layer-bar .item { flex: 1; min-height: 0; display: flex; flex-direction: column; padding-top: 6px; border-bottom: 1px solid #333; }
+#layer-bar .item:last-child { border-bottom: 0; }
 #layer-bar .top { display: flex; justify-content: space-between; font-size: 15px; color: #ddd; }
 #layer-bar .top span:last-child { color: #aaa; }
-#layer-bar .value { font-size: 40px; font-weight: 700; text-align: center; min-height: 52px; line-height: 52px; white-space: nowrap; }
+#layer-bar .value { flex: 1; display: flex; align-items: center; justify-content: center; font-size: 44px; line-height: 1; font-weight: 700; white-space: nowrap; }
 #layer-bar .value .none { font-size: 15px; font-weight: 400; }
 #layer-bar .pos { display: flex; flex-direction: column; font-size: 16px; line-height: 24px; }
 #layer-bar .pos b { font-weight: 600; white-space: nowrap; }
@@ -193,7 +215,12 @@ body.layer-window:not(.dual) .pane.active { border-right-color: transparent; }
 body.tall #panes, body.tall.layer #panes { margin: 0 auto; }
 body.tall.layer #layer-window { position: absolute; left: 0; top: var(--side); width: 60%; height: auto; bottom: 0; margin: 0; border-left: 3px solid #f08c00; }
 body.tall.layer-window .pane.active { border-right-color: #f08c00; }
-body.tall.layer #layer-bar { position: absolute; right: 0; top: var(--side); bottom: 0; width: 40%; }
+body.tall.layer #layer-bar { position: absolute; right: 0; top: var(--side); bottom: 0; width: 40%; height: auto; }
+/* there each field is one line: name and unit, then the figure */
+body.tall #layer-bar .item { flex-direction: row; align-items: center; padding-top: 0; }
+body.tall #layer-bar .top { flex: 1; }
+body.tall #layer-bar .value { flex: none; width: 170px; justify-content: flex-end; font-size: 24px; }
+body.tall #depth { display: none; }
 /* the Home page: the gearwheel of the Zeus3 before "Settings" */
 #menu button.gear { display: flex; align-items: center; justify-content: flex-end; gap: 14px; }
 #menu button.gear svg { flex: none; }
@@ -202,8 +229,31 @@ body.tall.layer #layer-bar { position: absolute; right: 0; top: var(--side); bot
 #clear-cursor[hidden], #app:has(#menu:not([hidden])) #clear-cursor { display: none; }
 .window .upright { width: 190px; display: flex; flex-direction: column; align-items: center; background: #3a444d; padding: 8px 0 4px; }
 .window .upright button { width: 56px; height: 56px; border-radius: 28px; font-size: 32px; background: none; border: 2px solid #aaa; }
-.window .upright input { writing-mode: vertical-lr; direction: rtl; width: 56px; height: 46vh; margin: 8px 0; accent-color: #8ab000; }
-.window .upright p { padding: 6px 0 0; }
+/* the Zeus3's threshold: an upright slider with a broad orange handle, its figure just above the handle */
+.threshold { display: flex; flex-direction: column; align-items: center; padding: 6px 0; }
+.threshold > button, #menu .threshold > button { width: 56px; min-height: 56px; height: 56px; margin: 0; padding: 0; border-radius: 28px; text-align: center; font-size: 32px;
+  background: none; border: 2px solid #aaa; box-shadow: none; }
+.threshold .track { position: relative; width: 150px; height: 420px; margin: 8px 0; }
+.window .threshold .track { height: 340px; }
+.threshold .track::before { content: ""; position: absolute; left: 72px; top: 0; bottom: 0; width: 6px; border: 1px solid #666; background: #101418; }
+.threshold .track input, #menu .threshold .track input { position: absolute; left: 0; top: 0; width: 150px; height: 100%; margin: 0; writing-mode: vertical-lr; direction: rtl;
+  -webkit-appearance: none; appearance: none; background: none; }
+.threshold input::-webkit-slider-thumb { -webkit-appearance: none; width: 130px; height: 44px; border-radius: 3px; border: 0;
+  background: linear-gradient(transparent 21px, #fff 21px 23px, transparent 23px) center / 40px 44px no-repeat, linear-gradient(#ffb040, #c86a00); }
+.threshold input::-moz-range-thumb { width: 130px; height: 44px; border-radius: 3px; border: 0;
+  background: linear-gradient(transparent 21px, #fff 21px 23px, transparent 23px) center / 40px 44px no-repeat, linear-gradient(#ffb040, #c86a00); }
+.threshold output, #menu .threshold output { position: absolute; left: 12px; padding: 0; font-size: 20px; pointer-events: none; }
+/* the palettes: a number and a small sample */
+#menu button.swatch { display: flex; align-items: center; justify-content: flex-end; }
+#menu button.swatch svg { margin-left: 16px; }
+/* palette 2: the picture and the data panel are black on white */
+body.light .pane .title, body.light .pane .standby, body.light .timer { color: #000; text-shadow: none; }
+body.light .dials text { fill: #333; }
+body.light #layer-window { background: #fff; color: #000; }
+body.light #layer-window .radar .l { color: #555; }
+body.light #layer-window .ais h4 { background: #777; color: #fff; }
+body.light #layer-window .ais h4.danger { background: #ffff80; color: #000; }
+body.light #layer-window .ais.selected { outline-color: #000; }
 .ais-details .page { width: 100%; height: 100%; display: flex; flex-direction: column; background: #000; }
 .ais-details .scroll p.name { padding: 8px 16px; font-size: 24px; color: #fff; }
 .ais-details .lost { padding: 0 16px; color: #ffd800; }
