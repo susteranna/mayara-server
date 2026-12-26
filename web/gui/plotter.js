@@ -33,11 +33,11 @@ const OVERLAY_PALETTES = {
 const TRANSPARENCY = 15; // the slider's end, "Max"; its start is "Min"
 
 // past the strengths: as the strongest up to where this radar's legend starts its trails, but VelocityTrack's two kinds
-// in the plotter's colours (yellow approaching, purple going away; red stays what is still or moves with us), then the
+// in the plotter's colours, measured on a Zeus3 with palette 1 (yellow approaching, dark blue going away; red stays what is still or moves with us), then the
 // 32 ages of a target trail in mayara's grey, newest first
 const SHADES = 64;
-const APPROACHING = [255, 216, 0, 255];
-const RECEDING = [170, 40, 220, 255];
+const APPROACHING = [255, 238, 0, 255];
+const RECEDING = [0, 64, 107, 255];
 const shades = (colours, trails, legend = {}) => {
   // a trail fades from white to grey on black, and from dark to light grey on white
   const trail = colours === ON_WHITE ? (age) => 70 + 5 * age : (age) => 255 - 6 * age;
@@ -290,8 +290,10 @@ function scale(pane, width, height, x, y, pixels, range) {
   const c = pane.overlay.getContext("2d");
   c.clearRect(0, 0, width, height);
   c.lineWidth = 1;
-  c.strokeStyle = light() ? "#aaa" : "#777";
-  c.fillStyle = light() ? "#666" : "#999";
+  // rings, their figures and the bearing scale are see-through, so that land runs on under them, as on a Zeus3 (measured)
+  const veil = (strength) => `rgba(${light() ? "0, 0, 0" : "255, 255, 255"}, ${strength})`;
+  c.strokeStyle = veil(0.28);
+  c.fillStyle = veil(0.49);
   c.font = "20px Open Sans, Segoe UI, sans-serif";
   c.textAlign = "center";
   c.textBaseline = "middle";
@@ -337,15 +339,15 @@ function scale(pane, width, height, x, y, pixels, range) {
   const side = width / 2 - 46;
   const radius = pixels;
   const middle = height / 2 + 6;
-  const BAND = 13;
+  const BAND = radius * 0.05;
   if (view.compass) {
     c.lineWidth = BAND;
-    c.strokeStyle = light() ? "#eee" : "#1d1d1d";
+    c.strokeStyle = veil(0.05);
     c.beginPath();
     c.arc(x, middle, radius + BAND / 2, 0, 2 * Math.PI);
     c.stroke();
     c.lineWidth = 1;
-    c.strokeStyle = light() ? "#888" : "#aaa";
+    c.strokeStyle = veil(0.47);
     c.beginPath();
     c.arc(x, middle, radius, 0, 2 * Math.PI);
     c.stroke();
@@ -363,8 +365,8 @@ function scale(pane, width, height, x, y, pixels, range) {
   // where the bow and north stand on the screen, in degrees clockwise from the top
   const bow = turned(pane) * 360;
   const north = bow - (pane.heading || 0);
-  // the scale reads true bearings, or bearings from the bow
-  const zero = view.relativeBearings || pane.heading === null ? bow : north;
+  // the scale reads true or magnetic bearings, as the Bearings setting says, or bearings from the bow
+  const zero = view.relativeBearings || pane.heading === null ? bow : north + plotterLayer.scaleOffset();
   for (let degrees = 0; view.compass && degrees < 360; degrees += 15) {
     const a = ((degrees + zero) * Math.PI) / 180;
     const [sin, cos] = [Math.sin(a), Math.cos(a)];
@@ -402,7 +404,7 @@ function scale(pane, width, height, x, y, pixels, range) {
   }
   if (!view.headingLine) return;
   c.strokeStyle = ink;
-  c.lineWidth = 1.5;
+  c.lineWidth = 1;
   c.beginPath();
   c.moveTo(x, y);
   // to the bearing scale, as a Zeus3 draws it
@@ -411,16 +413,35 @@ function scale(pane, width, height, x, y, pixels, range) {
   c.stroke();
 }
 
-function dial(letter, text, share) {
-  // "Mode" is a word, the others one letter
-  const word = letter.length > 1;
-  const angle = Math.PI * (1 + share);
-  const end = `${34 + 20 * Math.cos(angle)} ${24 + 20 * Math.sin(angle)}`;
-  return `<svg width="76" height="42" viewBox="0 0 76 42">
-    <path d="M14 24A20 20 0 0 1 54 24" fill="none" stroke="#555" stroke-width="4"/>
-    <path d="M14 24A20 20 0 0 1 ${end}" fill="none" stroke="#1a9a1a" stroke-width="4"/>
-    <text x="${word ? 0 : 6}" y="38" fill="#bbb" font-size="${word ? 15 : 17}" text-anchor="${word ? "start" : "middle"}">${letter}</text>
-    <text x="${word ? 58 : 38}" y="38" fill="#bbb" font-size="15" text-anchor="middle">${text}</text></svg>`;
+/* A dial as on a Zeus3: a thin arc of 156 degrees with a hook at both ends, and round it a thick band over a part of it:
+   up to the value, all of it in green for automatic gain, nothing for automatic sea clutter, and for the mode a block
+   that moves up one step per mode */
+const DIAL = { x: 83, y: 30, start: 192, sweep: 156 };
+
+function dial(letter, text, [from, to], green) {
+  const at = (radius, share) => {
+    const angle = ((DIAL.start - DIAL.sweep * share) * Math.PI) / 180;
+    return `${(DIAL.x + radius * Math.cos(angle)).toFixed(1)} ${(DIAL.y - radius * Math.sin(angle)).toFixed(1)}`;
+  };
+  const band = to > from ? `<path d="M${at(25.8, from)}A25.8 25.8 0 0 1 ${at(25.8, to)}" fill="none" stroke="${green ? "#118a11" : "#a8a8a8"}" stroke-width="5"/>` : "";
+  // narrower letters, as the plotter's own, so that AUTO fits in the arc
+  const word = (x, anchor, what) => `<text transform="translate(${x} ${DIAL.y + 6}) scale(0.86 1)" fill="#b4b4b4" font-size="19" text-anchor="${anchor}">${what}</text>`;
+  return `<svg width="118" height="53" viewBox="0 0 118 53">
+    <path d="M${at(28, 0)}L${at(21.7, 0)}A21.7 21.7 0 0 1 ${at(21.7, 1)}L${at(28, 1)}" fill="none" stroke="#a0a0a0" stroke-width="1.3"/>
+    ${band}${word(DIAL.x - 35, "end", letter)}${word(DIAL.x + 1, "middle", text)}</svg>`;
+}
+
+/* Which part of its dial has the band */
+function dialBand(it, id) {
+  const control = it.controls[id] || {};
+  if (lost(it)) return [0, 0];
+  if (id === "mode") {
+    const modes = it.definitions.mode?.validValues ?? Object.keys(MODE_SHORT).map(Number);
+    const step = modes.indexOf(control.value);
+    return step < 0 ? [0, 0] : [step / modes.length, (step + 1) / modes.length];
+  }
+  if (control.auto) return id === "gain" ? [0, 1] : [0, 0];
+  return [0, Math.min(1, (value(it, id) || 0) / 100)];
 }
 
 /* ---------- one pane per channel ---------- */
@@ -454,9 +475,8 @@ function pane(id, name, type) {
     name,
     type,
     halo: type.startsWith("Halo"),
-    // true heading in degrees as the spokes give it, and the course held for course up
+    // true heading in degrees as the spokes give it
     heading: null,
-    course: 0,
     // the plotter's own, per radar source
     threshold: 30,
     // switched off from the Standby menu (a 4G)
@@ -598,9 +618,9 @@ function listen(it) {
 function turned(it) {
   // the chart stands north up
   if (view.chart) return it.heading === null ? 0 : ((it.heading + 360) % 360) / 360;
-  if (it.heading === null || !view.orientation) return 0;
-  const up = view.orientation === 1 ? 0 : it.course;
-  return (((it.heading - up + 360) % 360) / 360);
+  // course up without a route turns with the bow, as heading up: seen on a Zeus3 with the boat swinging at anchor
+  if (it.heading === null || view.orientation !== 1) return 0;
+  return ((it.heading + 360) % 360) / 360;
 }
 
 /* Up to which of the fifteen strengths the plotter's threshold hides at 0, 10, 20 ... 100 %: 0 to 60 % compared with the Zeus3 on the
@@ -668,51 +688,73 @@ function level(it, id) {
   return control.auto ? (id === "sea" ? "Auto" : "AUTO") : String(Math.round(control.value ?? 0));
 }
 
-/* The page is laid out once, for this much room, and scaled as a whole to the window: header, menu and picture keep
-   their proportions and all of it is always inside the window */
+/* The page is laid out once, for this much room, and scaled as a whole to the window: header, keys, menu and picture keep
+   their proportions and all of it is always inside the window. It lies down, as a Zeus3's screen: a computer's window or an
+   iPad held sideways. There is no layout for a window that is higher than wide, nor for a phone */
 const DESIGN_WIDTH = 1120;
-const DESIGN_HEIGHT = 880;
+const DESIGN_HEIGHT = 918;
 
-/* A window taller than it is wide (an iPad held upright) has the menu under the picture */
-const TALL_WIDTH = 834;
-const TALL_HEIGHT = 1112;
-const MENU_UNDER = 270; // the least height the menu keeps there
-
-const tall = () => innerHeight > innerWidth;
-
-/* The plotter layer's data bar is one more column beside the menu's room: the picture keeps the size it has without it */
-const BAR_WIDTH = 190;
-const WINDOW_WIDTH = 280;
+/* The plotter layer in the proportions of a Zeus3's radar page: for a height of 1, the picture is 1.17 wide, the data
+   window 0.395 and the data bar 0.27. In a wider window all three widen together, so that nothing is left empty beside
+   them; in a narrower one the picture gives its width, down to a square. With the data window off the picture has its room */
+const BAR_WIDTH = 227;
+const WINDOW_WIDTH = 332;
+const PAGE_RATIO = 1.835;
+const LAYER_WIDTH = 1400;
 
 function fit() {
-  document.body.classList.toggle("tall", tall());
-  const wide = DESIGN_WIDTH + (plotterLayer.layer.on ? BAR_WIDTH : 0);
-  const [width, height] = tall() ? [TALL_WIDTH, TALL_HEIGHT] : [wide, DESIGN_HEIGHT];
-  const scale = Math.min(innerWidth / width, innerHeight / height) || 1;
+  const width = plotterLayer.layer.on ? LAYER_WIDTH : DESIGN_WIDTH;
+  const scale = Math.min(innerWidth / width, innerHeight / DESIGN_HEIGHT) || 1;
   Object.assign(document.body.style, { zoom: scale, width: `${innerWidth / scale}px`, height: `${innerHeight / scale}px` });
+  scaleText(scale);
 }
 
-/* One radar: a square picture, as large as the room allows, with the plotter layer's data window and bar beside it. Two, as on
-   a Zeus3: no data window, and the pictures share the whole height and width up to the data bar, cut off at their sides.
-   Upright, both are squares with the data under them */
+/* Safari on an iPad scales the boxes of the page and not its text (WebKit bug 272339), so that text runs out of its place. But it does
+   follow -webkit-text-size-adjust. So a line of text is measured with and without the page's scale: where the two differ, all text is
+   adjusted by that much. In a browser that scales the text they are alike, and nothing is adjusted */
+function scaleText(scale) {
+  const { style } = document.body;
+  const line = document.createElement("span");
+  line.textContent = "0".repeat(20);
+  line.style.cssText = "position: absolute; visibility: hidden; white-space: nowrap; font-size: 50px";
+  document.body.append(line);
+  style.webkitTextSizeAdjust = "100%";
+  style.zoom = 1;
+  const plain = line.offsetWidth;
+  style.zoom = scale;
+  const scaled = line.offsetWidth;
+  line.remove();
+  const part = scaled > 0 ? plain / scaled : 1;
+  if (Math.abs(part - 1) > 0.02) style.webkitTextSizeAdjust = `${(100 * part).toFixed(1)}%`;
+}
+
+/* One radar: a square picture (with the plotter layer as wide as the room), as large as the room allows, with the plotter
+   layer's data window and bar beside it. Two, as on a Zeus3: no data window, and the pictures share the whole height and
+   width up to the data bar, cut off at their sides */
 function size() {
   const room = $("panes");
-  const under = tall();
   const dual = !single && panes.length > 1;
   document.body.classList.toggle("dual", dual);
   const count = dual ? panes.length : 1;
-  const beside = !under && plotterLayer.layer.on ? BAR_WIDTH + (dual ? 0 : WINDOW_WIDTH) : 0;
+  const layer = plotterLayer.layer.on;
+  const stretch = Math.max(1, room.parentElement.clientWidth / (room.clientHeight * PAGE_RATIO) || 1);
+  const bar = Math.round(BAR_WIDTH * stretch);
+  const boxes = Math.round(WINDOW_WIDTH * stretch);
+  // the data window lies three pixels over the picture's edge
+  const beside = layer ? bar + (dual || !plotterLayer.layer.dataBar ? 0 : boxes - 3) : 0;
   const across = Math.floor((room.parentElement.clientWidth - beside) / count);
-  const high = under ? room.parentElement.clientHeight - MENU_UNDER : room.clientHeight;
-  const height = dual && !under ? high : Math.floor(Math.min(high, across));
-  const width = dual && !under ? across : height;
-  room.style.height = under ? `${height}px` : "";
+  const height = dual ? room.clientHeight : Math.floor(Math.min(room.clientHeight, across));
+  const width = layer || dual ? across : height;
   document.body.style.setProperty("--side", `${height}px`);
+  document.body.style.setProperty("--boxes", `${boxes}px`);
+  document.body.style.setProperty("--bar", `${bar}px`);
   for (const it of panes) {
     it.element.style.width = `${width}px`;
     it.element.style.height = `${height}px`;
     // the corner texts shrink with a small picture
     it.element.style.setProperty("--k", Math.max(0.5, Math.min(1, Math.min(width, height) / 750)));
+    // and the dials in a square one, where the bearing scale leaves less room beside it
+    it.element.style.setProperty("--dial", width < height * 1.1 ? 0.78 : 1);
   }
 }
 
@@ -728,10 +770,8 @@ function show() {
     it.element.querySelector(".range").innerHTML = figure ? `${figure}<small>${(unit || "").toUpperCase()}</small>` : "";
     const dials = ["gain", "sea", "rain", ...(it.halo ? ["mode"] : [])]
       .map((id) => {
-        const full = id === "mode" ? 5 : 100;
-        const share = lost(it) ? 0 : it.controls[id]?.auto ? 0.75 : (value(it, id) || 0) / full;
         const letter = id === "mode" ? "Mode" : id[0].toUpperCase();
-        return `<button type="button" data-dial="${id}" aria-label="${id}">${dial(letter, lost(it) ? "0" : level(it, id), share)}</button>`;
+        return `<button type="button" data-dial="${id}" aria-label="${id}">${dial(letter, lost(it) ? "0" : level(it, id), dialBand(it, id), it.controls[id]?.auto)}</button>`;
       })
       .join("");
     // only on a change: a button replaced under the finger loses the tap
@@ -858,7 +898,7 @@ async function poll(it) {
 
 /* ---------- the menus, as a Zeus has them ---------- */
 
-// the menus with their own button on the header bar
+// the menus with their own button on the bar at the bottom
 // Home opens the page with the gearwheel, whose Settings is the page "settings"; the others have a button of their own
 const FROM_HEADER = ["home", "settings", "view", "plotter", "scenario"];
 const HEADER_BUTTONS = ["home", "view", "plotter", "scenario"];
@@ -914,10 +954,22 @@ async function askScenes(choice) {
     refresh();
   }
   naturalShown = scenes?.natural;
+  programme(scenes?.programme);
   for (const it of panes) {
     it.element.querySelector(".scene").textContent = scenes?.status || "";
     it.element.querySelector(".standby").textContent = message(it);
   }
+}
+
+/* A training programme's step in the header: its name, the time left, and a bar that shrinks */
+function programme(step) {
+  const place = document.getElementById("programme");
+  place.hidden = !step;
+  if (!step) return;
+  const left = Math.max(0, Math.round(step.left));
+  place.querySelector("b").textContent = step.name;
+  place.querySelector("em").textContent = `${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}`;
+  place.querySelector("i").style.transform = `scaleX(${Math.min(1, Math.max(0, step.left / step.seconds))})`;
 }
 
 /* The plotter layer's own switch, first on the Scenario menu. Its settings are under Settings > Radar, as on a Zeus3 */
@@ -1734,7 +1786,6 @@ const PAGES = {
     ORIENTATIONS.map((name, i) =>
       item(name, "", () => {
         view.orientation = i;
-        for (const other of all) other.course = other.heading || 0;
       }, { className: view.orientation === i ? "chosen" : "" }),
     ),
   position: () => [
@@ -1946,7 +1997,7 @@ function menu() {
     );
   }
   if (path.length) {
-    // Settings and View are opened from the header bar, so Back from their first page closes the menu
+    // Settings and View are opened from the bar at the bottom, so Back from their first page closes the menu
     const leave = () => {
       if (FROM_HEADER.includes(path.pop()) && !path.length) $("menu").hidden = true;
     };
@@ -2344,7 +2395,7 @@ async function start() {
     ticks++;
     for (const it of all) if (panes.includes(it) || it.type === panes[active]?.type || ticks % 10 === 0) poll(it);
   }, 1000);
-  // each header button opens its own menu, and closes it when that one is already open
+  // each button on the bar opens its own menu, and closes it when that one is already open
   const open = (page) => {
     const same = !$("menu").hidden && (FROM_HEADER.includes(path[0]) ? path[0] : undefined) === page;
     $("menu").hidden = same;
@@ -2352,7 +2403,7 @@ async function start() {
     pauseWithMenu();
     if (!same && panes.length) menu();
   };
-  // the header button whose menu is open stays pressed, however the menu was opened or closed
+  // the button whose menu is open stays pressed, however the menu was opened or closed
   const press = () => {
     const shown = $("menu").hidden ? "" : FROM_HEADER.includes(path[0]) ? path[0] : "menu";
     for (const name of ["menu", ...HEADER_BUTTONS]) $(`${name}-button`).setAttribute("aria-expanded", name === shown || (shown === "settings" && name === "home"));

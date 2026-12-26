@@ -81,10 +81,12 @@ async fn write(State(web): State<Web>, headers: HeaderMap, body: Bytes) -> Respo
     }
 }
 
-/// Whether a choice brings other boats: one that only says how the echoes look
-/// does not
+/// Whether a choice brings other boats: one that only says how the echoes look,
+/// or names the step of a training programme, does not
 fn other_boats(wanted: Option<&serde_json::Value>) -> bool {
-    wanted.is_none_or(|w| w.get("own").is_some() || w.get("natural").is_none())
+    wanted.is_none_or(|w| {
+        w.get("own").is_some() || (w.get("natural").is_none() && w.get("programme").is_none())
+    })
 }
 
 /// The holder of the scenarios may want a choice confirmed first: then nothing
@@ -144,6 +146,9 @@ mod tests {
     fn another_look_of_the_echoes_keeps_the_boats() {
         let of = |text: &str| other_boats(serde_json::from_str(text).ok().as_ref());
         assert!(!of(r#"{"natural": false}"#));
+        assert!(!of(
+            r#"{"programme": {"name": "Coast line", "seconds": 40}}"#
+        ));
         assert!(of(r#"{"natural": false, "own": 0, "on": []}"#));
         assert!(of(r#"{"own": 2, "on": [2]}"#) && of("not json"));
     }

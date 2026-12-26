@@ -6,48 +6,62 @@ body { user-select: none; }
 #app { position: fixed; inset: 0; width: 100%; height: 100%; border: 0; overflow: hidden; background: #000; color: #fff;
   display: flex; flex-direction: column; }
 button { font: inherit; color: inherit; background: #3a444d; border: 0; cursor: pointer; }
-header { position: relative; height: 40px; flex: none; display: flex; justify-content: center; align-items: center; background: #101418; }
-header button { position: absolute; right: 0; top: 0; height: 40px; width: 120px; }
-#home-button { left: 0; right: auto; }
-#view-button { left: 121px; right: auto; }
-#plotter-button { left: 242px; right: auto; }
-#scenario-button { left: 363px; right: auto; }
+/* The header holds what a Zeus3's top bar holds, in the same places; the simulator's own keys
+   (View, the plotter, Scenario) stand apart in the bar at the bottom. */
+header { position: relative; height: 32px; flex: none; background: #101418; }
+footer { position: relative; height: 46px; flex: none; background: #101418; border-top: 2px solid #4a5560; }
+footer button { position: absolute; right: 0; top: 0; height: 44px; width: 120px; }
+#view-button { left: 0; right: auto; }
+#plotter-button { left: 121px; right: auto; }
+#scenario-button { left: 242px; right: auto; }
+/* Home and Menu as on a Zeus3: a slanted key in each top corner that hangs over the page; the menu it opens starts below it */
+header button { position: absolute; top: 0; z-index: 5; width: max(10.2%, 130px); height: 62px; background: linear-gradient(105deg, #3a4650, #5b6974); }
+header button svg { display: block; width: 36px; height: 36px; margin: 0 auto; }
+header button[aria-expanded="true"] { color: #f08c00; background: #070a0d; }
+#home-button { left: 0; padding-right: 24px; clip-path: polygon(0 0, 100% 0, 78% 100%, 0 100%); }
+#menu-button { right: 0; padding-left: 24px; clip-path: polygon(0 0, 100% 0, 100% 100%, 22% 100%); }
 /* Raised 3D keys, as on the menu; the one whose menu is open stays pressed in. The key is drawn inside the button, so the
-   button stays as high as the header to the finger. */
-header button { background: none; z-index: 0; }
-header button::before { content: ""; position: absolute; inset: 3px 4px 6px; z-index: -1; border-radius: 8px; background-color: #2b343b;
+   button stays as high as the bar to the finger. */
+footer button { background: none; z-index: 0; }
+#name-note { position: absolute; right: 14px; top: 0; bottom: 0; display: flex; align-items: center; font-size: 15px; color: #b8c4cc; }
+#name-note[hidden] { display: none; }
+footer button::before { content: ""; position: absolute; inset: 3px 4px 6px; z-index: -1; border-radius: 8px; background-color: #2b343b;
   background-image: linear-gradient(rgba(255, 255, 255, 0.13), rgba(0, 0, 0, 0.14));
   box-shadow: 0 3px 0 #05080b, 0 4px 8px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.22); }
-header button svg { display: block; margin: 0 auto; }
-header button[aria-expanded="true"] { padding-top: 3px; color: #f08c00; font-weight: 700; }
-header button[aria-expanded="true"]::before { top: 5px; bottom: 4px; background-color: #070a0d; background-image: none;
+footer button svg { display: block; margin: 0 auto; }
+footer button[aria-expanded="true"] { padding-top: 3px; color: #f08c00; font-weight: 700; }
+footer button[aria-expanded="true"]::before { top: 5px; bottom: 4px; background-color: #070a0d; background-image: none;
   box-shadow: 0 1px 0 rgba(255, 255, 255, 0.12), inset 0 3px 7px rgba(0, 0, 0, 0.9), inset 0 0 0 1px #f08c00; }
 main { position: relative; flex: 1; display: flex; min-height: 0; }
 /* as wide as its pictures (plotter.js, size()); with the plotter layer the data window's column follows it, and the two are
    centred together */
 #panes { flex: none; margin: 0 auto; display: flex; justify-content: center; align-items: flex-start; min-width: 0; min-height: 0; overflow: hidden; }
 /* As on a Zeus3: an orange edge around the radar picture in use, none around the other; the edge's room is always there */
-.pane { position: relative; flex: none; overflow: hidden; border: 3px solid transparent; }
+/* cut off at the outside of the edge: the range keys lie over it */
+.pane { position: relative; flex: none; clip-path: inset(0); border: 3px solid transparent; }
 .pane.active { border-color: #f08c00; }
 .pane.active .title .name { color: #f08c00; font-weight: 700; }
 .pane canvas { position: absolute; left: 0; top: 0; width: 100%; height: 100%; }
-.title { position: absolute; left: 8px; top: 6px; line-height: 1.15; pointer-events: none; text-shadow: 0 0 3px #000; }
+.title { position: absolute; left: 8px; top: 34px; line-height: 1.15; pointer-events: none; text-shadow: 0 0 3px #000; }
 .title .name { font-size: 18px; }
 .title .proof { font-size: 16px; color: #f08c00; }
 .title .range { font-size: 40px; }
 .title .range small { font-size: 28px; margin-left: 8px; }
 .title .mode { font-size: 28px; }
 .title .scene { font-size: 20px; color: #f08c00; }
-.dials { position: absolute; right: 8px; top: 6px; }
-.dials button { display: block; width: 76px; height: 48px; margin-left: auto; background: none; }
-.quick { position: absolute; right: 8px; top: calc(160px * var(--k, 1)); width: 230px; max-height: calc(100% - 170px * var(--k, 1)); overflow-y: auto; background: #101418; border: 1px solid #555; }
+.dials { position: absolute; right: 8px; top: 34px; }
+.dials button { display: block; width: 118px; height: 53px; margin-left: auto; background: none; }
+.quick { position: absolute; right: 8px; top: calc(250px * var(--k, 1)); width: 230px; max-height: calc(100% - 260px * var(--k, 1)); overflow-y: auto; background: #101418; border: 1px solid #555; }
 .quick[hidden] { display: none; }
 .quick h2 { font-size: 18px; font-weight: 400; padding: 8px 14px; }
 .title { transform: scale(var(--k, 1)); transform-origin: top left; }
-.dials { transform: scale(var(--k, 1)); transform-origin: top right; }
-.zoom { position: absolute; left: 50%; bottom: 0; transform: translateX(-50%); display: none; }
+.dials { transform: scale(calc(var(--k, 1) * var(--dial, 1))); transform-origin: top right; }
+.zoom { position: absolute; left: 50%; bottom: -3px; transform: translateX(-50%); display: none; }
 .pane.active .zoom { display: flex; }
-.zoom button { width: 96px; height: 48px; font-size: 30px; border-left: 1px solid #222; }
+/* as on a Zeus3: together one key with slanted sides, wider at the bottom, and a thin line in the middle */
+.zoom button { width: 157px; height: 60px; font-size: 44px; font-weight: 600; line-height: 1; background: #3d4850; }
+.zoom button:first-child { padding-left: 22px; clip-path: polygon(33px 0, 100% 0, 100% 100%, 0 100%); }
+.zoom button:last-child { padding-right: 22px; border-left: 1px solid #7c878f; clip-path: polygon(0 0, calc(100% - 33px) 0, 100% 100%, 0 100%); }
 .standby { position: absolute; left: 0; right: 0; top: 45%; text-align: center; font-size: 30px; white-space: pre-line; pointer-events: none; }
 /* as high as the picture (plotter.js, size()), with a scroll bar when its rows need more */
 /* A menu lies over the page and takes no room, so nothing moves when it opens. As on a Zeus3 the radar's own menu is on the
@@ -78,6 +92,7 @@ main { position: relative; flex: 1; display: flex; min-height: 0; }
 #menu button.back { background-color: #232b31; }
 /* Raised 3D on the menu only: keys stand up and go down when pressed; the menu's name is pressed in, so it is no key */
 #menu { padding: 4px 0; }
+#menu:not([data-place="centre"]) { padding-top: 38px; }
 #menu .head { display: flex; margin: 4px 8px 12px; }
 #menu .head button.back { display: flex; flex: none; justify-content: center; align-items: center; width: 56px; margin: 0 8px 0 0; padding: 0; }
 #menu h2 { display: flex; flex: 1; min-width: 0; justify-content: center; align-items: center; padding: 8px 4px; text-align: center; font-size: 17px; font-weight: 700; letter-spacing: 1.5px;
@@ -99,11 +114,21 @@ main { position: relative; flex: 1; display: flex; min-height: 0; }
   text-align: center; justify-content: center; padding: 0; margin: 0; flex: none; }
 /* Power Save: the clock in the top bar, the frozen grey picture, the timer beside the gain, and its settings window */
 /* The status icons of a Zeus3's top bar, left of the clock (plotter.js, statusIcons()) */
-#status { display: flex; align-items: center; margin-right: 14px; }
+#status { position: absolute; left: calc(max(10.2%, 130px) + 12px); top: 0; bottom: 0; display: flex; align-items: center; }
+#time { position: absolute; left: 52.5%; top: 0; bottom: 0; display: flex; align-items: center; transform: translateX(-50%); white-space: nowrap; font-variant-numeric: tabular-nums; }
 #status > * { flex: none; margin-right: 7px; }
 #status [hidden] { display: none; }
 #depth { margin-left: 12px; }
 #depth:empty { display: none; }
+/* A training programme: the scenario that runs, its time left and a bar that gets shorter, at the right of the header */
+#programme { position: absolute; right: calc(max(10.2%, 130px) + 14px); top: 1px; bottom: 2px; width: 330px; padding: 0 2px 7px; display: flex; align-items: center;
+  font-size: 16px; color: #fff; }
+#programme[hidden] { display: none; }
+#programme b { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-weight: 600; }
+#programme em { flex: none; margin-left: 10px; font-style: normal; font-variant-numeric: tabular-nums; }
+#programme i { position: absolute; left: 0; bottom: 0; width: 100%; height: 6px; border-radius: 3px; background: #f08c00;
+  transform-origin: left; transition: transform 1s linear; }
+#programme::before { content: ""; position: absolute; left: 0; bottom: 0; width: 100%; height: 6px; border-radius: 3px; background: #39424a; }
 #icon-radar { position: relative; width: 22px; height: 22px; }
 #icon-radar i { position: absolute; inset: 0; border-radius: 50%; }
 /* the sweep: two rings that fade behind the beam, and the boat in the middle */
@@ -145,39 +170,40 @@ header.alarm { background: #6a2e00; }
 .window .keys { display: flex; margin-top: 16px; }
 .window .keys button { flex: 1; height: 56px; border-right: 1px solid #222; }
 
-/* Upright (plotter.js, fit()): the picture fills the width, the menu lies under it with its rows in two columns */
-/* upright, the clock sits in the room between the keys on the left and Menu */
-body.tall header { padding: 0 120px 0 484px; }
-body.tall main { flex-direction: column; }
-
 /* A finger: no pinch or double tap that zooms the page by accident, no text selection bubble, a header high enough to hit */
-html, body { touch-action: pan-x pan-y; -webkit-user-select: none; -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent; }
+html, body { touch-action: pan-x pan-y; -webkit-text-size-adjust: 100%; -webkit-user-select: none; -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent; }
 @media (pointer: coarse) {
-  header, header button { height: 48px; }
+  footer { height: 50px; }
+  footer button { height: 48px; }
 }
 
 /* The plotter layer (plotter-layer.js): a data window in the menu's room, a data bar in a column of its own, and a cursor box on the picture.
    The picture keeps its size; an open menu covers the data window, as on a Zeus3, and not the bar. */
 #layer-bar, #layer-window { display: none; }
-body.layer #layer-bar { display: flex; flex-direction: column; order: 3; flex: none; width: 190px; height: var(--side, 100%); padding: 0 8px; background: #000; overflow: hidden; }
-/* the data window's column is there with the layer on, shown or not: the picture does not move when it is switched */
-body.layer #layer-window { display: block; visibility: hidden; order: 2; flex: none; width: 280px; height: var(--side, 100%); margin-right: auto; overflow: hidden; background: #000;
+body.layer #layer-bar { display: flex; flex-direction: column; order: 3; flex: none; margin-right: auto; width: var(--bar, 227px); height: var(--side, 100%); padding: 0 8px; background: #000; overflow: hidden; }
+/* the data window's column; switched off, the picture takes its room, as on a Zeus3 */
+body.layer #layer-window { display: flex; flex-direction: column; visibility: hidden; order: 2; flex: none; width: var(--boxes, 332px); height: var(--side, 100%); overflow: hidden; background: #000;
   border: 3px solid #f08c00; font-size: 15px; line-height: 1.25; }
 body.layer #panes { margin-right: 0; }
 body.layer-window #layer-window { visibility: visible; }
-body.layer.dual:not(.tall) #layer-window { display: none; }
+/* the range keys stand in the middle of the picture and its data window together, as on a Zeus3 */
+body.layer-window:not(.dual) .zoom { left: calc(50% + (var(--boxes, 332px) - 3px) / 2); }
+body.layer.dual #layer-window, body.layer:not(.layer-window) #layer-window { display: none; }
 /* one radar: the data window lies inside the picture's orange edge, as on a Zeus3 */
-body.layer:not(.dual) #layer-window { margin-left: -3px; border-left: 0; }
+body.layer:not(.dual) #layer-window { position: relative; z-index: 1; margin-left: -3px; border-left: 2px solid #6a6a6a; }
 body.layer-window:not(.dual) .pane.active { border-right-color: transparent; }
-#layer-window .radar { display: grid; grid-template-columns: 1fr 1fr; border-bottom: 1px solid #444; }
+#layer-window .radar { display: grid; grid-template-columns: 1fr 1fr; border-bottom: 2px solid #6a6a6a; }
 #layer-window .radar p { display: flex; justify-content: space-between; margin: 0; padding: 3px 6px; white-space: nowrap; }
-#layer-window .radar p:nth-child(even) { border-left: 1px solid #444; }
-#layer-window .radar p:nth-child(n + 3) { border-top: 1px solid #444; }
-#layer-window .radar .l { color: #bbb; margin-right: 6px; }
-#layer-window .radar [data-setting] { cursor: pointer; flex: 1; text-align: right; }
+#layer-window .radar p:nth-child(even) { border-left: 2px solid #6a6a6a; }
+#layer-window .radar p:nth-child(n + 3) { border-top: 2px solid #6a6a6a; }
+/* as on a Zeus3: a third for the name, the value in the middle of the rest */
+#layer-window .radar .l { flex: none; width: 33%; color: #bbb; }
+#layer-window .radar .v { flex: 1; text-align: center; }
+#layer-window .radar [data-setting] { cursor: pointer; }
 #layer-window h4 { font-size: 15px; font-weight: 400; padding: 2px 6px; }
 #layer-window h4.bar, #layer-window .zone h4 { background: #8a8a8a; color: #000; }
-#layer-window .markers { display: grid; grid-template-columns: 1fr 1fr; grid-auto-flow: column; grid-template-rows: 30px 30px; }
+#layer-window .markers { display: grid; grid-template-columns: 1fr 1fr; grid-auto-flow: column; grid-template-rows: 30px 30px; flex: none; }
+#layer-window .m1 { border-left: 2px solid #6a6a6a; }
 #layer-window .mk { display: flex; align-items: center; padding: 0 6px; cursor: pointer; }
 #layer-window .mk .name { font-size: 17px; margin-right: 6px; }
 #layer-window .mk .val { margin-left: auto; margin-right: 4px; }
@@ -188,17 +214,48 @@ body.layer-window:not(.dual) .pane.active { border-right-color: transparent; }
 #layer-window .zone p { padding: 2px 6px; min-height: 44px; font-size: 17px; }
 #layer-window .z0 p { color: #1bc4c4; }
 #layer-window .z1 p { color: #3a6fe0; }
-#layer-window .zone + .zone { border-left: 1px solid #444; }
-#layer-window .ais h4 { background: #555; color: #fff; }
-#layer-window .ais h4.danger { background: #7a6a00; }
-#layer-window .ais .who { display: flex; justify-content: space-between; padding: 2px 6px; border-bottom: 1px solid #444; }
+#layer-window .zone + .zone p { border-left: 2px solid #6a6a6a; }
+/* three boxes that share what is left of the height, whether there is a vessel in them or not */
+#layer-window .vessels { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+#layer-window .ais { flex: 1; min-height: 0; overflow: hidden; display: flex; flex-direction: column; }
+#layer-window .ais h4, #layer-window .ais .who { flex: none; }
+#layer-window .ais h4 { background: #8a8a8a; color: #000; }
+#layer-window .ais.empty { cursor: default; }
+#layer-window .ais.empty h4 { background: #8a8a8a; }
+#layer-window .ais h4.danger { background: #7a6a00; color: #fff; }
+#layer-window .ais .who { display: flex; justify-content: space-between; padding: 2px 6px; border-bottom: 2px solid #6a6a6a; }
 #layer-window .ais .who span:first-child { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; margin-right: 6px; }
 #layer-window .ais.selected { outline: 2px solid #fff; outline-offset: -2px; }
-#layer-window .ais .grid { display: grid; grid-template-columns: 1fr 1fr; }
-#layer-window .ais .cell { display: flex; align-items: baseline; padding: 2px 4px 2px 6px; white-space: nowrap; }
+#layer-window .ais .grid { flex: 1; min-height: 0; display: grid; grid-template-columns: 1fr 1fr; }
+#layer-window .ais .cell:nth-child(even) { border-left: 2px solid #6a6a6a; }
+#layer-window .ais .cell { display: flex; align-items: center; min-width: 0; padding: 0 4px 0 6px; white-space: nowrap; }
 #layer-window .ais .grid .l { width: 40px; flex: none; color: #888; }
-#layer-window .ais .grid .v { font-weight: 600; }
-#layer-window .ais .grid .u { margin-left: 4px; color: #888; }
+/* as on a Zeus3: the value stands in the middle of its box, or without a unit (TCPA) in the middle of what its name leaves */
+#layer-window .ais .grid .v { flex: 1; min-width: 0; text-align: center; font-weight: 600; }
+#layer-window .ais .grid .u { flex: none; width: 40px; text-align: right; color: #888; }
+#layer-window .ais .grid .u:empty { width: 0; }
+/* the heights of the Zeus3's own column, measured on its screen: the part above the vessels takes 38 %, each vessel 20.6 % */
+body.layer #layer-window > * { flex: none; }
+body.layer #layer-window .radar { height: 10.6%; }
+/* the first two lines close to the grey line between them */
+body.layer #layer-window .radar p { align-items: flex-start; padding: 3px 6px; }
+body.layer #layer-window .radar p:nth-child(-n + 2) { align-items: flex-end; }
+body.layer #layer-window h4.bar { height: 3.4%; }
+body.layer #layer-window .markers { height: 10.3%; grid-template-rows: 1fr 1fr; }
+body.layer #layer-window .zones { height: 13.7%; }
+body.layer #layer-window .zone { display: flex; flex-direction: column; min-height: 0; }
+body.layer #layer-window .zone h4 { height: 24.8%; flex: none; }
+body.layer #layer-window .zone p { flex: 1; min-height: 0; padding-top: 6px; }
+body.layer #layer-window .vessels { flex: 1; }
+body.layer #layer-window h4 { display: flex; align-items: center; padding: 0 6px; }
+body.layer #layer-window .ais h4 { height: 17%; }
+body.layer #layer-window .ais .who { height: 24.5%; align-items: center; padding: 0 6px; }
+#layer-window .ais .grid { grid-auto-rows: 1fr; }
+/* and its text, larger with the wider columns */
+body.layer #layer-window { font-size: 18px; }
+body.layer #layer-window h4 { font-size: 18px; }
+body.layer #layer-window .mk .name, body.layer #layer-window .zone p { font-size: 20px; }
+body.layer #layer-window .ais .grid .l, body.layer #layer-window .ais .grid .u:not(:empty) { width: 52px; }
 #layer-window .none { color: #aaa; font-weight: 400; font-size: 13px; }
 /* seven fields as high together as the radar picture, as on a Zeus3 */
 #layer-bar .item { flex: 1; min-height: 0; display: flex; flex-direction: column; padding-top: 6px; border-bottom: 1px solid #333; }
@@ -206,25 +263,20 @@ body.layer-window:not(.dual) .pane.active { border-right-color: transparent; }
 #layer-bar .top { display: flex; justify-content: space-between; font-size: 15px; color: #ddd; }
 #layer-bar .top span:last-child { color: #aaa; }
 #layer-bar .value { flex: 1; display: flex; align-items: center; justify-content: center; font-size: 44px; line-height: 1; font-weight: 700; white-space: nowrap; }
+/* its first field starts under the Menu key */
+body.layer #layer-bar { padding-top: 32px; }
+body.layer #layer-bar .top { font-size: 18px; }
+body.layer #layer-bar .value { font-size: 50px; }
+body.layer #layer-bar .pos { font-size: 20px; line-height: 30px; }
 #layer-bar .value .none { font-size: 15px; font-weight: 400; }
 #layer-bar .pos { display: flex; flex-direction: column; font-size: 16px; line-height: 24px; }
 #layer-bar .pos b { font-weight: 600; white-space: nowrap; }
 .cursor { position: absolute; left: 6px; bottom: 6px; padding: 4px 8px; background: rgba(0, 0, 0, 0.75); font-size: 15px; line-height: 1.3; transform: scale(var(--k, 1)); transform-origin: bottom left; }
 .cursor[hidden] { display: none; }
-/* upright: the data window and the bar lie under the picture, in the menu's room */
-body.tall #panes, body.tall.layer #panes { margin: 0 auto; }
-body.tall.layer #layer-window { position: absolute; left: 0; top: var(--side); width: 60%; height: auto; bottom: 0; margin: 0; border-left: 3px solid #f08c00; }
-body.tall.layer-window .pane.active { border-right-color: #f08c00; }
-body.tall.layer #layer-bar { position: absolute; right: 0; top: var(--side); bottom: 0; width: 40%; height: auto; }
-/* there each field is one line: name and unit, then the figure */
-body.tall #layer-bar .item { flex-direction: row; align-items: center; padding-top: 0; }
-body.tall #layer-bar .top { flex: 1; }
-body.tall #layer-bar .value { flex: none; width: 170px; justify-content: flex-end; font-size: 24px; }
-body.tall #depth { display: none; }
 /* the Home page: the gearwheel of the Zeus3 before "Settings" */
 #menu button.gear { display: flex; align-items: center; justify-content: flex-end; gap: 14px; }
 #menu button.gear svg { flex: none; }
-#layer-window .ais { cursor: pointer; }
+#layer-window .ais:not(.empty) { cursor: pointer; }
 #clear-cursor { position: fixed; right: 0; bottom: 0; z-index: 4; min-height: 56px; padding: 0 28px; font-size: 22px; background: #c9ccd0; color: #000; }
 #clear-cursor[hidden], #app:has(#menu:not([hidden])) #clear-cursor { display: none; }
 .window .upright { width: 190px; display: flex; flex-direction: column; align-items: center; background: #3a444d; padding: 8px 0 4px; }

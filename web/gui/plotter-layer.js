@@ -41,7 +41,7 @@ const SILENT_MOVING = 2 * 60 * 1000;
 const MOVING = 2; // knots
 const TAP = 24; // pixels: a tap this close to a vessel's symbol is on that vessel
 
-const own = { lat: null, lon: null, fixAt: 0, heading: null, magnetic: null, cog: null, sog: null, depth: null, steer: null, waypoint: null };
+const own = { lat: null, lon: null, fixAt: 0, heading: null, magnetic: null, cog: null, sog: null, depth: null, depthAt: 0, steer: null, waypoint: null };
 const vessels = new Map();
 const layer = {
   on: false,
@@ -148,7 +148,7 @@ function handle(update, who) {
       else if (path === "navigation.headingMagnetic") own.magnetic = degrees(value);
       else if (path === "navigation.courseOverGroundTrue") own.cog = degrees(value);
       else if (path === "navigation.speedOverGround") own.sog = value;
-      else if (path === "environment.depth.belowTransducer") own.depth = value;
+      else if (DEPTHS.includes(path)) [own.depth, own.depthAt] = [value, Date.now()];
       else if (path === "steering.autopilot.target.headingMagnetic") own.steer = degrees(value);
       else if (path === "navigation.courseRhumbline.nextPoint.bearingMagnetic") own.waypoint = degrees(value);
     } else if (path === "") {
@@ -256,7 +256,13 @@ function reference() {
 const unit = () => `°${reference()}`;
 /* A GPS fix: something of the GPS not older than ten seconds. A position that does not change is not sent again, the speed is */
 export const gpsFix = () => own.lat !== null && Date.now() - own.fixAt < 10000;
-export const depthText = () => (own.depth === null ? "" : `${own.depth.toFixed(1)} m`);
+// under the water line or under the sounder, whichever the boat has; gone when it is no longer sent, as on a Zeus3
+const DEPTHS = ["environment.depth.belowSurface", "environment.depth.belowTransducer"];
+const DEPTH_STALE = 20 * 1000;
+const depth = () => (own.depth === null || Date.now() - own.depthAt > DEPTH_STALE ? null : own.depth.toFixed(1));
+export const depthText = () => (depth() === null ? "" : `${depth()} m`);
+/* So many degrees the bearing scale's 000 lies clockwise of true north: a Zeus3's scale reads magnetic when its bearings do */
+export const scaleOffset = () => (reference() === "M" ? (variation() ?? 0) : 0);
 export const ownHeading = () => own.heading;
 export const ownPosition = () => (own.lat === null ? null : { lat: own.lat, lon: own.lon });
 
@@ -284,6 +290,8 @@ function length(metres) {
 }
 
 const knots = (metresPerSecond) => (metresPerSecond / KNOT).toFixed(2);
+// a Zeus3 writes a course with three figures and a bearing without zeros in front
+const courseText = (trueCourse) => bearingText(trueCourse).padStart(3, "0");
 const bearingText = (trueBearing) => String(Math.round(shown(trueBearing)) % 360);
 
 function clock(seconds) {
@@ -385,32 +393,45 @@ function drawOwnLines(c, pane, x, y, perMetre) {
   };
   c.save();
   c.strokeStyle = context.ink();
-  c.lineWidth = 1.5;
+  c.lineWidth = 2;
   // lying still there is no course to speak of
   if (layer.ownCog && own.sog > 0.05) line(own.cog, [6, 4]);
   if (layer.ownHeading) line(own.heading, []);
   c.restore();
 }
 
-/* The blue line behind a vessel: where she was, up to the History length ago */
+// when a name was last drawn beside a target
+let namedAt = 0;
+
+/* The blue line behind a vessel: where she was, up to the History length ago. As on a Zeus3 it fades evenly by its age, from the vessel to
+   nothing at its end, however short it still is */
 function drawHistory(c, pane, x, y, perMetre, boat) {
-  const seconds = HISTORY[layer.history];
-  if (!seconds || !boat.trail || own.lat === null) return;
-  const since = Date.now() - seconds * 1000;
-  const points = boat.trail.filter(([at]) => at >= since);
-  if (points.length < 2) return;
+  const longest = HISTORY[layer.history] * 1000;
+  if (!longest || !boat.trail || own.lat === null) return;
+  const now = Date.now();
+  const points = boat.trail
+    .filter(([at]) => now - at <= longest)
+    .map(([at, lat, lon]) => {
+      const sees = relative({ lat, lon, sog: null, cog: null });
+      const to = rad(pane, sees.bearing);
+      return [x + sees.range * perMetre * Math.sin(to), y - sees.range * perMetre * Math.cos(to), (now - at) / longest];
+    });
+  const oldest = points[0]?.[2] || 1;
+  const ink = (age) => `rgba(138, 159, 231, ${1 - age / oldest})`;
   c.save();
-  c.strokeStyle = "#6f86d6";
-  c.lineWidth = 2.5;
-  c.beginPath();
-  for (const [i, [, lat, lon]] of points.entries()) {
-    const sees = relative({ lat, lon, sog: null, cog: null });
-    const at = rad(pane, sees.bearing);
-    const to = [x + sees.range * perMetre * Math.sin(at), y - sees.range * perMetre * Math.cos(at)];
-    if (i) c.lineTo(...to);
-    else c.moveTo(...to);
+  c.lineWidth = 3;
+  for (let i = 1; i < points.length; i++) {
+    const [[x0, y0, older], [x1, y1, newer]] = [points[i - 1], points[i]];
+    if (x0 === x1 && y0 === y1) continue;
+    const fade = c.createLinearGradient(x0, y0, x1, y1);
+    fade.addColorStop(0, ink(older));
+    fade.addColorStop(1, ink(newer));
+    c.strokeStyle = fade;
+    c.beginPath();
+    c.moveTo(x0, y0);
+    c.lineTo(x1, y1);
+    c.stroke();
   }
-  c.stroke();
   c.restore();
 }
 
@@ -455,7 +476,8 @@ function drawVessels(c, pane, x, y, perMetre) {
     if (layer.otherCog && motion.cog !== null && motion.sog > 0.05) {
       const course = rad(pane, motion.cog);
       const ahead = extension(layer.otherLength, motion.sog) * perMetre;
-      c.lineWidth = 1.5;
+      // half as thick as our own, as on a Zeus3
+      c.lineWidth = 1;
       c.setLineDash([6, 4]);
       c.beginPath();
       c.moveTo(px, py);
@@ -472,6 +494,7 @@ function drawVessels(c, pane, x, y, perMetre) {
     if (boat.id.startsWith("9999") || /^sim\b/i.test(boat.name || "")) {
       c.fillStyle = colour;
       c.fillText(boat.name || boat.id, px + 14, py - 8);
+      namedAt = Date.now();
     }
   }
   c.restore();
@@ -590,20 +613,37 @@ function markerBlock(index) {
   );
 }
 
+// a Zeus3 has room for so many vessels under the zones, and keeps their boxes when there are fewer
+const BOXES = 3;
+
+const pair = (label, text, unitName = "") =>
+  `<div class="cell"><span class="l">${label}</span><span class="v">${text}</span><span class="u">${unitName}</span></div>`;
+
+/* A place for a vessel that is not there: the names and units only, as on a Zeus3 */
+function emptyBox() {
+  const cells = [pair("SOG", "", "kn"), pair("COG", "", unit()), pair("CPA", "", "NM"), pair("TCPA", "")];
+  cells.push(pair("RNG", "", "NM"), pair("BRG", "", unit()));
+  return `<div class="ais empty"><h4>&nbsp;</h4><div class="grid">${cells.join("")}</div></div>`;
+}
+
+function vesselBoxes() {
+  const boxes = listed().slice(0, BOXES).map(vesselBox);
+  while (boxes.length < BOXES) boxes.push(emptyBox());
+  return `<div class="vessels">${boxes.join("")}</div>`;
+}
+
 function vesselBox({ boat, range, bearing, cpa, tcpa, danger, past }) {
   const none = "-";
-  const pair = (label, text, unitName = "") =>
-    `<div class="cell"><span class="l">${label}</span><span class="v">${text}</span><span class="u">${unitName}</span></div>`;
   const distance = (metres) => (metres === null ? [none, "NM"] : length(metres));
   const [rangeFigure, rangeUnit] = distance(range);
   const [cpaFigure, cpaUnit] = distance(cpa);
   const ownRelative = unit();
   return (
     `<div class="ais${layer.selected === boat.id ? " selected" : ""}" data-boat="${escape(boat.id)}"><h4${danger ? ' class="danger"' : ""}>AIS VESSEL</h4>` +
-    `<p class="who"><span>${escape(boat.name || boat.id)}</span><span>${boat.lost ? "lost" : danger ? "dangerous" : "safe"}</span></p>` +
+    `<p class="who"><span>${escape(boat.name || boat.id)}</span><span>${boat.lost ? "lost" : danger ? "danger" : "safe"}</span></p>` +
     `<div class="grid">` +
     `${pair("SOG", shownMotion(boat).sog === null ? none : knots(shownMotion(boat).sog), "kn")}` +
-    `${pair("COG", shownMotion(boat).cog === null ? none : bearingText(shownMotion(boat).cog), ownRelative)}` +
+    `${pair("COG", shownMotion(boat).cog === null ? none : courseText(shownMotion(boat).cog), ownRelative)}` +
     `${pair("CPA", cpaFigure, cpaUnit)}` +
     `${pair("TCPA", past ? "PAST" : tcpa === null ? none : clock(tcpa))}` +
     `${pair("RNG", rangeFigure, rangeUnit)}` +
@@ -622,14 +662,14 @@ function windowHtml(facts) {
     `${facts.trail ? `${row("Trail", facts.trail)}<p></p>` : ""}</div>` +
     `<h4 class="bar">MARKERS</h4><div class="markers">${markerBlock(0)}${markerBlock(1)}</div>` +
     `<div class="zones">${facts.zones.map(zoneBlock).join("")}</div>` +
-    listed().map(vesselBox).join("")
+    vesselBoxes()
   );
 }
 
 function barHtml() {
   const none = "---";
   const block = (label, unitName, value) =>
-    `<div class="item"><div class="top"><span>${label}</span><span>${unitName}</span></div><div class="value">${value}</div></div>`;
+    `<div class="item"><div class="top"><span>${label}</span><span>${unitName}</span></div><div class="value"><div>${value}</div></div></div>`;
   const trueFirst = reference() === "T";
   const heading = trueFirst ? (own.heading ?? own.magnetic) : (own.magnetic ?? own.heading);
   const headingUnit = trueFirst ? (own.heading === null ? "°M" : "°T") : own.magnetic === null ? "°T" : "°M";
@@ -639,7 +679,7 @@ function barHtml() {
     block("HDG", headingUnit, heading === null ? none : String(Math.round(wrap360(heading)) % 360).padStart(3, "0")) +
     block("BOAT SPEED", "kn", own.sog === null ? none : (own.sog / KNOT).toFixed(1)) +
     block("POS", "", position) +
-    block("DEPTH", "m", own.depth === null ? none : own.depth.toFixed(1)) +
+    block("DEPTH", "m", depth() ?? none) +
     block("TIME LOC", "", new Date().toLocaleTimeString("en-GB")) +
     block("STEER", "°M", own.steer === null ? none : String(Math.round(wrap360(own.steer))).padStart(3, "0")) +
     block("WPT BRG", "°M", own.waypoint === null ? none : String(Math.round(wrap360(own.waypoint))).padStart(3, "0"))
@@ -772,8 +812,20 @@ function updateDetails() {
   if (html !== details.html) details.element.querySelector(".scroll").innerHTML = details.html = html;
 }
 
+/* A device may have a wider font: what does not fit in the bar gets smaller. Both widths are offsetWidth: Safari does not give every kind of measure in the same units on a page that is scaled with CSS zoom */
+function fitValues(bar) {
+  for (const value of bar.querySelectorAll(".value")) {
+    const text = value.firstElementChild;
+    const part = (0.97 * value.offsetWidth) / text.offsetWidth;
+    if (part < 1) value.style.fontSize = `${Math.floor(parseFloat(getComputedStyle(value).fontSize) * part)}px`;
+  }
+}
+
 function render(force) {
   if (!context) return;
+  // says so in the bar at the bottom while a name stands beside a target
+  const note = document.getElementById("name-note");
+  if (note) note.hidden = Date.now() - namedAt > 1500;
   document.body.classList.toggle("layer", layer.on);
   clearButton.hidden = !layer.on || !layer.cursor;
   updateDetails();
@@ -789,6 +841,7 @@ function render(force) {
   const [window_, bar, cursor] = html.split("\u0000");
   context.window.innerHTML = window_;
   context.bar.innerHTML = bar;
+  fitValues(context.bar);
   for (const it of context.panes()) {
     const box = it.element.querySelector(".cursor");
     if (!box) continue;
