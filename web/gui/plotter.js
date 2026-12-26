@@ -869,6 +869,7 @@ const SCENARIOS = "/scenes";
 const OWN_BOATS = ["No scenario", "Moored in harbour", "At anchor", "Under way at 6 kn"];
 let scenes = null;
 let scenesShown = "";
+let naturalShown;
 let restarted = "";
 // a choice that would stop a running anchor-watch test, until it is confirmed or dropped
 let toConfirm = null;
@@ -898,7 +899,7 @@ async function askScenes(choice) {
       return;
     }
     // a choice made here, or (below) on another screen: the vessels of the old one go
-    if (choice) plotterLayer.forget(choice.own !== 0);
+    if (choice && "own" in choice) plotterLayer.forget(choice.own !== 0);
   } catch (error) {
     scenes = null;
   }
@@ -908,7 +909,11 @@ async function askScenes(choice) {
     if (scenesShown && !choice) plotterLayer.forget(scenes?.own !== 0);
     scenesShown = shown;
     refresh();
+  } else if (scenes?.natural !== naturalShown) {
+    // the same boats, drawn another way: nothing is forgotten
+    refresh();
   }
+  naturalShown = scenes?.natural;
   for (const it of panes) {
     it.element.querySelector(".scene").textContent = scenes?.status || "";
     it.element.querySelector(".standby").textContent = message(it);
@@ -959,7 +964,11 @@ function scenarioMenu(it) {
   const holder = [];
   if (scenes.holder) holder.push(head(scenes.holder === "radar" ? "Radar scenario" : "Anchor-watch test"));
   if (scenes.waiting) holder.push(absent("Waiting for anchor-watch", "it lets go within seconds"));
-  const items = [...holder, ...layerRows(), clear, restart, head("Our own boat")];
+  // how a scenario's echoes look, for every screen at once; it runs on. An older boat simulator does not know it
+  const natural = scenes.natural === undefined ? [] : [tick("Natural echoes", scenes.natural, () => askScenes({ natural: !scenes.natural }))];
+  // stays in its place without a scenario, so that the rows below do not move under the finger
+  for (const row of natural) row.disabled = !own;
+  const items = [...holder, ...layerRows(), ...natural, clear, restart, head("Our own boat")];
   OWN_BOATS.forEach((name, i) => {
     // with a bench there is no water without an owner: the first row is the way back to the anchor watch's test
     if (i === 0 && scenes.holder) {

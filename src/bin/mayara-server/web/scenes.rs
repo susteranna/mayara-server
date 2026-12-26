@@ -70,13 +70,21 @@ async fn write(State(web): State<Web>, headers: HeaderMap, body: Bytes) -> Respo
                 && let Some(store) = mayara::navdata::get_ais_store()
             {
                 let wanted: Option<serde_json::Value> = serde_json::from_slice(&body).ok();
-                // "No scenario" goes back to the water underneath
-                store.forget(wanted.is_none_or(|w| w["own"] != 0));
+                if other_boats(wanted.as_ref()) {
+                    // "No scenario" goes back to the water underneath
+                    store.forget(wanted.is_none_or(|w| w["own"] != 0));
+                }
             }
             ([(header::CONTENT_TYPE, "application/json")], json).into_response()
         }
         _ => StatusCode::BAD_GATEWAY.into_response(),
     }
+}
+
+/// Whether a choice brings other boats: one that only says how the echoes look
+/// does not
+fn other_boats(wanted: Option<&serde_json::Value>) -> bool {
+    wanted.is_none_or(|w| w.get("own").is_some() || w.get("natural").is_none())
 }
 
 /// The holder of the scenarios may want a choice confirmed first: then nothing
@@ -130,6 +138,14 @@ mod tests {
     fn a_choice_still_to_confirm_changes_nothing() {
         assert!(accepted(r#"{"own":1,"on":[]}"#));
         assert!(!accepted(r#"{"own":0,"on":[],"confirmNeeded":true}"#));
+    }
+
+    #[test]
+    fn another_look_of_the_echoes_keeps_the_boats() {
+        let of = |text: &str| other_boats(serde_json::from_str(text).ok().as_ref());
+        assert!(!of(r#"{"natural": false}"#));
+        assert!(of(r#"{"natural": false, "own": 0, "on": []}"#));
+        assert!(of(r#"{"own": 2, "on": [2]}"#) && of("not json"));
     }
 
     #[test]
