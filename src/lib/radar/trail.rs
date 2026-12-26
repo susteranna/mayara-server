@@ -248,9 +248,11 @@ impl TrailBuffer {
 
         let max_trail_value = (self.trail_length_ms / self.rotation_speed_ms) as u8;
 
+        // The lookup and the image are sized for max_spoke_len samples.
+        let len = data.len().min(self.max_spoke_len);
         let mut radius = 0;
 
-        while radius < data.len() - 1 {
+        while radius + 1 < len {
             //  len - 1 : no trails on range circle
             let mut point = *self
                 .cartesian_lookup
@@ -285,8 +287,8 @@ impl TrailBuffer {
 
                     data[radius] = self.legend.history_start + index - 1;
                 }
-                radius += 1;
             }
+            radius += 1;
         }
     }
 
@@ -490,10 +492,13 @@ impl TrailBuffer {
     fn zoom_true_trails(&mut self, zoom_factor: f64) {
         let trail_size = self.trail_size as usize;
         let mut new_trails = Box::new(Array2::<u8>::zeros((trail_size, trail_size)));
+        // Signed: half the image lies before the centre.
+        let center = self.trail_size / 2;
+        let zoomed = |k: usize| ((k as i16 - center) as f64 * zoom_factor) as i16 + center;
 
         // zoom true trails
         for i in MARGIN_USIZE..trail_size - MARGIN_USIZE {
-            let index_i = ((i - trail_size / 2) as f64 * zoom_factor) as i16 + self.trail_size / 2;
+            let index_i = zoomed(i);
             if index_i >= self.trail_size - 1 {
                 // allow adding an additional pixel later
                 break;
@@ -502,8 +507,7 @@ impl TrailBuffer {
                 continue;
             }
             for j in MARGIN_USIZE..trail_size - MARGIN_USIZE {
-                let index_j: i16 =
-                    ((j - trail_size / 2) as f64 * zoom_factor) as i16 + self.trail_size / 2;
+                let index_j = zoomed(j);
                 if index_j >= self.trail_size - 1 {
                     break;
                 }
@@ -545,8 +549,14 @@ impl TrailBuffer {
         }
         let max_trail_value = (self.trail_length_ms / self.rotation_speed_ms) as u16;
 
-        let trail = &mut self.relative_trails
-            [angle as usize * self.max_spoke_len..(angle + 1) as usize * self.max_spoke_len];
+        let start = angle as usize * self.max_spoke_len;
+        let Some(trail) = self
+            .relative_trails
+            .get_mut(start..start + self.max_spoke_len)
+        else {
+            return;
+        };
+        let len = data.len().min(self.max_spoke_len);
 
         let mut radius = 0;
 
@@ -554,7 +564,7 @@ impl TrailBuffer {
             log::trace!("Spoke before trails: {:?}", data);
         }
 
-        while radius < data.len() {
+        while radius < len {
             if data[radius] >= self.minimal_legend_value && data[radius] < self.legend.history_start
             {
                 trail[radius] = 1;
@@ -808,5 +818,58 @@ mod tests {
             TrailBuffer::compute_minimal_legend_value(&legend(), true),
             17
         );
+    }
+
+    /// A buffer with trails switched on, as after a revolution was timed.
+    fn running_trail_buffer() -> TrailBuffer {
+        let mut buffer = trail_buffer();
+        buffer.trail_length_ms = 10_000;
+        buffer.rotation_speed_ms = 2_500;
+        buffer
+    }
+
+    #[test]
+    fn relative_trails_ignore_what_does_not_fit_the_buffer() {
+        let mut buffer = running_trail_buffer();
+        let spokes = buffer.spokes_per_revolution as u16;
+        let len = buffer.max_spoke_len;
+
+        let mut long = vec![10; len * 3];
+        buffer.update_relative_trails(0, &mut long);
+        assert!(buffer.relative_trails[..len].iter().all(|&t| t == 1));
+
+        let before = buffer.relative_trails.clone();
+        buffer.update_relative_trails(spokes, &mut vec![10; len]);
+        assert_eq!(buffer.relative_trails, before);
+    }
+
+    #[test]
+    fn true_trails_ignore_what_does_not_fit_the_image() {
+        let mut buffer = running_trail_buffer();
+        let len = buffer.max_spoke_len;
+
+        // The same samples per metre throughout, so no call zooms the image.
+        buffer.update_true_trails(1000, 0, &mut []);
+        buffer.update_true_trails(3000, 0, &mut vec![10; len * 3]);
+
+        // Every point off the image: the samples are skipped, not retried.
+        buffer.true_trails_offset = PointInt { x: 10_000, y: 0 };
+        buffer.update_true_trails(1000, 0, &mut vec![10; len]);
+    }
+
+    /// Pixels on both sides of the centre move away from it by the zoom
+    /// factor, and none is lost.
+    #[test]
+    fn zooming_true_trails_scales_around_the_centre() {
+        let mut buffer = trail_buffer();
+        let center = (buffer.trail_size / 2) as usize;
+        buffer.true_trails[[center + 5, center + 5]] = 7;
+        buffer.true_trails[[center - 5, center - 3]] = 9;
+
+        buffer.zoom_true_trails(2.0);
+
+        assert_eq!(buffer.true_trails[[center + 10, center + 10]], 7);
+        assert_eq!(buffer.true_trails[[center - 10, center - 6]], 9);
+        assert_eq!(buffer.true_trails[[center + 5, center + 5]], 0);
     }
 }

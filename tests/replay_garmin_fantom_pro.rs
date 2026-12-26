@@ -53,10 +53,14 @@ fn test_args() -> Cli {
         signalk_token_file: None,
         emulator: false,
         emulator_sparse_spokes: false,
+        emulator_spokes: 2048,
+        emulator_spoke_len: 1024,
         emulator_model: Vec::new(),
         emulator_land: None,
         emulator_marks: None,
         emulator_one_model: false,
+        emulator_spoke_source: None,
+        chart: None,
         merge_targets: false,
         no_websocket_compression: false,
         mdns_hostname: None,
@@ -153,16 +157,20 @@ async fn replay_garmin_fantom_pro_dual_range() {
                     }
                 }
 
-                // The radar reports MotionScope on, separately for each range.
+                // The radar reports MotionScope on, and its sensitivity,
+                // separately for each range.
                 for key in &keys {
-                    let motionscope = radars
-                        .get_by_key(key)
-                        .expect("radar info")
-                        .controls
-                        .get(&ControlId::Doppler)
-                        .and_then(|c| c.value())
-                        .and_then(|v| v.as_f64());
-                    assert_eq!(motionscope, Some(1.), "{key}: MotionScope");
+                    let controls = radars.get_by_key(key).expect("radar info").controls;
+                    for (id, expected) in [
+                        (ControlId::Doppler, 1.),
+                        (ControlId::DopplerSensitivity, 82.),
+                    ] {
+                        let value = controls
+                            .get(&id)
+                            .and_then(|c| c.value())
+                            .and_then(|v| v.as_f64());
+                        assert_eq!(value, Some(expected), "{key}: {id}");
+                    }
                 }
 
                 // Both ranges share one report stream. Once the watchdog's

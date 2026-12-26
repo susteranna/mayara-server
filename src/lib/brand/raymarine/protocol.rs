@@ -171,6 +171,12 @@ pub(crate) const MSG_QUANTUM_PARAMETERS: u32 = 0x280008;
 /// and 5), then the auto-acquire mode (byte 6).
 pub(crate) const MSG_QUANTUM_DOPPLER_STATUS: u32 = 0x280030;
 
+/// One slot of the table of targets the radar itself tracks. The radar repeats
+/// all 25 slots about once a second, empty ones too. A slot has a fixed length,
+/// and another message may follow it in the same datagram.
+pub(crate) const MSG_QUANTUM_TARGET_STATUS: u32 = 0x288942;
+pub(crate) const QUANTUM_TARGET_STATUS_LENGTH: usize = 72;
+
 // =============================================================================
 // RD report message IDs (radar → MFD)
 // =============================================================================

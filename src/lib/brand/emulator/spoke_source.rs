@@ -1,4 +1,4 @@
-//! Spokes drawn by another program on this computer (`--emulator-spokes`).
+//! Spokes drawn by another program on this computer (`--emulator-spoke-source`).
 //!
 //! The emulator keeps the antenna, the controls and the boat, and asks that
 //! program what the antenna sees: one line of JSON, answered by one line of

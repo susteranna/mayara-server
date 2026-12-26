@@ -1049,7 +1049,10 @@ impl RadarInfo {
         }
     }
 
-    pub fn start_forwarding_radar_messages_to_stdout(&self, subsys: &SubsystemHandle) {
+    /// Start whatever re-publishes this radar's spokes outside the Signal K
+    /// API; today that is `--output` on stdout. Every brand calls this once
+    /// the radar is registered, so an output need not know the brand.
+    pub fn start_outputs(&self, subsys: &SubsystemHandle) {
         if self.output {
             let info_clone2 = self.clone();
 
@@ -2168,9 +2171,11 @@ pub(crate) struct CommonRadar {
     /// The last angle sent in the picture, to start a batch on each turn.
     prev_picture_angle: u32,
     spoke_message: Option<RadarMessage>,
-    /// Spokes from the radar in the current batch, which `send_spoke_message`
-    /// counts: a resampled picture can carry more.
-    batch_spokes: usize,
+    /// Part of the turn, in spoke angles, that the current batch covers. Not
+    /// a count of its spokes: a radar with sparse spokes, such as a Furuno,
+    /// sends one for every ten or so angles, and a resampled picture carries
+    /// more than the radar sent.
+    batch_sweep: usize,
     spoke_time: u64,
     prev_angle: SpokeBearing,
     spoke_count: u32,
@@ -2178,7 +2183,7 @@ pub(crate) struct CommonRadar {
     /// Whether the last spoke came with the radar's own heading.
     last_spoke_had_radar_heading: bool,
 
-    /// Minimum spoke count before `send_spoke_message` actually broadcasts
+    /// Minimum `batch_sweep` before `send_spoke_message` actually broadcasts
     /// the accumulated batch. `0` disables batching (the default) so brands
     /// that already emit a reasonable number of spokes per UDP frame —
     /// Navico's 32, Furuno's variable, etc. — are unchanged. Brands that
@@ -2267,7 +2272,7 @@ impl CommonRadar {
             picture,
             prev_picture_angle: 0,
             spoke_message,
-            batch_spokes: 0,
+            batch_sweep: 0,
             spoke_time: 0,
             prev_angle: 0,
             spoke_count: 0,
@@ -2541,8 +2546,8 @@ impl CommonRadar {
         }
     }
 
-    /// Set the minimum spokes per broadcast message. `0` (the default)
-    /// means every `send_spoke_message` flushes — original behaviour.
+    /// Set the minimum part of a turn, in spoke angles, per broadcast
+    /// message. `0` (the default) means every `send_spoke_message` flushes.
     /// Larger values batch spokes across UDP frames; the batch is also
     /// force-flushed on revolution wrap or range change in `add_spoke`,
     /// so the trailing partial batch of each revolution is shipped as-is.
@@ -2559,7 +2564,7 @@ impl CommonRadar {
             self.info.broadcast_radar_message(message);
         }
         self.batch_range = None;
-        self.batch_spokes = 0;
+        self.batch_sweep = 0;
     }
 
     /// The grid of the image resolution chosen; `None` sends the spokes as
@@ -2665,6 +2670,11 @@ impl CommonRadar {
         heading: Option<u16>,
         mut generic_spoke: GenericSpoke,
     ) {
+        // Every buffer below is sized per angle of this radar.
+        if angle >= self.info.spokes_per_revolution {
+            log::debug!("{}: spoke angle {} out of range; dropped", self.key, angle);
+            return;
+        }
         // Refresh exclusion mask before borrowing spoke_message
         if self.info.stationary {
             self.refresh_exclusion_mask(range, generic_spoke.len());
@@ -2733,17 +2743,15 @@ impl CommonRadar {
         // a fresh one if we just flushed, or reuses the existing one).
         self.new_spoke_message();
         self.batch_range = Some(range);
-        self.batch_spokes += 1;
+        // At least one per spoke, so that a batch also fills up while the
+        // antenna stands still.
+        self.batch_sweep += if self.batch_sweep == 0 {
+            1
+        } else {
+            usize::from(angle.saturating_sub(self.prev_angle)).max(1)
+        };
 
         if let Some(message) = &mut self.spoke_message {
-            // In replay mode, draw a circle at extreme range for visual indication
-            if self.replay && generic_spoke.len() >= 2 {
-                let max_pixel = self.info.legend.pixel_colors.saturating_sub(1);
-                let len = generic_spoke.len();
-                generic_spoke[len - 2] = max_pixel;
-                generic_spoke[len - 1] = max_pixel;
-            }
-
             // Apply exclusion zones for stationary installations
             // Pixels in exclusion zones are set to 0 (transparent)
             if let Some(ref mask) = self.exclusion_mask {
@@ -2865,7 +2873,7 @@ impl CommonRadar {
         // batch stays open and the next UDP frame's `add_spoke` calls
         // append to it. add_spoke force-flushes on revolution wrap or
         // range change, so a stalled batch is never held forever.
-        let ready = self.spoke_message.is_some() && self.batch_spokes >= self.spoke_batch_threshold;
+        let ready = self.spoke_message.is_some() && self.batch_sweep >= self.spoke_batch_threshold;
         if ready {
             self.flush_spoke_message();
         }
@@ -3783,6 +3791,33 @@ mod tests {
         assert_eq!(b.unwatched_for_at(later), Duration::ZERO);
     }
 
+    /// Trails, the picture and the tracker all index by angle, so a spoke at
+    /// an angle the radar does not have goes nowhere.
+    #[test]
+    fn a_spoke_beyond_the_last_angle_is_dropped() {
+        let radars = SharedRadars::new();
+        let info = test_helpers::radar_info(&radars, "ANGLE", None);
+        let spokes = info.spokes_per_revolution;
+        let control_update_rx = info.controls.control_update_subscribe();
+        let args = <Cli as clap::Parser>::parse_from(["mayara-server"]);
+        let mut common = CommonRadar::new(
+            &args,
+            info.key(),
+            info,
+            radars,
+            control_update_rx,
+            false,
+            None,
+        );
+
+        common.add_spoke(1000, spokes, None, vec![0; 16]);
+        common.add_spoke(1000, u16::MAX, None, vec![0; 16]);
+        assert_eq!(common.spoke_count, 0);
+
+        common.add_spoke(1000, spokes - 1, None, vec![0; 16]);
+        assert_eq!(common.spoke_count, 1);
+    }
+
     /// The control is set from the same inputs as the tick the tracker
     /// gets, each revolution, whether or not anything asks for tracking.
     #[test]
@@ -4143,6 +4178,87 @@ mod tests {
                 sparse_spokes,
             )
         }
+    }
+
+    /// The angles of each batch broadcast while a radar sends a spoke for
+    /// each of `angles`, in batches of 64.
+    fn batches_with_spokes_at(angles: impl Iterator<Item = u16>) -> Vec<Vec<u32>> {
+        let radars = SharedRadars::new();
+        let info = test_helpers::radar_info_with_spokes(&radars, "BATCH", None, true);
+        let mut rx = info.message_tx.subscribe();
+        let control_update_rx = info.controls.control_update_subscribe();
+        let args = <Cli as clap::Parser>::parse_from(["mayara-server"]);
+        let mut common = CommonRadar::new(
+            &args,
+            info.key(),
+            info,
+            radars,
+            control_update_rx,
+            false,
+            None,
+        );
+        common.set_spoke_batch_threshold(64);
+
+        for angle in angles {
+            common.add_spoke(1000, angle, None, vec![5; 16]);
+            common.send_spoke_message();
+        }
+
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|bytes| {
+                let message = RadarMessage::parse_from_bytes(&bytes).unwrap();
+                message.spokes.iter().map(|s| s.angle).collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_batch_covers_the_same_part_of_a_turn_however_sparse_the_spokes() {
+        let last_angles = |step| -> Vec<u32> {
+            batches_with_spokes_at((0..256).step_by(step))
+                .iter()
+                .filter_map(|batch| batch.last().copied())
+                .collect()
+        };
+
+        assert_eq!(last_angles(1), [63, 127, 191, 255]);
+        assert_eq!(last_angles(8), [64, 136, 208]);
+    }
+
+    #[test]
+    fn a_batch_fills_up_while_the_antenna_stands_still() {
+        let batches = batches_with_spokes_at(std::iter::repeat_n(7, 130));
+
+        assert_eq!(batches.iter().map(Vec::len).collect::<Vec<_>>(), [64, 64]);
+    }
+
+    /// Anything drawn into a replayed spoke is an echo to the tracker: a ring
+    /// at the edge of the range swallowed ships that came in across it.
+    #[test]
+    fn a_replayed_spoke_shows_only_what_the_radar_sent() {
+        let radars = SharedRadars::new();
+        let info = test_helpers::radar_info(&radars, "REPLAY", None);
+        let mut rx = info.message_tx.subscribe();
+        let control_update_rx = info.controls.control_update_subscribe();
+        let args = <Cli as clap::Parser>::parse_from(["mayara-server"]);
+        let replay = true;
+        let mut common = CommonRadar::new(
+            &args,
+            info.key(),
+            info,
+            radars,
+            control_update_rx,
+            replay,
+            None,
+        );
+        common.set_spoke_batch_threshold(1);
+
+        let sent = vec![0, 3, 5, 0, 0, 0, 0, 0];
+        common.add_spoke(1000, 0, None, sent.clone());
+        common.send_spoke_message();
+
+        let message = RadarMessage::parse_from_bytes(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(message.spokes[0].data, sent);
     }
 
     /// Only a radar that skips spokes offers a way to process them; setting
