@@ -258,6 +258,12 @@ pub struct Cli {
     #[arg(long, requires = "emulator", default_value_t = false)]
     pub emulator_one_model: bool,
 
+    /// Take the emulator's spokes from a program on this computer, for example
+    /// 127.0.0.1:3044: it is asked what the antenna sees, with the radar's
+    /// controls. The emulator draws the spokes itself while it does not answer
+    #[arg(long, requires = "emulator", value_name = "ADDRESS", value_parser = loopback_address)]
+    pub emulator_spokes: Option<std::net::SocketAddr>,
+
     /// Merge targets from multiple radars into a single shared target list
     #[arg(long, default_value_t = false)]
     pub merge_targets: bool,
@@ -318,6 +324,15 @@ impl StaticPosition {
             && (-LATITUDE_BOUND..=LATITUDE_BOUND).contains(&self.lat)
             && (-LONGITUDE_BOUND..=LONGITUDE_BOUND).contains(&self.lon)
     }
+}
+
+/// An address on this computer: what is drawn there is not for the network
+fn loopback_address(text: &str) -> Result<std::net::SocketAddr, String> {
+    let addr: std::net::SocketAddr = text.parse().map_err(|e| format!("{e}"))?;
+    if !addr.ip().is_loopback() {
+        return Err("only an address on this computer, such as 127.0.0.1:3044".into());
+    }
+    Ok(addr)
 }
 
 impl Cli {
@@ -1382,6 +1397,14 @@ mod expectation_tests {
             Expectation::Furuno
         );
         assert!(Expectation::from_str("nonsense").is_err());
+    }
+
+    #[test]
+    fn emulator_spokes_come_from_this_computer_only() {
+        assert!(loopback_address("127.0.0.1:3044").is_ok());
+        assert!(loopback_address("[::1]:3044").is_ok());
+        assert!(loopback_address("192.0.2.1:3044").is_err());
+        assert!(loopback_address("3044").is_err());
     }
 }
 

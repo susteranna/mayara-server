@@ -39,6 +39,7 @@ mod report;
 pub(crate) mod scene;
 mod settings;
 mod spin_up;
+mod spoke_source;
 mod stay_on;
 
 #[cfg(test)]

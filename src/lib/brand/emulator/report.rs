@@ -17,6 +17,7 @@ use super::processing::{Processing, SIDE_LOBE_BEAMS, expansion_beams, halo_prese
 use super::receiver::{PERCENT_TO_WIRE, Receiver, SeaTable};
 use super::scene;
 use super::spin_up::SpinUp;
+use super::spoke_source::{Batch, Drawn, SpokeSource};
 use super::stay_on::StayOn;
 use super::world::{Echo, EmulatorWorld, TURN_RADIUS, TurnProgress};
 use super::{
@@ -111,6 +112,8 @@ pub(crate) struct EmulatorReportReceiver {
     /// Whether settings are kept for the next time, see `memory`
     remembers: bool,
     radars: SharedRadars,
+    /// Another program that draws the spokes
+    spoke_source: Option<SpokeSource>,
 }
 
 impl EmulatorReportReceiver {
@@ -150,6 +153,9 @@ impl EmulatorReportReceiver {
         let control_update_rx = info.control_update_subscribe();
         let arpa_tx = radars.get_arpa_tx();
         let kept_in = radars.clone();
+        let spoke_source = args
+            .emulator_spokes
+            .map(|addr| SpokeSource::new(addr, key.clone(), name.clone()));
         let common = CommonRadar::new(args, key, info, radars, control_update_rx, false, arpa_tx);
 
         // Create the world simulation
@@ -209,6 +215,7 @@ impl EmulatorReportReceiver {
             saving: false,
             remembers: args.emulator_one_model,
             radars: kept_in,
+            spoke_source,
         }
     }
 
@@ -301,7 +308,7 @@ impl EmulatorReportReceiver {
                         log::info!("{}: no stay-alive, going to standby", self.common.key);
                         self.stop_transmission(Power::Standby);
                     }
-                    let rotation_ended = self.draw_what_the_antenna_passed(now);
+                    let rotation_ended = self.draw_what_the_antenna_passed(now).await;
                     self.update_boat_position();
                     // From where the boat is now, as the next rotation sees it
                     if rotation_ended {
@@ -321,7 +328,7 @@ impl EmulatorReportReceiver {
 
     /// Tell the antenna what this range asks of it, and draw the spokes it
     /// has passed since last time. Returns whether a rotation ended.
-    fn draw_what_the_antenna_passed(&mut self, now: Instant) -> bool {
+    async fn draw_what_the_antenna_passed(&mut self, now: Instant) -> bool {
         let turning = self.spin_up.is_transmitting().then(|| Turning {
             range: self.current_range,
             scan_speed: self
@@ -354,7 +361,7 @@ impl EmulatorReportReceiver {
         };
         let mut rotation_ended = false;
         while drawn_to + batch <= position {
-            rotation_ended |= self.generate_spoke_batch();
+            rotation_ended |= self.generate_spoke_batch().await;
             drawn_to += batch;
         }
         self.drawn_to = Some(drawn_to);
@@ -821,9 +828,72 @@ impl EmulatorReportReceiver {
     }
 
     /// Returns whether the batch finished a rotation.
-    fn generate_spoke_batch(&mut self) -> bool {
+    async fn generate_spoke_batch(&mut self) -> bool {
         self.common.new_spoke_message();
+        let drawn = self.ask_for_spokes().await;
+        let rotation_ended = match drawn {
+            Some(drawn) => self.pass_on(drawn),
+            None => self.draw_spokes(),
+        };
+        self.common.send_spoke_message();
+        rotation_ended
+    }
 
+    /// The next batch from the program that draws the spokes, if it is there
+    async fn ask_for_spokes(&mut self) -> Option<Drawn> {
+        let source = self.spoke_source.as_mut()?;
+        let batch = Batch {
+            range: self.current_range,
+            first: self.current_spoke,
+            count: SPOKES_PER_BATCH,
+            step: self.spoke_step,
+            turn: self.rotation_count,
+        };
+        let legend = self.common.info.get_legend();
+        let first = |range: Option<(u8, u8)>| range.map(|(index, _)| index);
+        let colors = (
+            first(legend.doppler_approaching),
+            first(legend.doppler_receding),
+        );
+        source.ask(batch, &self.common.info.controls, colors).await
+    }
+
+    /// Returns whether the spokes finished a rotation.
+    fn pass_on(&mut self, drawn: Drawn) -> bool {
+        let mut rotation_ended = false;
+        let heading = drawn.heading.unwrap_or(self.heading_spoke());
+        for spoke in drawn.spokes {
+            self.common
+                .add_spoke(drawn.reach, self.current_spoke, Some(heading), spoke);
+            rotation_ended |= self.turn_to_next_spoke();
+        }
+        rotation_ended
+    }
+
+    /// Heading in `EMULATOR_SPOKES`-units, matching the convention every
+    /// brand's normalized `add_spoke` heading uses now.
+    fn heading_spoke(&self) -> u16 {
+        ((self.boat_heading / 360.0) * EMULATOR_SPOKES as f64) as u16
+    }
+
+    /// Returns whether the antenna finished a rotation.
+    fn turn_to_next_spoke(&mut self) -> bool {
+        let new_spoke = next_spoke(self.current_spoke, self.spoke_step);
+        let rotation_ended = new_spoke < self.current_spoke;
+        self.current_spoke = new_spoke;
+        if rotation_ended {
+            // Rotation wrapped - broadcast heading to ensure GUI receives it
+            self.rotation_count += 1;
+            self.refresh_ais();
+            if !self.following {
+                crate::navdata::broadcast_heading(crate::navdata::EMULATOR_SOURCE);
+            }
+        }
+        rotation_ended
+    }
+
+    /// Returns whether the spokes finished a rotation.
+    fn draw_spokes(&mut self) -> bool {
         // Update the world's local coordinate cache once per batch
         self.world.update_cache(
             &self.boat_position,
@@ -851,31 +921,15 @@ impl EmulatorReportReceiver {
         for _ in 0..SPOKES_PER_BATCH {
             let spoke_data = self.generate_spoke(self.current_spoke, &doppler, &coast_echo);
 
-            // Heading in `EMULATOR_SPOKES`-units, matching the convention
-            // every brand's normalized `add_spoke` heading uses now.
-            let heading_spoke = ((self.boat_heading / 360.0) * EMULATOR_SPOKES as f64) as u16;
-
             self.common.add_spoke(
                 spoke_range(self.current_range),
                 self.current_spoke,
-                Some(heading_spoke),
+                Some(self.heading_spoke()),
                 spoke_data,
             );
 
-            let new_spoke = next_spoke(self.current_spoke, self.spoke_step);
-            if new_spoke < self.current_spoke {
-                // Rotation wrapped - broadcast heading to ensure GUI receives it
-                self.rotation_count += 1;
-                rotation_ended = true;
-                self.refresh_ais();
-                if !self.following {
-                    crate::navdata::broadcast_heading(crate::navdata::EMULATOR_SOURCE);
-                }
-            }
-            self.current_spoke = new_spoke;
+            rotation_ended |= self.turn_to_next_spoke();
         }
-
-        self.common.send_spoke_message();
         rotation_ended
     }
 
