@@ -536,6 +536,7 @@ function drawMarkers(c, pane, x, y, perMetre) {
 
 /* A Zeus3's cursor: thin lines across the picture and an outlined cross; on a vessel her name in a bubble for a while */
 function drawCursor(c, pane, x, y, perMetre) {
+  bubbles.delete(pane);
   if (!layer.cursor) return;
   const a = rad(pane, layer.cursor.bearing);
   const [px, py] = [x + layer.cursor.range * perMetre * Math.sin(a), y - layer.cursor.range * perMetre * Math.cos(a)];
@@ -559,17 +560,21 @@ function drawCursor(c, pane, x, y, perMetre) {
   c.fill();
   c.stroke();
   const boat = chosen();
-  if (boat && Date.now() - layer.selectedAt < BUBBLE) bubble(c, px, py, boat.boat.name || boat.boat.id);
+  if (boat && Date.now() - layer.selectedAt < BUBBLE) bubble(c, pane, px, py, boat.boat.name || boat.boat.id);
   c.restore();
 }
 
-function bubble(c, px, py, name) {
+// where the name bubble is on each radar's picture: a tap on it opens the vessel's details
+const bubbles = new WeakMap();
+
+function bubble(c, pane, px, py, name) {
   c.font = "24px sans-serif";
   c.textAlign = "left";
   c.textBaseline = "middle";
   const width = c.measureText(name).width + 28;
   const left = px + 80 + width < c.canvas.width ? px + 80 : Math.max(4, px - 80 - width);
   const top = Math.max(4, py - 110);
+  bubbles.set(pane, { left, top, width, height: 40 });
   c.fillStyle = "rgba(60, 64, 68, 0.9)";
   c.strokeStyle = "#999";
   c.beginPath();
@@ -874,6 +879,11 @@ function move(pane, event) {
 
 function tap(pane, event) {
   const at = place(pane, event);
+  const named = bubbles.get(pane);
+  if (named) {
+    const [dx, dy] = [at.px + pane.geom.x - named.left, at.py + pane.geom.y - named.top];
+    if (dx >= 0 && dx <= named.width && dy >= 0 && dy <= named.height) return showDetails();
+  }
   let near = null;
   let best = TAP;
   for (const { boat, range, bearing } of listed(true)) {
