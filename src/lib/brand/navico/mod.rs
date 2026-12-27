@@ -18,13 +18,15 @@ use super::{LocatorId, RadarLocator};
 pub(crate) mod capabilities;
 mod command;
 mod info;
-mod protocol;
+pub(crate) mod protocol;
 mod report;
 mod settings;
 // The emulator builds the controls of the model it stands in for
 #[cfg(feature = "emulator")]
 pub(crate) use settings::{new as new_controls, update_when_model_known};
 
+#[cfg(test)]
+pub(crate) use report::power_of_status;
 #[cfg(test)]
 pub(crate) use settings::controls_for_every_model;
 
@@ -446,7 +448,7 @@ impl NavicoLocator {
             let key = info.key();
             let report_name = key.clone() + " reports";
 
-            info.start_outputs(subsys);
+            info.start_outputs(radars, subsys);
 
             let report_receiver =
                 report::NavicoReportReceiver::new(&self.args, info, radars.clone());

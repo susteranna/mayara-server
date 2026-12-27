@@ -47,6 +47,8 @@ fn test_args() -> Cli {
         emulator_spokes: 2048,
         emulator_spoke_len: 1024,
         emulator_model: Vec::new(),
+        emulate: None,
+        emulate_radar: None,
         emulator_land: None,
         emulator_marks: None,
         emulator_one_model: false,
@@ -103,6 +105,11 @@ async fn replay_koden_mds51r() {
                         )
                         .await;
                         common::assert_spokes(&info, &spokes);
+                        // The capture starts at power-on: by the time the
+                        // picture comes, the warm-up it counted down is over.
+                        let warmup = info.controls.get(&ControlId::WarmupTime).unwrap();
+                        assert_eq!(warmup.value, Some(0.));
+                        assert_eq!(warmup.enabled, Some(false));
                         break;
                     }
                     if tokio::time::Instant::now() > deadline {

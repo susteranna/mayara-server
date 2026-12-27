@@ -19,7 +19,7 @@ use super::LocatorId;
 
 mod command;
 mod navdata;
-mod protocol;
+pub(crate) mod protocol;
 mod report;
 mod settings;
 
@@ -705,7 +705,7 @@ impl RaymarineLocator {
 
         if let Some(mut info) = radars.add(info) {
             // It's new, start the RadarProcessor thread
-            info.start_outputs(subsys);
+            info.start_outputs(radars, subsys);
 
             let report_name = info.key();
             radars.update(&mut info);

@@ -367,6 +367,8 @@ fn create_one(
         .into_iter()
         .zip(Channel::all(kind, &controls, own_ship, first))
     {
+        info.start_outputs(radars, subsys);
+
         let key = info.key();
         let report_name = info.key() + " reports";
         let report_receiver =

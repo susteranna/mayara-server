@@ -51,6 +51,8 @@ fn test_args() -> Cli {
         emulator_spokes: 2048,
         emulator_spoke_len: 1024,
         emulator_model: Vec::new(),
+        emulate: None,
+        emulate_radar: None,
         emulator_land: None,
         emulator_marks: None,
         emulator_one_model: false,

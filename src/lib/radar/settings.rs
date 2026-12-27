@@ -1391,7 +1391,7 @@ impl SharedControls {
             Ok(cnt) => {
                 log::trace!(
                     "Sent control value {} to {} JSON clients",
-                    control.item().control_id,
+                    control.item.control_id,
                     cnt
                 );
             }
@@ -1414,7 +1414,7 @@ impl SharedControls {
             Ok(cnt) => {
                 log::debug!(
                     "Sent control value {} to {} SK clients",
-                    control.item().control_id,
+                    control.item.control_id,
                     cnt
                 );
             }
@@ -1545,10 +1545,13 @@ impl SharedControls {
             control_value,
         );
 
-        reply_tx
-            .send(control_value)
-            .await
-            .map_err(|_| RadarError::Shutdown)
+        // A client that left before its answer came has nobody to tell. That
+        // is not an error: the radar's receiver would take one for mayara
+        // shutting down and stop.
+        if reply_tx.send(control_value).await.is_err() {
+            log::debug!("{}: the client that asked is gone", control.item.control_id);
+        }
+        Ok(())
     }
 
     pub async fn send_error_to_client(
@@ -2456,7 +2459,7 @@ impl ControlValue {
 
     pub fn from(control: &Control, error: Option<String>) -> Self {
         ControlValue {
-            id: control.item().control_id,
+            id: control.item.control_id,
             value: control.value(),
             units: control.item().units,
             auto: control.reported_auto(),
@@ -2660,9 +2663,9 @@ pub struct RadarControlValue {
 impl RadarControlValue {
     pub fn new(radar: &str, control: &Control, error: Option<String>) -> Self {
         RadarControlValue {
-            path: format!("radars.{}.controls.{}", radar, control.item().control_id),
+            path: format!("radars.{}.controls.{}", radar, control.item.control_id),
             radar_id: Some(radar.to_string()),
-            control_id: Some(control.item().control_id),
+            control_id: Some(control.item.control_id),
             value: control.value(),
             units: control.item().units,
             auto: control.reported_auto(),
@@ -3424,13 +3427,19 @@ impl Control {
     }
 
     /// Read-only access to the definition of the control
-    /// Whether this control can be set to automatic
-    pub(crate) fn has_auto(&self) -> bool {
-        self.item.automatic.as_ref().is_some_and(|a| a.has_auto)
-    }
-
     pub fn item(&self) -> &ControlDefinition {
         &self.item
+    }
+
+    /// Whether this control has an automatic mode at all, as opposed to
+    /// whether it is currently in one.
+    pub fn has_auto(&self) -> bool {
+        self.item.automatic.is_some()
+    }
+
+    /// Whether this control is switched on and off apart from its value.
+    pub fn has_enabled(&self) -> bool {
+        self.item.has_enabled
     }
 
     /// The `auto` flag as reported to clients. Auto-capable controls (those with
@@ -4693,6 +4702,28 @@ mod test {
 
     fn test_controls() -> SharedControls {
         test_controls_with_deltas().0
+    }
+
+    /// A browser tab closed between asking and the radar's answer must not
+    /// look like a failure to the radar's receiver, which stops on one.
+    #[tokio::test]
+    async fn an_answer_to_a_client_that_left_is_not_an_error() {
+        let controls = test_controls();
+        let cv = ControlValue::new(ControlId::Power, serde_json::json!(2));
+        let error = RadarError::CannotSetControlId(ControlId::Power);
+
+        let (reply_tx, reply_rx) = tokio::sync::mpsc::channel(1);
+        drop(reply_rx);
+        assert!(
+            controls
+                .send_error_to_client(reply_tx, &cv, &error)
+                .await
+                .is_ok()
+        );
+
+        let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel(1);
+        let _ = controls.send_error_to_client(reply_tx, &cv, &error).await;
+        assert!(reply_rx.recv().await.unwrap().error.is_some());
     }
 
     fn test_controls_with_deltas() -> (
