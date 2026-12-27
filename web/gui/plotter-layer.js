@@ -907,9 +907,13 @@ function attach(pane) {
   });
   for (const end of ["pointerup", "pointercancel"]) pane.element.addEventListener(end, () => (dragging = false));
   pane.element.addEventListener("click", (event) => {
+    // the page used this tap to close a menu or a box
+    if (event.defaultPrevented) return;
     if (layer.adjusting >= 0 && !context.adjustOpen()) layer.adjusting = -1;
     if (!layer.on || layer.adjusting >= 0 || !pane.geom || pane.heading === null) return;
-    if (event.target.closest(".zoom, .dials, .quick, .cursor")) return;
+    // the way of the click, not its target's parents: a key in a box that was drawn again has none any more
+    const keys = ["zoom", "dials", "quick", "cursor"];
+    if (event.composedPath().some((node) => keys.some((name) => node.classList?.contains(name)))) return;
     tap(pane, event);
   });
 }

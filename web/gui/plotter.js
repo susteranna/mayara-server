@@ -493,15 +493,29 @@ function pane(id, name, type) {
     // the dial whose settings are open on the picture
     quick: "",
   };
+  // where a press began: a slider let go beside its box is no tap on the picture
+  let pressedControl = false;
+  element.addEventListener("pointerdown", (event) => (pressedControl = !!event.target.closest(PICTURE_KEYS)), true);
   element.addEventListener("click", (event) => {
+    const slipped = pressedControl && !event.target.closest(PICTURE_KEYS);
+    pressedControl = false;
+    // for the plotter layer: this click puts no cursor
+    if (slipped) return event.preventDefault();
     // moving an EBL/VRM marker on the picture is no tap on it
     if (plotterLayer.layer.adjusting >= 0 && !event.target.closest(".zoom, .dials, .quick")) return;
-    // a tap on the picture itself closes the radar (hamburger) menu; the header's menus stay as they are
+    // the first tap on the picture itself only closes what is open, a menu or a dial's settings; the next one sets the cursor
     const radarMenu = !$("menu").hidden && !FROM_HEADER.includes(path[0]);
-    if (radarMenu && !event.target.closest(".zoom, .dials, .quick, .cursor")) {
+    if (!event.target.closest(PICTURE_KEYS) && (!$("menu").hidden || panes.some((other) => other.quick))) {
+      event.preventDefault();
       $("menu").hidden = true;
-      // before another radar is picked: the Power Save that waited for this menu goes on
+      // the Power Save that waited for this menu goes on
       pauseWithMenu();
+      for (const other of panes) {
+        other.quick = "";
+        popup(other);
+      }
+      show();
+      return;
     }
     active = panes.indexOf(it);
     // a tap on a dial opens or closes its settings; a tap on the picture closes them
@@ -900,6 +914,8 @@ async function poll(it) {
 
 // the menus with their own button on the bar at the bottom
 // Home opens the page with the gearwheel, whose Settings is the page "settings"; the others have a button of their own
+// what lies on the picture and is no picture
+const PICTURE_KEYS = ".zoom, .dials, .quick, .cursor";
 const FROM_HEADER = ["home", "settings", "view", "plotter", "scenario"];
 const HEADER_BUTTONS = ["home", "view", "plotter", "scenario"];
 
@@ -2174,6 +2190,8 @@ function valueDialog(id) {
   const it = panes[active];
   const window_ = make("div", "", { className: "window" });
   const close = () => window_.remove();
+  // a tap beside the list closes it
+  window_.onclick = (event) => event.target === window_ && close();
   const head = make("div", "", { className: "head" });
   head.append(make("h2", POPUPS[id]), make("button", "\u00d7", { type: "button", title: "Close", onclick: close }));
   const body = make("div", "", { className: "scroll list" });
