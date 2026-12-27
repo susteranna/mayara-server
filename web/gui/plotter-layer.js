@@ -44,7 +44,8 @@ const TAP = 24; // pixels: a tap this close to a vessel's symbol is on that vess
 const own = { lat: null, lon: null, fixAt: 0, heading: null, magnetic: null, cog: null, sog: null, depth: null, depthAt: 0, steer: null, waypoint: null };
 const vessels = new Map();
 const layer = {
-  on: false,
+  // a plotter always shows the vessels and the data; off only where this browser was told so
+  on: true,
   // vessels slower than this many knots are not shown; 0 shows them all
   hideSlow: 1,
   // a vessel is dangerous when it comes closer than `cpa` metres within `tcpa` seconds
@@ -115,7 +116,7 @@ function load() {
     if (["Absolute", "Relative"].includes(saved.motion)) layer.motion = saved.motion;
     if (["COG", "Heading"].includes(saved.orientation)) layer.orientation = saved.orientation;
   } catch (error) {
-    // not remembered: the layer starts off, hiding vessels under 1 kn
+    // not remembered: the layer starts on, hiding vessels under 1 kn
   }
 }
 

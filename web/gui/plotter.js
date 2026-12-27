@@ -2368,6 +2368,7 @@ async function start() {
   plotterLayer.showAis(view.ais);
   // the GPS icon needs own ship's position, with or without the layer
   plotterLayer.follow();
+  if (view.plotter === NO_PLOTTER) choosePlotter(NO_PLOTTER);
   fit();
   addEventListener("resize", fit);
   offer = await askOffer();
