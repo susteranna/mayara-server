@@ -960,7 +960,7 @@ async function askScenes(choice) {
     scenes = null;
   }
   // the menu is built again on a change of the choice only: a button replaced under the finger loses the tap
-  const shown = scenes ? `${scenes.own} ${scenes.on} ${scenes.holder} ${Boolean(scenes.waiting)}` : "none";
+  const shown = scenes ? `${scenes.own} ${scenes.on} ${scenes.holder} ${Boolean(scenes.waiting)} ${Boolean(scenes.blocked)}` : "none";
   if (shown !== scenesShown) {
     if (scenesShown && !choice) plotterLayer.forget(scenes?.own !== 0);
     scenesShown = shown;
@@ -1000,9 +1000,22 @@ function layerRows() {
   return rows;
 }
 
+/* The AIS symbols are the screen's own: also a radar whose scenario is chosen elsewhere has the switch */
+function aisRow() {
+  return tick("AIS layer", view.ais, () => {
+    view.ais = !view.ais;
+    plotterLayer.showAis(view.ais);
+  });
+}
+
 function scenarioMenu(it) {
   if (!scenes) return [...layerRows(), absent("Scenarios", "start the Radar simulator with its desktop icon")];
   const { own, list } = scenes;
+  if (scenes.blocked) {
+    // the holder refuses a choice from here; what runs is told by its name
+    const names = list.filter((s) => scenes.on.includes(s.n)).map((s) => s.name);
+    return [...layerRows(), aisRow(), absent("Scenario", names.join(", ") || "none"), absent("Chosen by your trainer", "")];
+  }
   // radar scenarios only: the anchor watch's own are not offered, and are not kept running
   const radar = list.filter((s) => s.group !== "Anchor watch");
   const on = scenes.on.filter((n) => radar.some((s) => s.n === n));
@@ -1055,12 +1068,7 @@ function scenarioMenu(it) {
     const only = s.halo && !it.halo ? " (HALO only)" : "";
     // S1 is the layer itself; the three boats it came with have a row of their own
     if (s.n === 1) {
-      items.push(
-        tick("AIS layer", view.ais, () => {
-          view.ais = !view.ais;
-          plotterLayer.showAis(view.ais);
-        }),
-      );
+      items.push(aisRow());
     }
     const [name, why] = s.n === 1 ? ["S1 boats", "a coaster, a yacht and a pilot, with AIS"] : [`S${s.n} ${s.name}`, s.why];
     const button = item(name, why + only, toggle, { className: ticked ? "tick on" : "tick" });

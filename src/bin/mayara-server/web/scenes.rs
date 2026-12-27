@@ -2,7 +2,11 @@
 //! machine (scenes on 127.0.0.1:3042, itself closed to the network). The radar
 //! page asks here, so that it works from a tablet as well.
 
-use std::time::Duration;
+use std::{
+    io::ErrorKind,
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
 
 use axum::{
     Router,
@@ -17,6 +21,11 @@ use tokio::{
     net::TcpStream,
 };
 
+use mayara::radar::{
+    SharedRadars,
+    settings::{ControlId, ControlValue},
+};
+
 use super::Web;
 
 /// Where the holder listens; `MAYARA_SCENES_PORT` gives a second mayara beside a
@@ -27,6 +36,9 @@ fn feed() -> String {
         .and_then(|port| port.parse::<u16>().ok());
     format!("127.0.0.1:{}", port.unwrap_or(3042))
 }
+/// How many scenarios the holder had started when last asked, plus one; 0 before
+/// the first answer
+static STARTS: AtomicU64 = AtomicU64::new(0);
 /// Far more than a choice of scenarios
 const MOST: usize = 4096;
 
@@ -48,7 +60,61 @@ async fn read(State(web): State<Web>) -> Response {
     if !served(web.args.emulator) {
         return StatusCode::NOT_FOUND.into_response();
     }
-    answer("GET /scenes", &[]).await
+    match tokio::time::timeout(Duration::from_secs(3), ask("GET /scenes", &[])).await {
+        Ok(Ok(json)) => {
+            let told = serde_json::from_str(&json).unwrap_or_default();
+            // chosen beside this page, by the holder's own user
+            if web.args.emulator && started_since(&STARTS, &told) {
+                clean(&web.radars, told["own"] != 0);
+            }
+            ([(header::CONTENT_TYPE, "application/json")], json).into_response()
+        }
+        // the other program is not running
+        _ => StatusCode::BAD_GATEWAY.into_response(),
+    }
+}
+
+/// How long the picture of the scenario before may still come in: the holder
+/// tells its boats once a second, and a turn of the antenna takes up to three
+const LAST_OF_IT: Duration = Duration::from_secs(4);
+
+/// Nothing of the scenario before stays: its vessels, tracked targets and trails
+fn clean(radars: &SharedRadars, others_too: bool) {
+    if let Some(store) = mayara::navdata::get_ais_store() {
+        store.forget(others_too);
+    }
+    clear_radars(radars);
+    let radars = radars.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(LAST_OF_IT).await;
+        clear_radars(&radars);
+    });
+}
+
+fn clear_radars(radars: &SharedRadars) {
+    for radar in radars.get_active() {
+        for id in [ControlId::ClearTargets, ControlId::ClearTrails] {
+            let Ok(asked) = serde_json::from_value(serde_json::json!({ "value": 1 })) else {
+                continue;
+            };
+            let press = ControlValue::from_request(id, asked);
+            // a radar without tracking has no such button
+            let (reply, _) = tokio::sync::mpsc::channel(1);
+            if let Err(e) = radar.controls.process_client_request(press, reply) {
+                log::debug!("{}: {id} after another scenario: {e}", radar.key());
+            }
+        }
+    }
+}
+
+/// Whether the holder started a scenario since it was last asked. A holder that
+/// does not count them never did, as far as is known
+fn started_since(seen: &AtomicU64, told: &serde_json::Value) -> bool {
+    let Some(starts) = told["starts"].as_u64() else {
+        return false;
+    };
+    let before = seen.swap(starts.saturating_add(1), Ordering::Relaxed);
+    before != 0 && before != starts.saturating_add(1)
 }
 
 async fn write(State(web): State<Web>, headers: HeaderMap, body: Bytes) -> Response {
@@ -63,19 +129,21 @@ async fn write(State(web): State<Web>, headers: HeaderMap, body: Bytes) -> Respo
     }
     match tokio::time::timeout(Duration::from_secs(3), ask("POST /scenes", &body)).await {
         Ok(Ok(json)) => {
+            started_since(&STARTS, &serde_json::from_str(&json).unwrap_or_default());
             // the boats of another choice must not stay on the picture: the
             // emulator's come again within a second
-            if web.args.emulator
-                && accepted(&json)
-                && let Some(store) = mayara::navdata::get_ais_store()
-            {
+            if web.args.emulator && accepted(&json) {
                 let wanted: Option<serde_json::Value> = serde_json::from_slice(&body).ok();
                 if other_boats(wanted.as_ref()) {
                     // "No scenario" goes back to the water underneath
-                    store.forget(wanted.is_none_or(|w| w["own"] != 0));
+                    clean(&web.radars, wanted.is_none_or(|w| w["own"] != 0));
                 }
             }
             ([(header::CONTENT_TYPE, "application/json")], json).into_response()
+        }
+        // the holder lets this page look only
+        Ok(Err(e)) if e.kind() == ErrorKind::PermissionDenied => {
+            StatusCode::FORBIDDEN.into_response()
         }
         _ => StatusCode::BAD_GATEWAY.into_response(),
     }
@@ -106,15 +174,6 @@ pub(super) fn own_page(headers: &HeaderMap) -> bool {
     }
 }
 
-async fn answer(what: &str, body: &[u8]) -> Response {
-    let asked = tokio::time::timeout(Duration::from_secs(3), ask(what, body)).await;
-    match asked {
-        Ok(Ok(json)) => ([(header::CONTENT_TYPE, "application/json")], json).into_response(),
-        // the other program is not running
-        _ => StatusCode::BAD_GATEWAY.into_response(),
-    }
-}
-
 async fn ask(what: &str, body: &[u8]) -> std::io::Result<String> {
     let feed = feed();
     let mut stream = TcpStream::connect(&feed).await?;
@@ -128,6 +187,9 @@ async fn ask(what: &str, body: &[u8]) -> std::io::Result<String> {
     stream.read_to_string(&mut reply).await?;
     match reply.split_once("\r\n\r\n") {
         Some((head, json)) if head.starts_with("HTTP/1.1 200 ") => Ok(json.to_string()),
+        Some((head, _)) if head.starts_with("HTTP/1.1 403 ") => {
+            Err(ErrorKind::PermissionDenied.into())
+        }
         _ => Err(std::io::Error::other("no scenarios in the answer")),
     }
 }
@@ -140,6 +202,18 @@ mod tests {
     fn a_choice_still_to_confirm_changes_nothing() {
         assert!(accepted(r#"{"own":1,"on":[]}"#));
         assert!(!accepted(r#"{"own":0,"on":[],"confirmNeeded":true}"#));
+    }
+
+    #[test]
+    fn a_scenario_started_elsewhere_is_noticed_once() {
+        let seen = AtomicU64::new(0);
+        let told = |starts: u64| serde_json::json!({ "starts": starts });
+        assert!(!started_since(&seen, &told(0)), "the first answer");
+        assert!(!started_since(&seen, &told(0)));
+        assert!(started_since(&seen, &told(1)));
+        assert!(!started_since(&seen, &told(1)));
+        assert!(started_since(&seen, &told(0)), "the holder is a new one");
+        assert!(!started_since(&seen, &serde_json::json!({ "own": 1 })));
     }
 
     #[test]
