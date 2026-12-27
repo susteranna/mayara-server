@@ -505,7 +505,7 @@ function pane(id, name, type) {
     if (plotterLayer.layer.adjusting >= 0 && !event.target.closest(".zoom, .dials, .quick")) return;
     // the first tap on the picture itself only closes what is open, a menu or a dial's settings; the next one sets the cursor
     const radarMenu = !$("menu").hidden && !FROM_HEADER.includes(path[0]);
-    if (!event.target.closest(PICTURE_KEYS) && (!$("menu").hidden || panes.some((other) => other.quick))) {
+    if (!event.target.closest(PICTURE_KEYS) && (!$("menu").hidden || panes.some((other) => !other.element.querySelector(".quick").hidden))) {
       event.preventDefault();
       $("menu").hidden = true;
       // the Power Save that waited for this menu goes on
