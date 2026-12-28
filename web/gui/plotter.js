@@ -472,7 +472,7 @@ function dialBand(it, id) {
 /* ---------- one pane per channel ---------- */
 
 /* The models whose settings and ranges are known from a plotter or a real radar; the others borrow them (owner 2026-12-22) */
-const PROVEN = ["4G", "Halo20+"];
+const PROVEN = ["4G", "Halo20+", "Halo24"];
 
 /* A radar (one range of it) as the reader gives it. `radar` is the record itself, so that what follows takes a record or a
    picture alike */
