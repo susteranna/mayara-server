@@ -1,6 +1,6 @@
 /* The plotter layer of the plotter view: what a real plotter (a Zeus3, Zeus S or Vulcan) adds around its radar picture, so that
  * the radar simulator's page on a PC or an iPad can be used the same way: a data window beside the picture (radar settings,
- * markers, guard zones, AIS vessels), a data bar (heading, speed, position, depth, time, steering, waypoint bearing), AIS symbols
+ * markers, guard zones, AIS vessels), a data bar (heading, course, speed through the water and over the ground, depth, true wind), AIS symbols
  * on the picture, EBL/VRM, and a cursor with a read-out. Switched on and off from the Scenario menu.
  *
  * It reads own ship and the AIS vessels from mayara's Signal K stream (`/signalk/v1/stream`), the one the PPI viewer uses, and the
@@ -41,7 +41,7 @@ const SILENT_MOVING = 2 * 60 * 1000;
 const MOVING = 2; // knots
 const TAP = 24; // pixels: a tap this close to a vessel's symbol is on that vessel
 
-const own = { lat: null, lon: null, fixAt: 0, heading: null, magnetic: null, cog: null, sog: null, depth: null, depthAt: 0, steer: null, waypoint: null };
+const own = { lat: null, lon: null, fixAt: 0, heading: null, magnetic: null, cog: null, sog: null, depth: null, depthAt: 0, stw: null, stwAt: 0, windSpeed: null, windFrom: null, windAt: 0 };
 const vessels = new Map();
 const layer = {
   // a plotter always shows the vessels and the data; off only where this browser was told so
@@ -75,6 +75,9 @@ const layer = {
   markers: [{ on: false, range: 0, bearing: 0 }, { on: false, range: 0, bearing: 0 }],
   // which marker the pointer is moving, or -1
   adjusting: -1,
+  // own ship to scale, drawn on the shortest ranges, metres: her length and beam, and the radar's place behind the bow and to
+  // starboard of her middle. The page's address gives those of the real boat: ?hull=length,beam,fromBow,starboard
+  hull: { length: 12, beam: 4, fromBow: 4, starboard: 0 },
   // where the cursor is, from own ship: metres and true bearing; and the vessel it is on
   cursor: null,
   selected: null,
@@ -115,15 +118,21 @@ function load() {
     if (/^\d{9}$/.test(saved.mmsi)) layer.mmsi = saved.mmsi;
     if (["Absolute", "Relative"].includes(saved.motion)) layer.motion = saved.motion;
     if (["COG", "Heading"].includes(saved.orientation)) layer.orientation = saved.orientation;
+    for (const name of Object.keys(layer.hull)) if (Number.isFinite(saved.hull?.[name])) layer.hull[name] = saved.hull[name];
   } catch (error) {
     // not remembered: the layer starts on, hiding vessels under 1 kn
+  }
+  const given = (new URLSearchParams(location.search).get("hull") || "").split(",").map(Number);
+  if (given.length === 4 && given.every(Number.isFinite) && given[0] > 0 && given[1] > 0) {
+    [layer.hull.length, layer.hull.beam, layer.hull.fromBow, layer.hull.starboard] = given;
+    save();
   }
 }
 
 function save() {
   try {
-    const { on, hideSlow, cpa, tcpa, range, lost, dataBar, safeRing, bearings, ownCog, ownHeading, ownLength, otherCog, otherLength, history, mmsi, motion, orientation } = layer;
-    const kept = { v: 3, on, hideSlow, cpa, tcpa, range, lost, dataBar, safeRing, bearings, ownCog, ownHeading, ownLength, otherCog, otherLength, history, mmsi, motion, orientation };
+    const { on, hideSlow, cpa, tcpa, range, lost, dataBar, safeRing, bearings, ownCog, ownHeading, ownLength, otherCog, otherLength, history, mmsi, motion, orientation, hull } = layer;
+    const kept = { v: 3, on, hideSlow, cpa, tcpa, range, lost, dataBar, safeRing, bearings, ownCog, ownHeading, ownLength, otherCog, otherLength, history, mmsi, motion, orientation, hull };
     localStorage.setItem(STORE, JSON.stringify(kept));
   } catch (error) {
     // storage may be absent or refuse
@@ -150,8 +159,9 @@ function handle(update, who) {
       else if (path === "navigation.courseOverGroundTrue") own.cog = degrees(value);
       else if (path === "navigation.speedOverGround") own.sog = value;
       else if (DEPTHS.includes(path)) [own.depth, own.depthAt] = [value, Date.now()];
-      else if (path === "steering.autopilot.target.headingMagnetic") own.steer = degrees(value);
-      else if (path === "navigation.courseRhumbline.nextPoint.bearingMagnetic") own.waypoint = degrees(value);
+      else if (path === "navigation.speedThroughWater") [own.stw, own.stwAt] = [value, Date.now()];
+      else if (path === "environment.wind.speedTrue") [own.windSpeed, own.windAt] = [value, Date.now()];
+      else if (path === "environment.wind.directionTrue") own.windFrom = degrees(value);
     } else if (path === "") {
       if (typeof value.name === "string") boat.name = value.name;
     } else if (/^(design|sensors|communication|registrations)\.|^navigation\.(rateOfTurn|state|destination)/.test(path)) {
@@ -259,8 +269,9 @@ const unit = () => `°${reference()}`;
 export const gpsFix = () => own.lat !== null && Date.now() - own.fixAt < 10000;
 // under the water line or under the sounder, whichever the boat has; gone when it is no longer sent, as on a Zeus3
 const DEPTHS = ["environment.depth.belowSurface", "environment.depth.belowTransducer"];
-const DEPTH_STALE = 20 * 1000;
-const depth = () => (own.depth === null || Date.now() - own.depthAt > DEPTH_STALE ? null : own.depth.toFixed(1));
+const STALE_VALUE = 20 * 1000;
+const fresh = (at) => Date.now() - at <= STALE_VALUE;
+const depth = () => (own.depth === null || !fresh(own.depthAt) ? null : own.depth.toFixed(1));
 export const depthText = () => (depth() === null ? "" : `${depth()} m`);
 /* So many degrees the bearing scale's 000 lies clockwise of true north: a Zeus3's scale reads magnetic when its bearings do */
 export const scaleOffset = () => (reference() === "M" ? (variation() ?? 0) : 0);
@@ -360,17 +371,50 @@ function rad(pane, angle) {
   return radians(angle + pane.geom.north);
 }
 
-/* A hull: a pointed bow and a flat stern, along the heading. Dangerous vessels are yellow with a see-through disc and a yellow
+/* A hull: a bow of half her length with curved sides and a flat stern, along the heading, as on a Zeus3, which draws it larger
+   on its chart. Dangerous vessels are yellow with a see-through disc and a yellow
    vector, the others white */
-function hull(c, px, py, nose) {
-  const at = (ahead, side) => [px + ahead * Math.sin(nose) + side * Math.cos(nose), py - ahead * Math.cos(nose) + side * Math.sin(nose)];
+function hull(c, px, py, nose, size = 1) {
+  const [sin, cos] = [Math.sin(nose) * size, Math.cos(nose) * size];
+  const at = (ahead, side) => [px + ahead * sin + side * cos, py - ahead * cos + side * sin];
   c.beginPath();
-  c.moveTo(...at(15, 0));
-  c.lineTo(...at(6, 7));
-  c.lineTo(...at(-12, 7));
-  c.lineTo(...at(-12, -7));
-  c.lineTo(...at(6, -7));
+  c.moveTo(...at(14, 0));
+  c.quadraticCurveTo(...at(3, 6.2), ...at(-1.5, 7.3));
+  c.lineTo(...at(-17, 6.9));
+  c.lineTo(...at(-17, -6.9));
+  c.lineTo(...at(-1.5, -7.3));
+  c.quadraticCurveTo(...at(3, -6.2), ...at(14, 0));
   c.closePath();
+}
+
+const ANTENNA = 2.9; // metres: a Zeus3 covers this much round the antenna with a blue disc, where the radar sees nothing
+
+/* Own ship to scale round the radar, and the disc over its blind middle, as a Zeus3 shows them on the shortest ranges */
+export function drawOwnShip(c, x, y, perMetre, bow) {
+  const { length, beam, fromBow, starboard } = layer.hull;
+  c.save();
+  const [sin, cos] = [Math.sin(bow) * perMetre, Math.cos(bow) * perMetre];
+  const at = (ahead, side) => [x + ahead * sin + (side - starboard) * cos, y - ahead * cos + (side - starboard) * sin];
+  const [half, shoulder] = [beam / 2, fromBow - beam * 0.75];
+  c.beginPath();
+  c.moveTo(...at(fromBow, 0));
+  c.quadraticCurveTo(...at(fromBow - beam * 0.25, half), ...at(shoulder, half));
+  c.lineTo(...at(fromBow - length, half));
+  c.lineTo(...at(fromBow - length, -half));
+  c.lineTo(...at(shoulder, -half));
+  c.quadraticCurveTo(...at(fromBow - beam * 0.25, -half), ...at(fromBow, 0));
+  c.closePath();
+  const light = context.ink() === "#000";
+  c.fillStyle = light ? "rgba(0, 0, 0, 0.1)" : "rgba(255, 255, 255, 0.1)";
+  c.strokeStyle = light ? "rgba(0, 0, 0, 0.25)" : "rgba(255, 255, 255, 0.22)";
+  c.lineWidth = 1;
+  c.fill();
+  c.stroke();
+  c.fillStyle = "rgba(16, 90, 134, 0.9)";
+  c.beginPath();
+  c.arc(x, y, ANTENNA * perMetre, 0, 2 * Math.PI);
+  c.fill();
+  c.restore();
 }
 
 /* How long an extension line is, in metres, for a vessel making `sog` metres a second */
@@ -488,7 +532,7 @@ function drawVessels(c, pane, x, y, perMetre) {
       c.lineWidth = 2;
     }
     // without a heading the symbol points the way she goes, or north
-    hull(c, px, py, rad(pane, (layer.orientation === "COG" ? (boat.cog ?? boat.heading) : (boat.heading ?? boat.cog)) ?? 0));
+    hull(c, px, py, rad(pane, (layer.orientation === "COG" ? (boat.cog ?? boat.heading) : (boat.heading ?? boat.cog)) ?? 0), context.onChart() ? 1.3 : 1);
     c.stroke();
     if (layer.selected === boat.id) brackets(c, px, py);
     // a Zeus3 writes no name or number beside a target; the made-up boats of a training scenario keep theirs
@@ -676,19 +720,21 @@ function barHtml() {
   const none = "---";
   const block = (label, unitName, value) =>
     `<div class="item"><div class="top"><span>${label}</span><span>${unitName}</span></div><div class="value"><div>${value}</div></div></div>`;
-  const trueFirst = reference() === "T";
-  const heading = trueFirst ? (own.heading ?? own.magnetic) : (own.magnetic ?? own.heading);
-  const headingUnit = trueFirst ? (own.heading === null ? "°M" : "°T") : own.magnetic === null ? "°T" : "°M";
-  const position =
-    own.lat === null || !gpsFix() ? none : `<span class="pos"><b>${dms(own.lat, "lat")}</b><b>${dms(own.lon, "lon")}</b></span>`;
+  // three figures, magnetic or true as the bearings are; a Zeus3's bar has no bearings from the bow
+  const magnetic = reference() === "M" || (reference() === "R" && variation() !== null);
+  const angle = (trueAngle) => String(Math.round(wrap360(trueAngle - (magnetic ? variation() : 0))) % 360).padStart(3, "0");
+  const course = (label, trueAngle) => block(label, magnetic ? "°M" : "°T", trueAngle === null ? none : angle(trueAngle));
+  const speed = (label, metresPerSecond) => block(label, "kn", metresPerSecond === null ? none : (metresPerSecond / KNOT).toFixed(1));
+  const heading = own.heading === null && own.magnetic !== null ? block("HDG", "°M", String(Math.round(wrap360(own.magnetic)) % 360).padStart(3, "0")) : course("HDG", own.heading);
+  const wind = fresh(own.windAt);
   return (
-    block("HDG", headingUnit, heading === null ? none : String(Math.round(wrap360(heading)) % 360).padStart(3, "0")) +
-    block("BOAT SPEED", "kn", own.sog === null ? none : (own.sog / KNOT).toFixed(1)) +
-    block("POS", "", position) +
+    heading +
+    course("COG", gpsFix() ? own.cog : null) +
+    speed("STW", fresh(own.stwAt) ? own.stw : null) +
+    speed("SOG", gpsFix() ? own.sog : null) +
     block("DEPTH", "m", depth() ?? none) +
-    block("TIME LOC", "", new Date().toLocaleTimeString("en-GB")) +
-    block("STEER", "°M", own.steer === null ? none : String(Math.round(wrap360(own.steer))).padStart(3, "0")) +
-    block("WPT BRG", "°M", own.waypoint === null ? none : String(Math.round(wrap360(own.waypoint))).padStart(3, "0"))
+    speed("TWS", wind ? own.windSpeed : null) +
+    course("TWD", wind ? own.windFrom : null)
   );
 }
 

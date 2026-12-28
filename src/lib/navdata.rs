@@ -984,7 +984,8 @@ fn carries_navigation(datagram: &[u8]) -> bool {
 const SUBSCRIBE_SELF: &str = "{\"context\":\"vessels.self\",\"subscribe\":[{\"path\":\"navigation.headingTrue\"},{\"path\":\"navigation.headingMagnetic\"},{\"path\":\"navigation.magneticVariation\"},{\"path\":\"navigation.position\"},{\"path\":\"navigation.speedOverGround\"},{\"path\":\"navigation.courseOverGroundTrue\"}]}\r\n";
 
 /// The own ship's active course from the Signal K Course API, and the water
-/// depth, which is only passed on to the GUI. Its own
+/// depth, the speed through the water and the true wind, which are only
+/// passed on to the GUI. Its own
 /// `vessels.self` subscription rather than part of `SUBSCRIBE_VESSELS`, so
 /// another vessel's course never reaches the AIS store, where a delta carrying
 /// only unknown paths would still create a vessel.
@@ -994,7 +995,10 @@ const SUBSCRIBE_COURSE: &str = concat!(
     "{\"path\":\"navigation.course.nextPoint\"},",
     "{\"path\":\"navigation.course.previousPoint\"},",
     "{\"path\":\"environment.depth.belowSurface\"},",
-    "{\"path\":\"environment.depth.belowTransducer\"}",
+    "{\"path\":\"environment.depth.belowTransducer\"},",
+    "{\"path\":\"navigation.speedThroughWater\"},",
+    "{\"path\":\"environment.wind.speedTrue\"},",
+    "{\"path\":\"environment.wind.directionTrue\"}",
     "]}\r\n"
 );
 
@@ -2700,10 +2704,14 @@ fn apply_signalk_value(values_entry: &Value, source: &str) {
                 set_cog(cog);
             }
         }
-        // nothing here uses the depth: it goes on to the GUI's data bar
-        "environment.depth.belowSurface" | "environment.depth.belowTransducer" => {
-            if let Some(depth) = value.as_f64() {
-                broadcast_nav_update(path, depth, source);
+        // nothing here uses these: they go on to the GUI's data bar
+        "environment.depth.belowSurface"
+        | "environment.depth.belowTransducer"
+        | "navigation.speedThroughWater"
+        | "environment.wind.speedTrue"
+        | "environment.wind.directionTrue" => {
+            if let Some(number) = value.as_f64() {
+                broadcast_nav_update(path, number, source);
             }
         }
         _ if course::is_course_path(path) => {
@@ -4703,26 +4711,32 @@ mod tests {
         );
     }
 
-    /// The depth is not kept: the GUI hears what the server said, and no
-    /// depth at all when the server has none.
+    /// What only the data bar shows is not kept: the GUI hears what the server
+    /// said, and nothing at all when the server has none.
     #[test]
-    fn the_depth_is_passed_on_to_the_gui() {
+    fn what_the_data_bar_shows_is_passed_on_to_the_gui() {
         let _globals = nav_globals();
-        assert!(SUBSCRIBE_COURSE.contains("environment.depth.belowSurface"));
         let (tx, _) = tokio::sync::broadcast::channel(16);
         let mut rx = NAV_BROADCAST_TX.get_or_init(|| tx).subscribe();
         while rx.try_recv().is_ok() {}
 
-        let say = |value: Value| {
-            let entry =
-                serde_json::json!({"path": "environment.depth.belowSurface", "value": value});
-            apply_signalk_value(&entry, "test");
-        };
-        say(serde_json::json!(6.0));
-        let told = serde_json::to_string(&rx.try_recv().expect("the depth")).unwrap();
-        assert!(told.contains("environment.depth.belowSurface") && told.contains("6.0"));
+        for path in [
+            "environment.depth.belowSurface",
+            "navigation.speedThroughWater",
+            "environment.wind.speedTrue",
+            "environment.wind.directionTrue",
+        ] {
+            assert!(SUBSCRIBE_COURSE.contains(path));
+            let say = |value: Value| {
+                let entry = serde_json::json!({"path": path, "value": value});
+                apply_signalk_value(&entry, "test");
+            };
+            say(serde_json::json!(6.0));
+            let told = serde_json::to_string(&rx.try_recv().expect(path)).unwrap();
+            assert!(told.contains(path) && told.contains("6.0"));
 
-        say(Value::Null);
-        assert!(rx.try_recv().is_err());
+            say(Value::Null);
+            assert!(rx.try_recv().is_err());
+        }
     }
 }

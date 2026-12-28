@@ -36,6 +36,9 @@ const HALO_RANGE_RPM: [(u32, f64); 9] = [
     (44_500, 22.6),
     (u32::MAX, 20.9),
 ];
+/// Two ranges at a different scan speed: this much of the faster one, never
+/// less than the slower one
+const HALO_TWO_SCAN_SPEEDS: f64 = 0.9;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum AntennaKind {
@@ -93,19 +96,7 @@ impl Antenna {
             return GENERIC_RPM;
         }
         if self.kind == AntennaKind::Halo {
-            // Two ranges at two speeds turned at about the faster one
-            return self
-                .ranges
-                .iter()
-                .flatten()
-                .map(|t| {
-                    let most = HALO_RANGE_RPM
-                        .iter()
-                        .find(|(up_to, _)| t.range <= *up_to)
-                        .map_or(HALO_RPM[0], |(_, rpm)| *rpm);
-                    HALO_RPM[t.scan_speed.min(HALO_RPM.len() - 1)].min(most)
-                })
-                .fold(0.0, f64::max);
+            return self.halo_rpm();
         }
         let mut transmitting = self.ranges.iter().flatten();
         match (transmitting.next(), transmitting.next()) {
@@ -118,6 +109,28 @@ impl Antenna {
             }
             (Some(_), Some(_)) => GEN4_DUAL_RPM,
             (Some(a), None) => GEN4_SINGLE_RPM[a.scan_speed.min(GEN4_SINGLE_RPM.len() - 1)],
+        }
+    }
+
+    /// Two ranges never turn it faster than the longer one allows, whichever of
+    /// the two that is. A slower scan speed on one of them takes off about a tenth.
+    fn halo_rpm(&self) -> f64 {
+        let asked = || self.ranges.iter().flatten();
+        let most = asked()
+            .map(|t| {
+                HALO_RANGE_RPM
+                    .iter()
+                    .find(|(up_to, _)| t.range <= *up_to)
+                    .map_or(HALO_RPM[0], |(_, rpm)| *rpm)
+            })
+            .fold(f64::INFINITY, f64::min);
+        let speeds = || asked().map(|t| HALO_RPM[t.scan_speed.min(HALO_RPM.len() - 1)].min(most));
+        let fast = speeds().fold(0.0, f64::max);
+        let slow = speeds().fold(fast, f64::min);
+        if fast - slow < 1.0 {
+            fast
+        } else {
+            slow.max(fast * HALO_TWO_SCAN_SPEEDS)
         }
     }
 
@@ -225,19 +238,32 @@ mod tests {
         assert_eq!(rpm(None, None), 0.0);
     }
 
+    /// Both ranges transmitting, as measured on a HALO20+
     #[test]
-    fn a_halo_turns_at_the_faster_of_its_ranges() {
+    fn a_halo_turns_as_the_longer_of_its_ranges_needs() {
         let now = Instant::now();
         let mut antenna = Antenna::new(AntennaKind::Halo, now);
-        antenna.set(0, turning(926, 3), now);
-        antenna.set(1, turning(926, 0), now);
-        assert_eq!(antenna.rpm(), 47.5);
-
-        antenna.set(0, turning(5556, 3), now);
+        for (a, b, measured) in [
+            ((50, 3), (1_852, 3), 47.3),
+            ((50, 3), (7_408, 3), 33.0),
+            ((926, 3), (3_704, 3), 39.4),
+            ((3_704, 3), (926, 3), 37.3),
+            ((5_556, 3), (7_408, 3), 32.7),
+            ((7_408, 3), (926, 3), 33.4),
+            ((3_704, 3), (1_852, 0), 34.9),
+            ((3_704, 3), (1_852, 1), 35.4),
+            ((5_556, 3), (29_632, 1), 23.0),
+        ] {
+            antenna.set(0, turning(a.0, a.1), now);
+            antenna.set(1, turning(b.0, b.1), now);
+            let ours = antenna.rpm();
+            assert!((ours - measured).abs() < 2.0, "{a:?} and {b:?}: {ours}");
+        }
+        antenna.set(0, None, now);
         antenna.set(1, turning(66_672, 3), now);
-        assert_eq!(antenna.rpm(), 39.2);
-        antenna.set(0, turning(66_672, 3), now);
         assert_eq!(antenna.rpm(), 20.9);
+        antenna.set(1, None, now);
+        assert_eq!(antenna.rpm(), 0.0);
     }
 
     /// The speeds measured on a HALO20+, and a scan speed never turns it

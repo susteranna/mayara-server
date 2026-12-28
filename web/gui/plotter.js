@@ -286,6 +286,35 @@ function distance(metres, range, metric) {
   return `${top}/${under}`;
 }
 
+/* The sectors that are not transmitted, as a Zeus3 shows them for as long as they are on: both edges from the boat outward, and
+   three arcs between them that keep their place on the screen at every range */
+const SECTOR_ARCS = [0.153, 0.506, 1.009];
+
+function drawSectors(c, pane, x, y, half, colour) {
+  const bow = turned(pane) * 2 * Math.PI;
+  const far = Math.hypot(c.canvas.width, c.canvas.height);
+  c.save();
+  c.strokeStyle = colour;
+  c.lineWidth = 1;
+  c.setLineDash([]);
+  for (const id of SECTORS) {
+    const sector = pane.controls[id];
+    if (!sector?.enabled) continue;
+    const [from, to] = [sector.value + bow, sector.endValue + bow];
+    c.beginPath();
+    for (const angle of [from, to]) {
+      c.moveTo(x, y);
+      c.lineTo(x + far * Math.sin(angle), y - far * Math.cos(angle));
+    }
+    for (const arc of SECTOR_ARCS) {
+      c.moveTo(x + arc * half * Math.sin(from), y - arc * half * Math.cos(from));
+      c.arc(x, y, arc * half, from - Math.PI / 2, to - Math.PI / 2);
+    }
+    c.stroke();
+  }
+  c.restore();
+}
+
 function scale(pane, width, height, x, y, pixels, range) {
   const c = pane.overlay.getContext("2d");
   c.clearRect(0, 0, width, height);
@@ -301,6 +330,7 @@ function scale(pane, width, height, x, y, pixels, range) {
   plotterLayer.geometry(pane, x, y, pixels / range, turned(pane) * 360 - (pane.heading || 0));
   // on the chart: no rings or scale of the radar, only the heading line and the vessels
   if (view.chart) {
+    if (view.overlay) drawSectors(c, pane, x, y, pixels, "rgba(140, 150, 155, 0.7)");
     if (plotterLayer.layer.on) plotterLayer.draw(c, pane, x, y, pixels / range);
     if (pane.heading === null) {
       c.fillStyle = "#000";
@@ -387,21 +417,9 @@ function scale(pane, width, height, x, y, pixels, range) {
   // the plotter layer draws the vessels itself, from the Signal K stream; without it only the training scenario's
   if (plotterLayer.layer.on) plotterLayer.draw(c, pane, x, y, pixels / range);
   else drawAis(c, pane, x, y, pixels / range);
-  // the sectors that are not transmitted, while their menu is open
-  if (!$("menu").hidden && path[path.length - 1]?.startsWith("sector")) {
-    c.strokeStyle = "#e6e";
-    for (const id of SECTORS) {
-      const sector = pane.controls[id];
-      if (!sector?.enabled) continue;
-      for (const angle of [sector.value, sector.endValue]) {
-        c.beginPath();
-        c.moveTo(x, y);
-        const shown = angle + (bow * Math.PI) / 180;
-        c.lineTo(x + height * Math.sin(shown), y - height * Math.cos(shown));
-        c.stroke();
-      }
-    }
-  }
+  drawSectors(c, pane, x, y, pixels / RANGE_SHARE, "#d485cf");
+  // up to 1/8 nm; at longer ranges a Zeus3 leaves them out
+  if (plotterLayer.layer.on && range <= NM / 8 + 1) plotterLayer.drawOwnShip(c, x, y, pixels / range, (bow * Math.PI) / 180);
   if (!view.headingLine) return;
   c.strokeStyle = ink;
   c.lineWidth = 1;
@@ -2359,6 +2377,7 @@ async function start() {
     setting: valueDialog,
     held: () => held,
     transmitting: (pane) => value(pane, "power") === 2,
+    onChart: () => view.chart,
     ink: () => (light() ? "#000" : "#fff"),
     danger: () => (view.chart ? PALETTES[0] : PALETTES[view.palette]).danger,
     range: () => (panes[active] ? value(panes[active], "range") : 0) || NM,
