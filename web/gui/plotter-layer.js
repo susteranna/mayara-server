@@ -714,6 +714,26 @@ function vesselBox({ boat, range, bearing, cpa, tcpa, danger, past }) {
   );
 }
 
+/* Two pictures have no data window: the most dangerous vessel stands in a see-through box on the left one, and only while there
+   is one, as on a Zeus3 */
+function nearestHtml() {
+  const most = listed()[0];
+  if (!most?.danger) return "";
+  const { boat, range, bearing, cpa, tcpa, past } = most;
+  const row = (label, [figure, unitName]) => `<p><i>${label}</i><b>${figure}</b><i>${unitName}</i></p>`;
+  const far = (metres) => (metres === null ? ["-", "NM"] : length(metres));
+  const { sog, cog } = shownMotion(boat);
+  return (
+    `<h5>${escape(boat.name || boat.id)}</h5><h5>danger</h5>` +
+    row("SOG", [sog === null ? "-" : knots(sog), "kn"]) +
+    row("COG", [cog === null ? "-" : courseText(cog), unit()]) +
+    row("CPA", far(cpa)) +
+    row("TCPA", [past ? "PAST" : tcpa === null ? "-" : clock(tcpa), ""]) +
+    row("RNG", far(range)) +
+    row("BRG", [bearingText(bearing), unit()])
+  );
+}
+
 function windowHtml(facts) {
   // two to a line, as a Zeus3: IR and Th, TE and SEA
   const row = (label, text, id) =>
@@ -897,16 +917,19 @@ function render(force) {
   if (!layer.on) return;
   const pane = context.pane();
   if (!pane) return;
-  const html = `${windowHtml(context.facts(pane))}\u0000${barHtml()}\u0000${cursorHtml()}`;
+  const html = `${windowHtml(context.facts(pane))}\u0000${barHtml()}\u0000${cursorHtml()}\u0000${context.panes().length > 1 ? nearestHtml() : ""}`;
   if (html === drawn && !force) return;
   // never replace what is under a held mouse button or finger: a tap would be lost
   if (context.held() && !force) return;
   drawn = html;
-  const [window_, bar, cursor] = html.split("\u0000");
+  const [window_, bar, cursor, nearest] = html.split("\u0000");
   context.window.innerHTML = window_;
   context.bar.innerHTML = bar;
   fitValues(context.bar);
-  for (const it of context.panes()) {
+  for (const [i, it] of context.panes().entries()) {
+    const danger = it.element.querySelector(".nearest");
+    danger.innerHTML = i === 0 ? nearest : "";
+    danger.hidden = !danger.innerHTML;
     const box = it.element.querySelector(".cursor");
     if (!box) continue;
     box.innerHTML = it === pane ? cursor : "";

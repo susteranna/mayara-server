@@ -317,3 +317,65 @@ body.light #layer-window .ais.selected { outline-color: #000; }
 .ais-details .foot { display: flex; align-items: center; background: #1a2127; }
 .ais-details .foot button { min-width: 180px; height: 56px; margin-right: 16px; }
 .ais-details .foot button:disabled { color: #777; }
+
+/* Two pictures: the most dangerous vessel in a see-through box at the lower right of the left one */
+.nearest { position: absolute; right: 0; bottom: 0; width: 176px; padding: 4px 8px; background: rgba(0, 0, 0, 0.6); pointer-events: none;
+  transform: scale(var(--k, 1)); transform-origin: bottom right; }
+.nearest[hidden] { display: none; }
+.nearest h5 { font-size: 22px; font-weight: 400; line-height: 1.35; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.nearest p { display: flex; align-items: baseline; line-height: 1.3; white-space: nowrap; }
+.nearest i { flex: none; width: 38px; font-size: 13px; font-style: normal; color: #aaa; }
+.nearest i:last-child { width: 30px; text-align: right; }
+.nearest i:empty { width: 0; }
+.nearest b { flex: 1; font-size: 23px; font-weight: 400; text-align: center; }
+body.light .nearest { background: rgba(255, 255, 255, 0.7); }
+body.light .nearest i { color: #555; }
+/* The column at the right of Home, as on a Zeus3: the pages, + and Edit. It lies over the data bar and moves nothing */
+#pages { position: absolute; right: 0; top: 0; bottom: 0; z-index: 4; width: max(var(--bar, 227px), 227px); padding: 44px 0 0; display: flex; flex-direction: column; background: #101418; overflow-y: auto;
+  color-scheme: dark; scrollbar-width: thin; box-shadow: 0 0 18px rgba(0, 0, 0, 0.8); }
+#pages[hidden] { display: none; }
+#pages .saved { position: relative; flex: none; margin: 0 28px 20px; }
+#pages button { display: block; }
+#pages .page { width: 100%; height: 100px; padding: 0 8px; border-radius: 4px; background: #04120e; border: 2px solid #26333a; }
+#pages .page svg { display: block; width: 100%; height: 100%; }
+/* the page on show: a thick edge, not a colour alone */
+#pages .page.now { border: 5px solid #f08c00; padding: 0 5px; }
+/* the marks of Edit reach over the corners; each a sign in a disc, told apart by the sign */
+#pages .mark { position: absolute; top: -10px; width: 48px; height: 48px; padding: 9px; border-radius: 50%; border: 2px solid #fff; color: #fff; }
+#pages .mark svg { display: block; width: 100%; height: 100%; }
+#pages .spanner { left: -24px; background: #3b7d1e; }
+#pages .cross { right: -24px; background: #c4170c; }
+#pages .add { flex: none; height: 84px; margin: 0 28px 20px; border-radius: 4px; background: #26323a; }
+#pages .add svg { display: block; width: 44px; height: 44px; margin: 0 auto; }
+#pages .edit { flex: none; margin-top: auto; height: 110px; background: #1a2127; font-size: 22px; }
+#pages .edit svg { display: block; width: 44px; height: 44px; margin: 0 auto 4px; }
+/* Edit is on: pressed in, with an edge around it */
+#pages .edit.on { background: #5c6b00; box-shadow: inset 0 0 0 5px #fff; font-weight: 700; }
+/* The page editor, over the whole window */
+.editor { z-index: 6; background: #000; }
+.editor .page { width: 100%; height: 100%; display: flex; flex-direction: column; }
+.editor .head { flex: none; height: 64px; }
+.editor .head h2 { font-size: 28px; }
+.editor .head button { width: 84px; height: 64px; font-size: 48px; line-height: 1; }
+.editor .work { position: relative; flex: 1; min-height: 0; display: flex; overflow: hidden; }
+.editor .tiles { flex: none; width: 30%; padding: 20px; background: #14191d; }
+.editor .tile { position: relative; width: 170px; height: 100px; background: #04120e; border: 4px solid #4a5f6b; cursor: grab; touch-action: none; }
+.editor .tile[hidden] { display: none; }
+.editor .tile svg { width: 100%; height: 100%; pointer-events: none; }
+.editor .tile span { position: absolute; left: 0; right: 0; bottom: 4px; text-align: center; font-size: 24px; text-shadow: 0 0 4px #000, 0 0 4px #000; pointer-events: none; }
+.editor .tile.ghost { position: absolute; left: 0; top: 0; z-index: 1; opacity: 0.8; border-style: dashed; cursor: grabbing; pointer-events: none; }
+.editor .side { flex: 1; min-width: 0; display: flex; flex-direction: column; padding: 20px; }
+.editor .top { flex: none; display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 20px; }
+.editor .top p { padding: 0; margin-right: 30px; font-size: 28px; }
+.editor .layout { flex: none; display: flex; width: 170px; height: 92px; padding: 6px; border: 1px solid #555; }
+.editor .layout i { flex: 1; border: 4px solid #f08c00; }
+.editor .layout i + i { margin-left: -4px; }
+.editor .drop { flex: 1; min-height: 0; display: flex; padding: 14px; border: 1px solid #777; }
+.editor .drop.over { outline: 3px dashed #fff; }
+.editor .drop > p { margin: auto; padding: 0; font-size: 28px; color: #bbb; }
+.editor .panel { flex: 1; min-width: 0; display: flex; border: 8px solid transparent; }
+.editor .panel.selected { border-color: #9cc400; }
+.editor .panel svg { width: 80%; height: 80%; margin: auto; }
+.editor .keys { flex: none; margin: 0; background: #3d4850; padding-left: 40%; }
+.editor .keys button { height: 80px; font-size: 26px; background: none; border-right: 0; border-left: 2px solid #7c878f; }
+.editor .keys button:disabled { color: #8a949b; }
