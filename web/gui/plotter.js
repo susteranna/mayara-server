@@ -1965,7 +1965,7 @@ const PAGES = {
     PALETTES.map((palette, i) =>
       swatch(item(palette.name, "", () => {
         view.palette = i;
-        for (const it of all) it.picture?.paint(echoColours(it));
+        for (const it of panes) it.picture?.paint(echoColours(it));
         paper();
       }, { className: view.palette === i ? "chosen" : "", title: palette.about }), palette),
     ),
