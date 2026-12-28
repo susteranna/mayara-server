@@ -379,11 +379,13 @@ const SYMBOLS = [
   [0, 19.5, 11.2, 13.9],
 ];
 const SYMBOL_HEIGHT = 692;
+/* Symbols keep their size in a picture half as high */
+const pageHeight = (c) => c.canvas.height * (document.body.classList.contains("above") ? 2 : 1);
 const ON_CHART = 1.26; // times as large on its chart
 
 function symbol(c, boat) {
   const length = boat.details?.["design.length"]?.overall ?? 0;
-  const size = (c.canvas.height / SYMBOL_HEIGHT) * (context.onChart() ? ON_CHART : 1);
+  const size = (pageHeight(c) / SYMBOL_HEIGHT) * (context.onChart() ? ON_CHART : 1);
   return SYMBOLS.find(([from]) => length >= from).slice(1).map((pixels) => pixels * size);
 }
 
@@ -510,7 +512,7 @@ function drawVessels(c, pane, x, y, perMetre) {
   const stale = Date.now();
   const [plain, alarm] = [context.ink(), context.danger()];
   c.save();
-  const line = Math.max(1, (c.canvas.height / SYMBOL_HEIGHT) * 1.7);
+  const line = Math.max(1, (pageHeight(c) / SYMBOL_HEIGHT) * 1.7);
   c.lineWidth = line;
   c.font = "14px sans-serif";
   c.textAlign = "left";
@@ -714,8 +716,8 @@ function vesselBox({ boat, range, bearing, cpa, tcpa, danger, past }) {
   );
 }
 
-/* Two pictures have no data window: the most dangerous vessel stands in a see-through box on the left one, and only while there
-   is one, as on a Zeus3 */
+/* Two pictures have no data window: the most dangerous vessel stands in a see-through box on each whose radar transmits, and only
+   while there is one, as on a Zeus3 */
 function nearestHtml() {
   const most = listed()[0];
   if (!most?.danger) return "";
@@ -926,9 +928,9 @@ function render(force) {
   context.window.innerHTML = window_;
   context.bar.innerHTML = bar;
   fitValues(context.bar);
-  for (const [i, it] of context.panes().entries()) {
+  for (const it of context.panes()) {
     const danger = it.element.querySelector(".nearest");
-    danger.innerHTML = i === 0 ? nearest : "";
+    danger.innerHTML = context.transmits(it) ? nearest : "";
     danger.hidden = !danger.innerHTML;
     const box = it.element.querySelector(".cursor");
     if (!box) continue;

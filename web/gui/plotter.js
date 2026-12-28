@@ -356,6 +356,8 @@ function scale(pane, width, height, x, y, pixels, range) {
   }
   // Symbology off leaves the echoes only
   if (!view.symbology) return;
+  // one picture above the other: no figures at the rings and only four bearings, as on a Zeus3
+  const above = document.body.classList.contains("above");
   // a Zeus3 divides 3/4, 1.5, 3 and 6 nm in three, and the short ranges in two
   const rings = range <= NM / 4 + 1 ? 2 : [0.75, 1.5, 3, 6].some((nm) => Math.abs(range / NM - nm) < 0.02) ? 3 : 4;
   const beyond = Math.floor((Math.hypot(width, height) / pixels) * rings);
@@ -368,7 +370,7 @@ function scale(pane, width, height, x, y, pixels, range) {
     }
     // just inside its ring, as on a Zeus3
     const at = [x + (r - 14) * Math.sin(2.3), y - (r - 14) * Math.cos(2.3)];
-    if (view.markers && at[0] < width - 20 && at[1] < height - 20) c.fillText(distance((range * i) / rings, range, rangeText(pane, range).endsWith(" m")), at[0], at[1]);
+    if (view.markers && !above && at[0] < width - 20 && at[1] < height - 20) c.fillText(distance((range * i) / rings, range, rangeText(pane, range).endsWith(" m")), at[0], at[1]);
   }
   // the bearing scale: a band round the circle of the range in the middle of the pane. It stays there when the boat is moved
   // down to look ahead, as on a Zeus3; in a narrow pane its sides are cut straight
@@ -376,17 +378,24 @@ function scale(pane, width, height, x, y, pixels, range) {
   const side = width / 2 - 46;
   const radius = pixels;
   const middle = height / 2 + 6;
-  const BAND = radius * 0.05;
+  const BAND = radius * (above ? 0.125 : 0.05);
   if (view.compass) {
-    c.lineWidth = BAND;
-    c.strokeStyle = veil(0.05);
+    const edge = (r, half) => {
+      // where the circle meets the straight sides, from the horizontal
+      const a = half < r ? Math.acos(half / r) : 0;
+      c.moveTo(x - r * Math.cos(a), middle - r * Math.sin(a));
+      c.arc(x, middle, r, Math.PI + a, 2 * Math.PI - a);
+      c.arc(x, middle, r, a, Math.PI - a);
+      c.closePath();
+    };
+    c.fillStyle = veil(0.05);
     c.beginPath();
-    c.arc(x, middle, radius + BAND / 2, 0, 2 * Math.PI);
-    c.stroke();
-    c.lineWidth = 1;
+    edge(radius + BAND, side + BAND);
+    edge(radius, side);
+    c.fill("evenodd");
     c.strokeStyle = veil(0.47);
     c.beginPath();
-    c.arc(x, middle, radius, 0, 2 * Math.PI);
+    edge(radius, side);
     c.stroke();
   }
   // from the boat to the scale, wherever the boat is in the pane
@@ -404,7 +413,7 @@ function scale(pane, width, height, x, y, pixels, range) {
   const north = bow - (pane.heading || 0);
   // the scale reads true or magnetic bearings, as the Bearings setting says, or bearings from the bow
   const zero = view.relativeBearings || pane.heading === null ? bow : north + plotterLayer.scaleOffset();
-  for (let degrees = 0; view.compass && degrees < 360; degrees += 15) {
+  for (let degrees = 0; view.compass && degrees < 360; degrees += above ? 90 : 15) {
     const a = ((degrees + zero) * Math.PI) / 180;
     const [sin, cos] = [Math.sin(a), Math.cos(a)];
     const r = toScale(a);
@@ -712,7 +721,9 @@ function frame() {
     // looking ahead the boat stands low in the bearing scale, which itself stays where it is
     const y = view.chart ? h / 2 : h / 2 + 6 + (view.lookAhead ? Math.min((h / 2) * RANGE_SHARE, (w / 2) * 1.2) * 0.78 : 0);
     // on the chart the range reaches from the boat to the side edge, as a Zeus3 picks it
-    const pixels = view.chart ? w / 2 : Math.min((h / 2) * RANGE_SHARE, (w / 2) * 1.2);
+    // the room outside the scale stays as wide in a picture half as high
+    const share = document.body.classList.contains("above") ? 2 * RANGE_SHARE - 1 : RANGE_SHARE;
+    const pixels = view.chart ? w / 2 : Math.min((h / 2) * share, (w / 2) * 1.2);
     if (view.chart) plotterLayer.follow();
     const boat = view.chart ? plotterLayer.ownPosition() : null;
     const sectors = JSON.stringify(SECTORS.map((id) => it.controls[id]));
@@ -805,7 +816,9 @@ function size() {
   const room = $("panes");
   const dual = panes.length > 1;
   document.body.classList.toggle("dual", dual);
-  const count = dual ? panes.length : 1;
+  // one above the other: each as wide as the page and half as high
+  const above = dual && document.body.classList.contains("above");
+  const count = dual && !above ? panes.length : 1;
   const layer = plotterLayer.layer.on;
   const stretch = Math.max(1, room.parentElement.clientWidth / (room.clientHeight * PAGE_RATIO) || 1);
   const bar = Math.round(BAR_WIDTH * stretch);
@@ -813,16 +826,16 @@ function size() {
   // the data window lies three pixels over the picture's edge
   const beside = layer ? bar + (dual || !plotterLayer.layer.dataBar ? 0 : boxes - 3) : 0;
   const across = Math.floor((room.parentElement.clientWidth - beside) / count);
-  const height = dual ? room.clientHeight : Math.floor(Math.min(room.clientHeight, across));
+  const height = dual ? Math.floor(room.clientHeight / (above ? panes.length : 1)) : Math.floor(Math.min(room.clientHeight, across));
   const width = layer || dual ? across : height;
-  document.body.style.setProperty("--side", `${height}px`);
+  document.body.style.setProperty("--side", `${above ? room.clientHeight : height}px`);
   document.body.style.setProperty("--boxes", `${boxes}px`);
   document.body.style.setProperty("--bar", `${bar}px`);
   for (const it of panes) {
     it.element.style.width = `${width}px`;
     it.element.style.height = `${height}px`;
     // the corner texts shrink with a small picture
-    it.element.style.setProperty("--k", Math.max(0.5, Math.min(1, Math.min(width, height) / 750)));
+    it.element.style.setProperty("--k", above ? 1 : Math.max(0.5, Math.min(1, Math.min(width, height) / 750)));
     // and the dials in a square one, where the bearing scale leaves less room beside it
     it.element.style.setProperty("--dial", width < height * 1.1 ? 0.78 : 1);
   }
@@ -1667,7 +1680,7 @@ function gearItem() {
 const PAGES = {
   home: () => [
     // the Chart page is left out of the window for now
-    item("Radar", "", () => openPage(false), { className: view.chart ? "" : "chosen" }),
+    item("Radar", "", fullPage, { className: view.chart || panes.length > 1 ? "" : "chosen" }),
     gearItem(),
   ],
   overlay: () =>
@@ -2105,12 +2118,14 @@ function menu() {
 
 /* ---------- the pages, as in the column of a Zeus3's Home ---------- */
 
-/* Each page is one radar picture or two side by side, and keeps its own sources: `{ id, name, type }` for each picture. Kept in
-   this browser. A new browser has one page with one radar, as every plotter starts */
+/* A page says how many radar pictures it has and how two of them stand: a name of LAYOUTS. Which radar the first and which the
+   second picture shows is one choice for the whole plotter, as on a Zeus3: `{ id, name, type }` for each, the same on every
+   page. Kept in this browser. A new browser has one page with one radar, as every plotter starts */
 const SAVED = "plotter.pages";
 const LAST_RADAR = "plotter.radar"; // before there were pages
 const MOST_PICTURES = 2;
-let saved = { current: 0, list: [] };
+const LAYOUTS = { one: 1, beside: 2, above: 2 };
+let saved = { current: 0, list: [], sources: [] };
 // a check that opens its own page by the address leaves the kept ones alone
 let keeping = true;
 
@@ -2124,11 +2139,10 @@ function kept(key) {
 
 function loadPages() {
   try {
-    const { current, list } = JSON.parse(kept(SAVED));
-    const good = list
-      .filter((page) => Array.isArray(page) && page.length && page.length <= MOST_PICTURES)
-      .map((page) => page.map(({ id, name, type }) => ({ id: String(id), name: String(name), type: String(type) })));
-    saved = { current: good[current] ? current : 0, list: good };
+    const { current, list, sources } = JSON.parse(kept(SAVED));
+    const good = list.filter((page) => LAYOUTS[page]);
+    const radars = sources.slice(0, MOST_PICTURES).map(({ id, name, type }) => ({ id: String(id), name: String(name), type: String(type) }));
+    saved = { current: good[current] ? current : 0, list: good, sources: radars };
   } catch (error) {
     // nothing kept, or not readable: the first page is made at the start
   }
@@ -2160,19 +2174,17 @@ function radarOf(from) {
   return it;
 }
 
-/* What Save fills in: A on the left and B on the right, of the radar in use. One with a single range has another radar beside
-   it, or else itself */
-function fill(page) {
+/* The pictures of a page that never had a radar: A for the first and B for the second, of the same radar. One with a single range
+   has another radar beside it, or else itself */
+function fillSources(count) {
   const there = own().filter((it) => !gone(it));
-  const now = panes[active];
-  const type = page.find(Boolean)?.type || (now && !gone(now) ? now.type : there[0]?.type);
-  const alike = there.filter((it) => it.type === type);
-  const out = [];
-  for (const each of page) {
-    const free = (it) => !out.some((other) => other.id === it.id) && !page.some((other) => other?.id === it.id);
-    out.push(each || source(alike.find(free) || there.find(free) || alike[0] || now || radar("", "", "")));
+  for (let i = 0; i < count; i++) {
+    if (saved.sources[i]?.id) continue;
+    const first = i ? radarOf(saved.sources[0]) : null;
+    const alike = first ? there.filter((it) => it.type === first.type) : there;
+    const it = alike.find((each) => each.id.endsWith("AB"[i])) || there.find((each) => each.id !== first?.id) || alike[0] || first;
+    saved.sources[i] = it ? source(it) : { id: "", name: "", type: "" };
   }
-  return out;
 }
 
 /* Open a page. It starts and stops no radar: one that is not on show goes on as it was */
@@ -2182,27 +2194,36 @@ function openSaved(index) {
   path = [];
   pauseWithMenu();
   saved.current = index;
+  showPage();
   keepPages();
-  showPage(saved.list[index].map(radarOf));
 }
 
-function showPage(radars) {
-  panes = slots.slice(0, radars.length);
+/* Home > Radar: one radar over the whole page, that of the first side, as on a Zeus3: the first page with one, or a new one */
+function fullPage() {
+  if (!saved.list.includes("one")) saved.list.push("one");
+  openSaved(saved.list.indexOf("one"));
+}
+
+function showPage() {
+  const count = LAYOUTS[saved.list[saved.current]];
+  fillSources(count);
+  panes = slots.slice(0, count);
   active = 0;
-  panes.forEach((it, i) => give(it, radars[i]));
+  panes.forEach((it, i) => give(it, radarOf(saved.sources[i])));
   place();
 }
 
-/* Another source for the picture in use; the other picture may show the same radar */
+/* Another source for the picture in use, on every page; the other picture may show the same radar */
 function choose(it) {
   give(panes[active], it.radar);
-  saved.list[saved.current][active] = source(it);
+  saved.sources[active] = source(it);
   keepPages();
   place();
 }
 
-/* The pictures of the page from the left */
+/* The pictures of the page from the left, or the first below and the second above it, as on a Zeus3 */
 function place() {
+  document.body.classList.toggle("above", saved.list[saved.current] === "above");
   for (const it of slots) {
     const on = panes.includes(it);
     it.element.style.display = on ? "" : "none";
@@ -2223,14 +2244,18 @@ const drawn = (size, body) =>
 const SCOPE = (x) =>
   `<g transform="translate(${x} 34)"><circle r="24" fill="#031a14" stroke="#2f8f74"/><circle r="13" stroke="#1d5e4c"/><path d="M0 0L17 17M0 -24V-20M24 0H20M-24 0H-20" stroke="#5fd0ae"/>` +
   '<path d="M-14 -9l5 -3M-17 4l3 6M5 -15l6 3M9 -4l5 1M-6 13l6 2" stroke="#5fd0ae" stroke-width="3"/></g>';
-const PICTURES = { 1: drawn("124 68", SCOPE(62)), 2: drawn("124 68", SCOPE(32) + SCOPE(92)) };
+const PICTURES = {
+  one: drawn("124 68", SCOPE(62)),
+  beside: drawn("124 68", SCOPE(32) + SCOPE(92)),
+  above: drawn("124 68", `<g transform="translate(31 0) scale(0.5)">${SCOPE(62)}</g><g transform="translate(31 34) scale(0.5)">${SCOPE(62)}</g>`),
+};
 const MARKS = {
   plus: drawn("24 24", '<path d="M12 4v16M4 12h16" stroke-width="3"/>'),
   pencil: drawn("24 24", '<path d="M4 20l1-5L16 4l4 4L9 19zM13.500 6.500l4 4"/>'),
   spanner: drawn("24 24", '<path d="M4.500 19.500L13 11M13 11a4.800 4.800 0 0 1 6.200-6.200l-3 3 .5 2 2 .5 3-3A4.800 4.800 0 0 1 15 13" stroke-width="2.500"/>'),
   cross: drawn("24 24", '<path d="M6 6l12 12M18 6L6 18" stroke-width="3.500"/>'),
 };
-const pageName = (count) => (count > 1 ? "Two radars side by side" : "One radar");
+const PAGE_NAMES = { one: "One radar", beside: "Two radars side by side", above: "Two radars, one above the other" };
 
 /* The column at the right of Home: the pages, + and Edit. Edit is a mode: each page then has a spanner and a cross */
 let editing = false;
@@ -2257,7 +2282,7 @@ function column() {
   };
   const rows = saved.list.map((page, i) => {
     const row = make("div", "", { className: "saved" });
-    row.append(key(i === saved.current ? "page now" : "page", pageName(page.length), PICTURES[page.length], () => !editing && openSaved(i)));
+    row.append(key(i === saved.current ? "page now" : "page", PAGE_NAMES[page], PICTURES[page], () => !editing && openSaved(i)));
     if (editing) {
       row.append(key("mark spanner", "Change this page", MARKS.spanner, () => editPage(i)));
       if (saved.list.length > 1) row.append(key("mark cross", "Remove this page", MARKS.cross, () => removePage(i)));
@@ -2274,18 +2299,20 @@ function removePage(index) {
   saved.list.splice(index, 1);
   if (index < saved.current) saved.current--;
   saved.current = Math.min(saved.current, saved.list.length - 1);
+  if (shown) showPage();
   keepPages();
-  if (shown) showPage(saved.list[saved.current].map(radarOf));
 }
 
-/* The page editor: radars are dragged from the left into the page, two at most, which then stand side by side. It is made once
+/* The page editor: radars are dragged from the left into the page, two at most, which then stand side by side or one above the
+   other. It is made once
    and changes only by what is done in it */
 function editPage(index) {
   $("menu").hidden = true;
   path = [];
-  // a source, or null for a picture that Save fills in
-  let page = (saved.list[index] || []).slice();
-  let selected = page.length - 1;
+  let count = LAYOUTS[saved.list[index]] || 0;
+  let above = saved.list[index] === "above";
+  let choosing = false;
+  let selected = 0;
   const window_ = make("div", "", { className: "window editor" });
   editor = window_;
   const close = () => {
@@ -2295,7 +2322,7 @@ function editPage(index) {
   const head = make("div", "", { className: "head" });
   head.append(make("h2", "Page editor"), make("button", "\u00d7", { type: "button", title: "Close", onclick: close }));
   const tiles = make("div", "", { className: "tiles" });
-  const tile = make("div", "", { className: "tile", innerHTML: `${PICTURES[1]}<span>Radar</span>` });
+  const tile = make("div", "", { className: "tile", innerHTML: `${PICTURES.one}<span>Radar</span>` });
   tiles.append(tile);
   const layout = make("div", "", { className: "layout" });
   const drop = make("div", "", { className: "drop" });
@@ -2310,7 +2337,7 @@ function editPage(index) {
     type: "button",
     onclick: () => {
       close();
-      saved.list[index] = fill(page);
+      saved.list[index] = layoutNow();
       openSaved(index);
       refresh();
     },
@@ -2318,18 +2345,57 @@ function editPage(index) {
   const clear = make("button", "Clear", {
     type: "button",
     onclick: () => {
-      page = [];
+      count = 0;
+      above = choosing = false;
       draw();
     },
   });
   keys.append(clear, save, make("button", "Discard", { type: "button", onclick: close }));
+  const layoutNow = () => (count < 2 ? "one" : above ? "above" : "beside");
   const draw = () => {
-    tile.hidden = page.length >= MOST_PICTURES;
-    save.disabled = !page.length;
-    layout.replaceChildren(...(page.length ? page : [null]).map(() => make("i", "")));
-    drop.replaceChildren(
-      ...(page.length ? page.map((_, i) => make("div", "", { className: i === selected ? "panel selected" : "panel", innerHTML: PICTURES[1], onclick: () => { selected = i; draw(); } })) : [make("p", "No panels added")]),
-    );
+    tile.hidden = count >= MOST_PICTURES;
+    save.disabled = !count;
+    // the choice opens under the layout in use and offers what the number of pictures allows
+    const now = layoutNow();
+    const frame = (name) => {
+      const button = make("button", "", { type: "button", className: name, title: PAGE_NAMES[name] });
+      button.setAttribute("aria-label", PAGE_NAMES[name]);
+      button.append(...Array.from({ length: LAYOUTS[name] }, () => make("i", "")));
+      return button;
+    };
+    const key = frame(now);
+    key.append(make("span", choosing ? "\u25b4" : "\u25be"));
+    key.setAttribute("aria-expanded", choosing);
+    key.onclick = () => {
+      choosing = !choosing;
+      draw();
+    };
+    layout.replaceChildren(key);
+    if (choosing) {
+      const list = make("div", "", { className: "list" });
+      for (const name of Object.keys(LAYOUTS).filter((each) => LAYOUTS[each] === LAYOUTS[now])) {
+        const option = frame(name);
+        option.classList.toggle("on", name === now);
+        option.onclick = () => {
+          above = name === "above";
+          choosing = false;
+          draw();
+        };
+        list.append(option);
+      }
+      layout.append(list);
+    }
+    drop.classList.toggle("above", now === "above");
+    const panel = (i) =>
+      make("div", "", {
+        className: i === selected ? "panel selected" : "panel",
+        innerHTML: PICTURES.one,
+        onclick: () => {
+          selected = i;
+          draw();
+        },
+      });
+    drop.replaceChildren(...(count ? Array.from({ length: count }, (_, i) => panel(i)) : [make("p", "No panels added")]));
   };
   // dragged with the pointer's own events: a finger on an iPad gives no HTML drag
   let ghost = null;
@@ -2362,9 +2428,8 @@ function editPage(index) {
       ghost.remove();
       ghost = null;
       drop.classList.remove("over");
-      if (!over || page.length >= MOST_PICTURES) return;
-      page.push(null);
-      selected = page.length - 1;
+      if (!over || count >= MOST_PICTURES) return;
+      selected = count++;
       draw();
     });
   draw();
@@ -2377,8 +2442,8 @@ function editPage(index) {
 /* Put the radar of `it` on the screen without the kept pages: the ?radar= of the checks, with ?radars=2 its other range too */
 function showRadar(it, count) {
   keeping = false;
-  saved = { current: 0, list: [fill([source(it), null].slice(0, count))] };
-  showPage(saved.list[0].map(radarOf));
+  saved = { current: 0, list: [count > 1 ? "beside" : "one"], sources: [source(it)] };
+  showPage();
 }
 
 const BEARING_NAMES = { auto: "°T/°M", T: "°T", M: "°M", R: "°R" };
@@ -2644,6 +2709,7 @@ async function start() {
     bar: $("layer-bar"),
     pane: () => panes[active],
     panes: () => panes,
+    transmits: (it) => !gone(it) && value(it, "power") === 2,
     facts,
     setting: valueDialog,
     held: () => held,
@@ -2696,7 +2762,7 @@ async function start() {
   loadPages();
   if (!saved.list.length) {
     const first = own().find((it) => it.id === kept(LAST_RADAR)) || own()[0] || radar("", "", "");
-    saved = { current: 0, list: [[source(first)]] };
+    saved = { current: 0, list: ["one"], sources: [source(first)] };
   }
   openSaved(saved.current);
   if (picked) {
