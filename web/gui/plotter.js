@@ -1442,9 +1442,23 @@ function auto(it, id, text) {
   return tick(text, on, () => set(it, id, { auto: !on }));
 }
 
+/* On auto a Zeus3 holds the slider in the middle and takes no tap on it, whatever value the radar goes on reporting: that is the last one
+   by hand, which is back when auto goes off (seen on gain of a Halo20+ and a 4G, and on sea clutter of a 4G, 2026-12-28) */
+function heldSlider(it, id, text) {
+  const definition = it.definitions[id];
+  const [low, high] = [definition.minValue ?? 0, definition.maxValue ?? 100];
+  const nothing = () => {};
+  const box = upright(bar(NAMES[id] || definition.name, low, high, 1, (low + high) / 2, "", nothing, () => text), nothing);
+  box.classList.add("held");
+  return box;
+}
+
+const gainSlider = (it) => (it.controls.gain?.auto ? heldSlider(it, "gain", "AUTO") : slider(it, "gain"));
+
 /* One sea clutter slider, as on the plotter: while a HALO is on auto it sets how far below or above what it finds itself */
 function seaSlider(it) {
   const definition = it.definitions.sea;
+  if (it.type === "4G" && it.controls.sea?.auto) return heldSlider(it, "sea", `Auto ${seaModeNow(it)}`);
   if (!it.halo || !definition.hasAutoAdjustable || !it.controls.sea?.auto) return slider(it, "sea");
   const act = (v) => set(it, "sea", { auto: true, autoValue: v });
   return upright(bar(NAMES.sea || definition.name, definition.autoAdjustMinValue, definition.autoAdjustMaxValue, 1,
@@ -1852,7 +1866,7 @@ const PAGES = {
   setting(it, id) {
     return names(it, id) ? options(it, id) : [slider(it, id)];
   },
-  gain: (it) => [slider(it, "gain"), auto(it, "gain", "Auto gain")],
+  gain: (it) => [gainSlider(it), auto(it, "gain", "Auto gain")],
   seaMode: seaModes,
   sea(it, id, onPicture) {
     // the panel on the picture has no further pages

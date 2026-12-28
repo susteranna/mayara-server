@@ -114,6 +114,7 @@ body.above #panes { flex-direction: column-reverse; }
 #menu .slider.vertical input { writing-mode: vertical-lr; direction: rtl; width: 56px; height: 240px; margin: 8px 0; }
 #menu .slider.vertical button.nudge { width: 56px; height: 56px; min-height: 56px; border-radius: 28px; font-size: 30px;
   text-align: center; justify-content: center; padding: 0; margin: 0; flex: none; }
+.slider.held input { pointer-events: none; }
 /* Power Save: the clock in the top bar, the frozen grey picture, the timer beside the gain, and its settings window */
 /* The status icons of a Zeus3's top bar, left of the clock (plotter.js, statusIcons()) */
 #status { position: absolute; left: calc(max(10.2%, 130px) + 12px); top: 0; bottom: 0; display: flex; align-items: center; }
