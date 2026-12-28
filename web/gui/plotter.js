@@ -20,6 +20,8 @@ const COLOURS = [
   [60, 200, 90, 255], [190, 215, 0, 255], [240, 215, 0, 255], [250, 185, 0, 255], [250, 160, 0, 255], [245, 130, 0, 255],
   [240, 95, 0, 255], ...Array(3).fill([225, 22, 8, 255]),
 ];
+// with VelocityTrack off a Zeus3 shows level 14 in an orange of its own (measured 2026-12-28); with it on, 14 means going away
+const COLOURS_OFF = COLOURS.map((colour, i) => (i === 14 ? [252, 111, 29, 255] : colour));
 // two colours: one for the weak echoes and one for the rest, as in the palettes 3 and 4
 const ON_WHITE = COLOURS.slice();
 const twoTone = (weak, strong) => COLOURS.map((c, i) => (i === 0 ? c : i <= 5 ? weak : strong));
@@ -186,7 +188,10 @@ function sample({ back, colours }) {
     <path fill="${rgb(15)}" d="M42 4l6-3h13v14l-4 4H46l-4-5z"/></svg>`;
 }
 
-const echoColours = () => (view.chart ? OVERLAY_PALETTES[view.overlayPalette] || OVERLAY_PALETTES.Red : PALETTES[view.palette].colours);
+const echoColours = (it) => {
+  const colours = view.chart ? OVERLAY_PALETTES[view.overlayPalette] || OVERLAY_PALETTES.Red : PALETTES[view.palette].colours;
+  return colours === COLOURS && value(it, "doppler") === 0 ? COLOURS_OFF : colours;
+};
 
 function renderer(canvas) {
   const gl = canvas.getContext("webgl", { preserveDrawingBuffer: false });
@@ -218,7 +223,7 @@ function renderer(canvas) {
   gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
   let trails = 19;
   let marks = {};
-  texture(1, gl.RGBA, SHADES, 1, new Uint8Array(shades(echoColours(), trails).flat()));
+  texture(1, gl.RGBA, SHADES, 1, new Uint8Array(shades(COLOURS, trails).flat()));
   const empty = new Uint8Array(SAMPLES * SPOKES);
   texture(0, gl.LUMINANCE, SAMPLES, SPOKES, empty);
   gl.uniform1i(gl.getUniformLocation(program, "picture"), 0);
@@ -565,7 +570,7 @@ function openPage(onChart) {
   view.chart = onChart;
   path = [];
   $("menu").hidden = true;
-  for (const it of panes) it.picture?.paint(echoColours());
+  for (const it of panes) it.picture?.paint(echoColours(it));
 }
 
 function value(it, id) {
@@ -602,7 +607,7 @@ async function set(it, control, body) {
 function wake(it) {
   if (it.socket) return;
   it.picture = renderer(it.echoes);
-  it.picture?.paint(echoColours(), it.legend.historyStart, it.legend);
+  it.picture?.paint(echoColours(it), it.legend.historyStart, it.legend);
   it.spokeRange = 0;
   it.drawn = "";
   listen(it);
@@ -694,6 +699,10 @@ function frame() {
       it.echoes.style.opacity = view.chart ? 1 - (0.85 * view.transparency) / TRANSPARENCY : "";
       scale(it, w, h, x, y, pixels, shown);
       it.drawn = key;
+    }
+    if (it.doppler !== value(it, "doppler")) {
+      it.doppler = value(it, "doppler");
+      it.picture?.paint(echoColours(it));
     }
     const transmitting = value(it, "power") === 2;
     // in Power Save the last picture stays on the screen, grey, until the radar transmits again
@@ -1147,7 +1156,7 @@ function choosePlotter(name) {
   $("plotter-button").textContent = none ? "Plotter" : name;
   $("home-button").style.visibility = none ? "hidden" : "";
   if (none) view.chart = false;
-  for (const it of panes) it.picture?.paint(echoColours());
+  for (const it of panes) it.picture?.paint(echoColours(it));
   if (none && layerWas === null) {
     layerWas = plotterLayer.layer.on;
     plotterLayer.setOn(false, false);
@@ -1658,7 +1667,7 @@ const PAGES = {
     Object.keys(OVERLAY_PALETTES).map((name) =>
       item(name, "", () => {
         view.overlayPalette = name;
-        for (const it of panes) it.picture?.paint(echoColours());
+        for (const it of panes) it.picture?.paint(echoColours(it));
       }, { className: view.overlayPalette === name ? "chosen" : "" }),
     ),
   transparency: () => [
@@ -1865,7 +1874,7 @@ const PAGES = {
     PALETTES.map((palette, i) =>
       swatch(item(palette.name, "", () => {
         view.palette = i;
-        for (const it of all) it.picture?.paint(echoColours());
+        for (const it of all) it.picture?.paint(echoColours(it));
         paper();
       }, { className: view.palette === i ? "chosen" : "", title: palette.about }), palette),
     ),
