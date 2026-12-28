@@ -13,6 +13,8 @@ const SAMPLES = 1024;
 const NM = 1852;
 // the selected range reaches this far from the boat, as a share of half the pane's height (less in a narrow pane)
 const RANGE_SHARE = 0.875;
+/* The room outside the bearing scale stays as wide in a picture half as high, one above the other */
+const rangeShare = () => (document.body.classList.contains("above") ? 2 * RANGE_SHARE - 1 : RANGE_SHARE);
 // strength 0..15 to a colour, as a Zeus3 draws its palette 1: dark blue, blue, light blue, green, yellow, orange, and red for the
 // strongest only (read from its screen at every threshold, 2026-12-25)
 const COLOURS = [
@@ -433,7 +435,7 @@ function scale(pane, width, height, x, y, pixels, range) {
   // the plotter layer draws the vessels itself, from the Signal K stream; without it only the training scenario's
   if (plotterLayer.layer.on) plotterLayer.draw(c, pane, x, y, pixels / range);
   else drawAis(c, pane, x, y, pixels / range);
-  drawSectors(c, pane, x, y, pixels / RANGE_SHARE, "#d485cf");
+  drawSectors(c, pane, x, y, pixels / rangeShare(), "#d485cf");
   // up to 100 m; at longer ranges a Zeus3 leaves her out
   if (plotterLayer.layer.on && range < NM / 8 - 1) plotterLayer.drawOwnShip(c, x, y, pixels / range, (bow * Math.PI) / 180);
   if (!view.headingLine) return;
@@ -474,7 +476,8 @@ function dialBand(it, id) {
     const step = modes.indexOf(control.value);
     return step < 0 ? [0, 0] : [step / modes.length, (step + 1) / modes.length];
   }
-  if (control.auto) return id === "gain" ? [0, 1] : [0, 0];
+  // the sea of a 4G in Auto has the whole band, as its gain; that of a Halo has none
+  if (control.auto) return id === "gain" || it.type === "4G" ? [0, 1] : [0, 0];
   return [0, Math.min(1, (value(it, id) || 0) / 100)];
 }
 
@@ -718,12 +721,10 @@ function frame() {
     // what the screen's scale stands for: on the chart its own zoom
     const shown = (view.chart && it.chartRange) || range;
     const x = w / 2;
-    // looking ahead the boat stands low in the bearing scale, which itself stays where it is
-    const y = view.chart ? h / 2 : h / 2 + 6 + (view.lookAhead ? Math.min((h / 2) * RANGE_SHARE, (w / 2) * 1.2) * 0.78 : 0);
     // on the chart the range reaches from the boat to the side edge, as a Zeus3 picks it
-    // the room outside the scale stays as wide in a picture half as high
-    const share = document.body.classList.contains("above") ? 2 * RANGE_SHARE - 1 : RANGE_SHARE;
-    const pixels = view.chart ? w / 2 : Math.min((h / 2) * share, (w / 2) * 1.2);
+    const pixels = view.chart ? w / 2 : Math.min((h / 2) * rangeShare(), (w / 2) * 1.2);
+    // looking ahead the boat stands low in the bearing scale, which itself stays where it is
+    const y = view.chart ? h / 2 : h / 2 + 6 + (view.lookAhead ? pixels * 0.78 : 0);
     if (view.chart) plotterLayer.follow();
     const boat = view.chart ? plotterLayer.ownPosition() : null;
     const sectors = JSON.stringify(SECTORS.map((id) => it.controls[id]));
@@ -2545,7 +2546,7 @@ function thresholdKeys(it) {
 }
 
 /* A value of the data window opens its list, as on a Zeus3; the chosen one has a tick */
-const POPUPS = { interferenceRejection: "Interference rejection", targetExpansion: "Target expansion", seaState: "Sea state", threshold: "Threshold" };
+const POPUPS = { interferenceRejection: "Interference rejection", targetExpansion: "Target expansion", seaState: "Sea state", targetBoost: "Target boost", threshold: "Threshold" };
 
 function valueDialog(id) {
   if (id === "threshold") return thresholdSlider(panes[active]);
@@ -2693,12 +2694,15 @@ function facts(it) {
       threshold: free,
       targetExpansion: free && opens("targetExpansion"),
       seaState: free && opens("seaState"),
+      targetBoost: opens("targetBoost"),
     },
     ir: word("interferenceRejection"),
     th: `${threshold(it)}%`,
     trail: value(it, "targetTrails") ? (TRAILS[value(it, "targetTrails")] ?? now(it, "targetTrails")) : "",
     te: word("targetExpansion"),
-    sea: word("seaState"),
+    // the fourth is the sea state of a Halo and the target boost of a 4G, which also calls its zones guard zones
+    fourth: it.halo ? ["SEA", word("seaState"), "seaState"] : ["Boost", word("targetBoost"), "targetBoost"],
+    zoneName: it.halo ? "ZONE" : "GUARD ZONE",
     zones: ZONES.map(zone),
   };
 }

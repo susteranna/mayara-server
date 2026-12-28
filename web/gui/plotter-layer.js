@@ -662,8 +662,8 @@ function draw(c, pane, x, y, perMetre) {
 
 /* ---------- the data window and the data bar ---------- */
 
-function zoneBlock(zone, i) {
-  return `<div class="zone z${i}"><h4>ZONE ${i + 1}</h4><p>${escape(zone || "Off").replace("\n", "<br>")}</p></div>`;
+function zoneBlock(zone, i, name) {
+  return `<div class="zone z${i}"><h4>${name} ${i + 1}</h4><p>${escape(zone || "Off").replace("\n", "<br>")}</p></div>`;
 }
 
 function markerBlock(index) {
@@ -737,15 +737,15 @@ function nearestHtml() {
 }
 
 function windowHtml(facts) {
-  // two to a line, as a Zeus3: IR and Th, TE and SEA
+  // two to a line, as a Zeus3: IR and Th, TE and SEA (Boost on a 4G)
   const row = (label, text, id) =>
     `<p><span class="l">${label}</span><span class="v"${facts.open[id] ? ` data-setting="${id}"` : ""}>${escape(text)}</span></p>`;
   return (
     `<div class="radar">${row("IR", facts.ir, "interferenceRejection")}${row("Th", facts.th, "threshold")}` +
-    `${row("TE", facts.te, "targetExpansion")}${row("SEA", facts.sea, "seaState")}` +
+    `${row("TE", facts.te, "targetExpansion")}${row(...facts.fourth)}` +
     `${facts.trail ? `${row("Trail", facts.trail)}<p></p>` : ""}</div>` +
     `<h4 class="bar">MARKERS</h4><div class="markers">${markerBlock(0)}${markerBlock(1)}</div>` +
-    `<div class="zones">${facts.zones.map(zoneBlock).join("")}</div>` +
+    `<div class="zones">${facts.zones.map((zone, i) => zoneBlock(zone, i, facts.zoneName)).join("")}</div>` +
     vesselBoxes()
   );
 }
