@@ -22,7 +22,8 @@ async fn read() -> Response {
     }
 }
 
-/// `{"model": "BR24"}` picks, `{"hold": "HALO20+"}` keeps one there, `{"hold": null}` lets it go
+/// `{"model": "BR24"}` picks, with `"beside": "HALO20+"` another radar for a
+/// second picture; `{"hold": "HALO20+"}` keeps one there, `{"hold": null}` lets it go
 async fn write(headers: HeaderMap, body: Bytes) -> Response {
     if !own_page(&headers) {
         return StatusCode::FORBIDDEN.into_response();
@@ -31,7 +32,14 @@ async fn write(headers: HeaderMap, body: Bytes) -> Response {
         return StatusCode::BAD_REQUEST.into_response();
     };
     let done = match (asked.get("model"), asked.get("hold")) {
-        (Some(model), None) => model.as_str().is_some_and(pick::select),
+        (Some(model), None) => {
+            let beside = asked.get("beside").filter(|name| !name.is_null());
+            // a second one that is no name is a mistake, not one radar
+            beside.is_none_or(serde_json::Value::is_string)
+                && model
+                    .as_str()
+                    .is_some_and(|name| pick::select(name, beside.and_then(|b| b.as_str())))
+        }
         (None, Some(hold)) if hold.is_null() => pick::hold(None),
         (None, Some(hold)) => hold.as_str().is_some_and(|name| pick::hold(Some(name))),
         _ => false,

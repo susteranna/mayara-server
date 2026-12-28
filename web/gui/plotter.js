@@ -1543,15 +1543,16 @@ function sources() {
   ];
 }
 
-/* An emulator that is one radar at a time (mayara's `--emulator-one-model`): what it offers and which it is; else null */
+/* An emulator that is only the radars picked (mayara's `--emulator-one-model`): what it offers and which it is, one or, for two
+   pictures, two; else null */
 const EMULATOR = "/emulator";
 const PICKED = "plotter.picked";
 let offer = null;
 const typeOf = (model) => (model.startsWith("HALO") ? model.replace("HALO", "Halo") : model || "Radar");
 
-async function askOffer(model) {
+async function askOffer(choice) {
   try {
-    const options = model ? { method: "POST", headers: { "Content-Type": "text/plain" }, body: JSON.stringify({ model }) } : {};
+    const options = choice ? { method: "POST", headers: { "Content-Type": "text/plain" }, body: JSON.stringify(choice) } : {};
     const answer = await fetch(EMULATOR, options);
     return answer.ok ? await answer.json() : null;
   } catch (error) {
@@ -1559,19 +1560,29 @@ async function askOffer(model) {
   }
 }
 
-/* Another range of the radar there is only changes the picture's source. Another radar takes its place, on every page: each
-   one sees that and starts again; this one comes back to the same list, as a Zeus3 keeps it open */
+const pickedModels = (from) => [from.selected, from.beside].filter(Boolean);
+
+/* A radar that is there only changes the picture's source. Another one comes in its place, on every page: each one sees that and
+   starts again; this one comes back to the same list, as a Zeus3 keeps it open. The other picture keeps its radar, as on a Zeus3:
+   that may be another one, a 4G beside a Halo */
 function pick(model, id) {
   const there = own().find((it) => it.id === id);
-  if (model === offer.selected && there) return choose(there);
+  const other = saved.sources[1 - active];
+  const beside = offer.models.find((m) => typeOf(m.model) === other?.type)?.model;
+  if (pickedModels(offer).includes(model) && there) {
+    choose(there);
+    // a radar on neither side any more is let go
+    const wanted = [...new Set([model, beside].filter(Boolean))];
+    if (pickedModels(offer).every((name) => wanted.includes(name))) return;
+  }
   sessionStorage.setItem(PICKED, JSON.stringify({ id, path, side: active }));
-  askOffer(model);
+  askOffer({ model, beside });
 }
 
-/* The radars there are, once the picked one is among them */
+/* The radars there are, once the picked ones are among them */
 async function radarsThere() {
-  const model = offer?.models.find((m) => m.model === offer.selected);
-  const wanted = model ? (model.ranges.length ? model.ranges : [""]).map((range) => `emu${model.serial}${range}`) : [];
+  const models = offer ? offer.models.filter((m) => pickedModels(offer).includes(m.model)) : [];
+  const wanted = models.flatMap((m) => (m.ranges.length ? m.ranges : [""]).map((range) => `emu${m.serial}${range}`));
   for (let tries = 0; ; tries++) {
     const list = await api("");
     const ids = Object.keys(list.radars || list).sort();
@@ -2159,8 +2170,8 @@ function keepPages() {
 }
 
 const source = ({ id, name, type }) => ({ id, name, type });
-/* The radars a page may show: where one emulator is one radar at a time, one held for a program beside it is not */
-const own = () => (offer ? all.filter((it) => it.type === typeOf(offer.selected)) : all);
+/* The radars a page may show: of an emulator those picked, not one held for a program beside them */
+const own = () => (offer ? all.filter((it) => pickedModels(offer).map(typeOf).includes(it.type)) : all);
 
 /* The radar of a page's source. One that is not there stays the page's, as a Zeus3 keeps it; only where the emulator became
    another radar the same range of that one stands in for it, and the page keeps its own */
@@ -2777,7 +2788,7 @@ async function start() {
   if (offer) {
     setInterval(async () => {
       const is = await askOffer();
-      if (is && (is.selected !== offer.selected || is.resets !== offer.resets)) restart();
+      if (is && (String(pickedModels(is).sort()) !== String(pickedModels(offer).sort()) || is.resets !== offer.resets)) restart();
     }, 1000);
   }
   for (const it of all) {

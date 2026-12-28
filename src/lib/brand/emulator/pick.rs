@@ -1,6 +1,7 @@
 //! With `--emulator-one-model` only the radar picked exists: the others take no
-//! processor time and no memory. The radar page picks; a program that needs a
-//! model to stay (the radar simulator's core) holds it beside the picked one.
+//! processor time and no memory. The radar page picks, one radar or another one
+//! for its second picture; a program that needs a model to stay (the radar
+//! simulator's core) holds it beside the picked ones.
 
 use std::sync::OnceLock;
 
@@ -14,6 +15,8 @@ use super::model::EmulatedModel;
 pub(super) struct Choice {
     pub offered: Vec<EmulatedModel>,
     pub selected: EmulatedModel,
+    /// The radar of a second picture, where it is not the same
+    pub beside: Option<EmulatedModel>,
     pub held: Option<EmulatedModel>,
     /// How often a factory reset was asked, and of which radar the last time
     pub resets: u32,
@@ -25,8 +28,10 @@ impl Choice {
     /// which stays through every pick
     pub(super) fn active(&self) -> Vec<EmulatedModel> {
         let mut active: Vec<_> = self.held.into_iter().collect();
-        if !active.contains(&self.selected) {
-            active.push(self.selected);
+        for model in std::iter::once(self.selected).chain(self.beside) {
+            if !active.contains(&model) {
+                active.push(model);
+            }
         }
         active
     }
@@ -35,14 +40,19 @@ impl Choice {
         self.offered.iter().copied().find(|m| m.name() == name)
     }
 
-    fn pick(&mut self, name: &str) -> bool {
-        match self.offered(name) {
-            Some(model) => {
-                self.selected = model;
-                true
-            }
-            None => false,
+    /// One model, or two for two pictures; nothing changes when one of them is
+    /// not offered
+    fn pick(&mut self, name: &str, beside: Option<&str>) -> bool {
+        let Some(selected) = self.offered(name) else {
+            return false;
+        };
+        let second = beside.map(|name| self.offered(name));
+        if second == Some(None) {
+            return false;
         }
+        self.selected = selected;
+        self.beside = second.flatten().filter(|model| *model != selected);
+        true
     }
 
     fn hold(&mut self, name: Option<&str>) -> bool {
@@ -66,6 +76,7 @@ pub(super) fn start(offered: Vec<EmulatedModel>) -> Option<watch::Receiver<Choic
         watch::Sender::new(Choice {
             offered,
             selected,
+            beside: None,
             held: None,
             resets: 0,
             reset: None,
@@ -86,6 +97,7 @@ pub struct Offer {
 #[derive(Serialize)]
 pub struct State {
     pub selected: String,
+    pub beside: Option<String>,
     pub held: Option<String>,
     pub resets: u32,
     pub models: Vec<Offer>,
@@ -96,6 +108,7 @@ pub fn state() -> Option<State> {
     let choice = CHOICE.get()?.borrow().clone();
     Some(State {
         selected: choice.selected.name(),
+        beside: choice.beside.map(EmulatedModel::name),
         held: choice.held.map(EmulatedModel::name),
         resets: choice.resets,
         models: choice
@@ -117,17 +130,19 @@ fn change(act: impl FnOnce(&mut Choice) -> bool) -> bool {
     let mut known = false;
     sender.send_if_modified(|choice| {
         let before = choice.active();
-        let was = choice.selected;
+        let was = (choice.selected, choice.beside);
         let resets = choice.resets;
         known = act(choice);
-        was != choice.selected || before != choice.active() || resets != choice.resets
+        was != (choice.selected, choice.beside)
+            || before != choice.active()
+            || resets != choice.resets
     });
     known
 }
 
-/// Pick a model; false for one that is not offered
-pub fn select(name: &str) -> bool {
-    change(|choice| choice.pick(name))
+/// Pick a model, and one for a second picture; false when one is not offered
+pub fn select(name: &str, beside: Option<&str>) -> bool {
+    change(|choice| choice.pick(name, beside))
 }
 
 /// Put a radar back to its factory settings: its "Restore defaults"
@@ -159,12 +174,13 @@ mod tests {
             "mayara-server",
             "--emulator",
             "--emulator-model",
-            "HALO20+,BR24",
+            "HALO20+,BR24,3G",
         ]);
         let offered = EmulatedModel::from_args(&args);
         Choice {
             selected: offered[0],
             offered,
+            beside: None,
             held: None,
             resets: 0,
             reset: None,
@@ -183,16 +199,31 @@ mod tests {
     fn only_the_picked_model_is_there() {
         let mut c = choice();
         assert_eq!(names(&c), ["HALO20+"]);
-        assert!(c.pick("BR24"));
+        assert!(c.pick("BR24", None));
         assert_eq!(names(&c), ["BR24"]);
-        assert!(!c.pick("4G"), "not offered");
+        assert!(!c.pick("4G", None), "not offered");
+    }
+
+    #[test]
+    fn two_pictures_have_a_radar_each() {
+        let mut c = choice();
+        assert!(c.pick("BR24", Some("HALO20+")));
+        assert_eq!(names(&c), ["BR24", "HALO20+"]);
+        assert!(!c.pick("3G", Some("4G")), "the second is not offered");
+        assert_eq!(names(&c), ["BR24", "HALO20+"], "nothing changed");
+        assert!(c.hold(Some("3G")));
+        assert_eq!(names(&c), ["3G", "BR24", "HALO20+"]);
+        assert!(c.pick("BR24", Some("BR24")));
+        assert_eq!(names(&c), ["3G", "BR24"], "twice the same is one radar");
+        assert!(c.pick("BR24", Some("HALO20+")) && c.pick("BR24", None));
+        assert_eq!(names(&c), ["3G", "BR24"], "one picked ends the second");
     }
 
     #[test]
     fn a_held_model_stays_beside_the_picked_one() {
         let mut c = choice();
         assert!(c.hold(Some("HALO20+")));
-        c.pick("BR24");
+        c.pick("BR24", None);
         assert_eq!(names(&c), ["HALO20+", "BR24"]);
         c.hold(None);
         assert_eq!(names(&c), ["BR24"]);
