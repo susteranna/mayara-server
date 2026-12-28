@@ -15,18 +15,31 @@ const NM = 1852;
 const RANGE_SHARE = 0.875;
 /* The room outside the bearing scale stays as wide in a picture half as high, one above the other */
 const rangeShare = () => (document.body.classList.contains("above") ? 2 * RANGE_SHARE - 1 : RANGE_SHARE);
-// strength 0..15 to a colour, as a Zeus3 draws its palette 1: dark blue, blue, light blue, green, yellow, orange, and red for the
-// strongest only (read from its screen at every threshold, 2026-12-25)
-const COLOURS = [
-  [0, 0, 0, 0], [0, 0, 140, 255], [0, 20, 190, 255], [0, 60, 230, 255], [0, 110, 235, 255], [60, 180, 235, 255],
-  [60, 200, 90, 255], [190, 215, 0, 255], [240, 215, 0, 255], [250, 185, 0, 255], [250, 160, 0, 255], [245, 130, 0, 255],
-  [240, 95, 0, 255], ...Array(3).fill([225, 22, 8, 255]),
+// The strengths a radar sends, 0 to 15, in the colours of a Zeus3's palettes, read from its screen with a test picture of all sixteen side
+// by side (2026-12-28). `moving` is with VelocityTrack on, when a radar sends strengths up to 13 only: 14 is then going away, 15 approaching
+const solid = (list) => list.map(([r, g, b], i) => [r, g, b, i ? 255 : 0]);
+const COLOURS = solid([
+  [0, 0, 0], [0, 9, 145], [33, 40, 180], [27, 102, 245], [20, 160, 242], [16, 218, 242], [55, 189, 140], [22, 153, 98],
+  [0, 117, 0], [23, 148, 28], [89, 213, 28], [241, 227, 25], [246, 168, 27], [213, 138, 0], [252, 111, 29], [223, 20, 0],
+]);
+// which of the sixteen colours those thirteen strengths get
+const MOVING = [0, 1, 2, 3, 4, 6, 7, 9, 10, 11, 12, 13, 14, 15];
+const moving = (colours) => MOVING.map((i) => colours[i]);
+// palette 1 then has the amber of 12 in the place of its light blue, light green and yellow
+const COLOURS_MOVING = moving(COLOURS).map((colour, i) => ([5, 8, 9].includes(i) ? COLOURS[12] : colour));
+// the weakest three are as white as the page
+const WHITE = [255, 255, 255, 0];
+const ON_WHITE = [
+  ...Array(4).fill(WHITE), [0, 144, 0, 255], [30, 184, 37, 255], [69, 229, 78, 255], [123, 124, 37, 255],
+  ...Array(4).fill([0, 0, 0, 255]), ...Array(4).fill([255, 25, 0, 255]),
 ];
-// with VelocityTrack off a Zeus3 shows level 14 in an orange of its own (measured 2026-12-28); with it on, 14 means going away
-const COLOURS_OFF = COLOURS.map((colour, i) => (i === 14 ? [252, 111, 29, 255] : colour));
-// two colours: one for the weak echoes and one for the rest, as in the palettes 3 and 4
-const ON_WHITE = COLOURS.slice();
-const twoTone = (weak, strong) => COLOURS.map((c, i) => (i === 0 ? c : i <= 5 ? weak : strong));
+const GREENS = solid([0, 14, 27, 41, 55, 69, 82, 95, 111, 124, 137, 150, 164, 177, 191, 174].map((g) => [0, g, 0]));
+const YELLOWS = solid([
+  [0, 0, 0], [16, 15, 0], [34, 30, 0], [50, 45, 0], [67, 62, 0], [83, 77, 0], [101, 91, 0], [117, 107, 0],
+  [134, 123, 0], [150, 138, 0], [168, 153, 0], [183, 168, 0], [200, 184, 0], [216, 199, 0], [235, 214, 0], [208, 195, 0],
+]);
+// what a radar sent for each of mayara's strengths while VelocityTrack is on: mayara spreads the thirteen over its fifteen
+const SENT = [0, 1, 1, 2, 3, 4, 5, 6, 7, 8, 8, 9, 10, 11, 12, 13];
 // the palettes of a radar overlay on the chart, as a Zeus3 names them
 const THIN = [0, 120, 160, 200]; // how solid the weakest echoes are there
 const OVERLAY_PALETTES = {
@@ -37,16 +50,16 @@ const OVERLAY_PALETTES = {
 const TRANSPARENCY = 15; // the slider's end, "Max"; its start is "Min"
 
 // past the strengths: as the strongest up to where this radar's legend starts its trails, but VelocityTrack's two kinds
-// in the plotter's colours, measured on a Zeus3 with palette 1 (yellow approaching, dark blue going away; red stays what is still or moves with us), then the
+// in the plotter's colours (palette 1: yellow approaching, dark blue going away; red stays what is still or moves with us), then the
 // 32 ages of a target trail in mayara's grey, newest first
 const SHADES = 64;
-const APPROACHING = [255, 238, 0, 255];
-const RECEDING = [0, 64, 107, 255];
-const shades = (colours, trails, legend = {}) => {
+const APPROACHING = [255, 230, 0, 255];
+const RECEDING = [0, 64, 109, 255];
+const shades = ({ colours, white, approaching = APPROACHING, receding = RECEDING }, trails, legend = {}) => {
   // a trail fades from white to grey on black, and from dark to light grey on white
-  const trail = colours === ON_WHITE ? (age) => 70 + 5 * age : (age) => 255 - 6 * age;
+  const trail = white ? (age) => 70 + 5 * age : (age) => 255 - 6 * age;
   const list = [...colours, ...Array(trails - colours.length).fill(colours[15])];
-  for (const [range, colour] of [[legend.dopplerApproaching, APPROACHING], [legend.dopplerReceding, RECEDING]]) {
+  for (const [range, colour] of [[legend.dopplerApproaching, approaching], [legend.dopplerReceding, receding]]) {
     for (let i = 0; range && i < range[1]; i++) list[range[0] + i] = colour;
   }
   return [
@@ -174,27 +187,43 @@ void main() {
   gl_FragColor = texture2D(colours, vec2((strength + 0.5) / 64.0, 0.5));
 }`;
 
-// the plotter's palettes, which it numbers: red on black, red on white, green with purple, yellow with light blue. `danger` is
-// the colour of a dangerous vessel, which a Zeus3 changes with the palette so that it stands out
+// the plotter's palettes, which it numbers. `sample` has the colours of the small picture beside the number: weak echoes, stronger ones and
+// the strongest. `danger` is the colour of a dangerous vessel, which a Zeus3 changes with the palette so that it stands out
+const RED = [255, 25, 0, 255];
 const PALETTES = [
-  { name: "1", about: "red on black", back: "#000", colours: COLOURS, danger: "#ffd800" },
-  { name: "2", about: "red on white", back: "#fff", colours: ON_WHITE, danger: "#d020e0" },
-  { name: "3", about: "green and purple", back: "#000", colours: twoTone([150, 30, 165, 255], [0, 190, 20, 255]), danger: "#ffd800" },
-  { name: "4", about: "yellow and light blue", back: "#000", colours: twoTone([0, 165, 205, 255], [230, 220, 0, 255]), danger: "#ff3020" },
+  {
+    name: "1", about: "red on black", back: "#000", colours: COLOURS, moving: COLOURS_MOVING, danger: "#ffd800",
+    sample: ["rgb(0, 60, 230)", "rgb(250, 185, 0)", "rgb(225, 22, 8)"],
+  },
+  {
+    name: "2", about: "red on white", back: "#fff", colours: ON_WHITE, moving: moving(ON_WHITE), white: true, danger: "#d020e0",
+    approaching: [255, 198, 8, 255], receding: [0, 105, 169, 255], sample: ["rgb(0, 60, 230)", "rgb(250, 185, 0)", "rgb(225, 22, 8)"],
+  },
+  {
+    name: "3", about: "green on black", back: "#000", colours: GREENS, moving: moving(GREENS), approaching: RED, danger: "#ffd800",
+    sample: ["rgb(150, 30, 165)", "rgb(0, 190, 20)", "rgb(0, 190, 20)"],
+  },
+  {
+    name: "4", about: "yellow on black", back: "#000", colours: YELLOWS, moving: moving(YELLOWS), approaching: RED, danger: "#ff3020",
+    sample: ["rgb(0, 165, 205)", "rgb(230, 220, 0)", "rgb(230, 220, 0)"],
+  },
 ];
 const light = () => !view.chart && view.palette === 1;
 
 /* The small sample beside a palette's number: a few weak echoes and a strong one */
-function sample({ back, colours }) {
-  const rgb = (i) => `rgb(${colours[i].slice(0, 3)})`;
+function sample({ back, sample: [weak, middle, strong] }) {
   return `<svg viewBox="0 0 64 20" width="64" height="20" aria-hidden="true"><path fill="${back}" d="M0 0h64v20H0z"/>
-    <path fill="${rgb(3)}" d="M6 5h9v2H6zM22 13h8v2h-8z"/><path fill="${rgb(9)}" d="M14 12l9-4v3l-8 4zM30 4h7v3h-7z"/>
-    <path fill="${rgb(15)}" d="M42 4l6-3h13v14l-4 4H46l-4-5z"/></svg>`;
+    <path fill="${weak}" d="M6 5h9v2H6zM22 13h8v2h-8z"/><path fill="${middle}" d="M14 12l9-4v3l-8 4zM30 4h7v3h-7z"/>
+    <path fill="${strong}" d="M42 4l6-3h13v14l-4 4H46l-4-5z"/></svg>`;
 }
 
+const tracksSpeed = (it) => value(it, "doppler") > 0;
+
 const echoColours = (it) => {
-  const colours = view.chart ? OVERLAY_PALETTES[view.overlayPalette] || OVERLAY_PALETTES.Red : PALETTES[view.palette].colours;
-  return colours === COLOURS && value(it, "doppler") === 0 ? COLOURS_OFF : colours;
+  const on = tracksSpeed(it);
+  if (view.chart && view.overlayPalette !== "Full colour") return { colours: OVERLAY_PALETTES[view.overlayPalette] || OVERLAY_PALETTES.Red };
+  const palette = PALETTES[view.chart ? 0 : view.palette];
+  return on ? { ...palette, colours: SENT.map((sent) => palette.moving[sent]) } : palette;
 };
 
 function renderer(canvas) {
@@ -227,7 +256,7 @@ function renderer(canvas) {
   gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
   let trails = 19;
   let marks = {};
-  texture(1, gl.RGBA, SHADES, 1, new Uint8Array(shades(COLOURS, trails).flat()));
+  texture(1, gl.RGBA, SHADES, 1, new Uint8Array(shades({ colours: COLOURS }, trails).flat()));
   const empty = new Uint8Array(SAMPLES * SPOKES);
   texture(0, gl.LUMINANCE, SAMPLES, SPOKES, empty);
   gl.uniform1i(gl.getUniformLocation(program, "picture"), 0);
@@ -701,9 +730,12 @@ function turned(it) {
   return ((it.heading + 360) % 360) / 360;
 }
 
-/* Up to which of the fifteen strengths the plotter's threshold hides at 0, 10, 20 ... 100 %: 0 to 60 % compared with the Zeus3 on the
-   live Halo20+ (2026-12-25), the rest in line with them */
-const HIDES = [0, 2, 3, 4, 6, 8, 10, 11, 12, 13, 14];
+/* Up to which strength the plotter's threshold hides at so many percent: a Zeus3 shows what the radar sent from 15 times that share on,
+   rounded down (seen at every step from 0 to 100 % with the test picture, VelocityTrack off and on, 2026-12-28) */
+function hides(it, percent) {
+  const lowest = Math.floor((percent * 15) / 100);
+  return tracksSpeed(it) ? SENT.findLastIndex((sent) => sent < Math.max(lowest, 1)) : Math.max(lowest - 1, 0);
+}
 
 /* Weather and Bird show everything; else the plotter's threshold, in percent */
 const threshold = (it) => (it.halo && [4, 5].includes(value(it, "mode")) ? 0 : it.threshold);
@@ -750,7 +782,7 @@ function frame() {
     if ((!transmitting && !saving(it)) || scenes?.radarLost) it.picture?.clear();
     it.echoes.classList.toggle("frozen", !transmitting && saving(it));
     it.echoes.hidden = view.chart && !(view.overlay && boat && it.heading !== null);
-    it.picture?.draw(x, y, pixels * ((it.spokeRange || range) / shown), turned(it), HIDES[Math.round(threshold(it) / 10)]);
+    it.picture?.draw(x, y, pixels * ((it.spokeRange || range) / shown), turned(it), hides(it, threshold(it)));
   }
   requestAnimationFrame(frame);
 }
