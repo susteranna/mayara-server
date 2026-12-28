@@ -371,25 +371,39 @@ function rad(pane, angle) {
   return radians(angle + pane.geom.north);
 }
 
-/* A hull: a bow of half her length with curved sides and a flat stern, along the heading, as on a Zeus3, which draws it larger
-   on its chart. Dangerous vessels are yellow with a see-through disc and a yellow
-   vector, the others white */
-function hull(c, px, py, nose, size = 1) {
-  const [sin, cos] = [Math.sin(nose) * size, Math.cos(nose) * size];
-  const at = (ahead, side) => [px + ahead * sin + side * cos, py - ahead * cos + side * sin];
+/* A vessel's symbol as on a Zeus3 (measured on its 1280 pixels wide screen, whose picture is 692 high): a small one for a vessel up
+   to about 20 m or of unknown length, larger ones for ships. [from this length on, metres; symbol's length, width, disc's radius] */
+const SYMBOLS = [
+  [50, 31, 13.8, 22],
+  [20, 22.5, 12, 18.7],
+  [0, 19.5, 11.2, 13.9],
+];
+const SYMBOL_HEIGHT = 692;
+const ON_CHART = 1.26; // times as large on its chart
+
+function symbol(c, boat) {
+  const length = boat.details?.["design.length"]?.overall ?? 0;
+  const size = (c.canvas.height / SYMBOL_HEIGHT) * (context.onChart() ? ON_CHART : 1);
+  return SYMBOLS.find(([from]) => length >= from).slice(1).map((pixels) => pixels * size);
+}
+
+/* Her hull: a bow of half the length with curved sides and a flat stern, along the heading. Dangerous vessels are yellow with a
+   see-through disc and a yellow vector, the others white */
+function hull(c, px, py, nose, length, width) {
+  const [sin, cos] = [Math.sin(nose), Math.cos(nose)];
+  const at = (ahead, side) => [px + ahead * length * sin + side * width * cos, py - ahead * length * cos + side * width * sin];
   c.beginPath();
-  c.moveTo(...at(14, 0));
-  c.quadraticCurveTo(...at(3, 6.2), ...at(-1.5, 7.3));
-  c.lineTo(...at(-17, 6.9));
-  c.lineTo(...at(-17, -6.9));
-  c.lineTo(...at(-1.5, -7.3));
-  c.quadraticCurveTo(...at(3, -6.2), ...at(14, 0));
+  c.moveTo(...at(0.5, 0));
+  c.quadraticCurveTo(...at(0.14, 0.42), ...at(0, 0.5));
+  c.lineTo(...at(-0.5, 0.47));
+  c.lineTo(...at(-0.5, -0.47));
+  c.lineTo(...at(0, -0.5));
+  c.quadraticCurveTo(...at(0.14, -0.42), ...at(0.5, 0));
   c.closePath();
 }
 
-const ANTENNA = 2.9; // metres: a Zeus3 covers this much round the antenna with a blue disc, where the radar sees nothing
-
-/* Own ship to scale round the radar, and the disc over its blind middle, as a Zeus3 shows them on the shortest ranges */
+/* Own ship to scale round the radar, as a Zeus3 shows her on the shortest ranges; the disc over the blind middle is in the radar's
+   own picture */
 export function drawOwnShip(c, x, y, perMetre, bow) {
   const { length, beam, fromBow, starboard } = layer.hull;
   c.save();
@@ -410,10 +424,6 @@ export function drawOwnShip(c, x, y, perMetre, bow) {
   c.lineWidth = 1;
   c.fill();
   c.stroke();
-  c.fillStyle = "rgba(16, 90, 134, 0.9)";
-  c.beginPath();
-  c.arc(x, y, ANTENNA * perMetre, 0, 2 * Math.PI);
-  c.fill();
   c.restore();
 }
 
@@ -500,7 +510,8 @@ function drawVessels(c, pane, x, y, perMetre) {
   const stale = Date.now();
   const [plain, alarm] = [context.ink(), context.danger()];
   c.save();
-  c.lineWidth = 2;
+  const line = Math.max(1, (c.canvas.height / SYMBOL_HEIGHT) * 1.7);
+  c.lineWidth = line;
   c.font = "14px sans-serif";
   c.textAlign = "left";
   for (const { boat, range, bearing, danger } of listed(true)) {
@@ -508,12 +519,13 @@ function drawVessels(c, pane, x, y, perMetre) {
     const [px, py] = [x + range * perMetre * Math.sin(at), y - range * perMetre * Math.cos(at)];
     drawHistory(c, pane, x, y, perMetre, boat);
     const colour = danger ? alarm : plain;
+    const [length, width, disc] = symbol(c, boat);
     c.strokeStyle = c.fillStyle = colour;
     c.globalAlpha = stale - boat.seen > 60 * 1000 ? 0.5 : 1;
     if (danger) {
       c.globalAlpha *= 0.3;
       c.beginPath();
-      c.arc(px, py, 20, 0, 2 * Math.PI);
+      c.arc(px, py, disc, 0, 2 * Math.PI);
       c.fill();
       c.globalAlpha = stale - boat.seen > 60 * 1000 ? 0.5 : 1;
     }
@@ -529,10 +541,10 @@ function drawVessels(c, pane, x, y, perMetre) {
       c.lineTo(px + ahead * Math.sin(course), py - ahead * Math.cos(course));
       c.stroke();
       c.setLineDash([]);
-      c.lineWidth = 2;
+      c.lineWidth = line;
     }
     // without a heading the symbol points the way she goes, or north
-    hull(c, px, py, rad(pane, (layer.orientation === "COG" ? (boat.cog ?? boat.heading) : (boat.heading ?? boat.cog)) ?? 0), context.onChart() ? 1.3 : 1);
+    hull(c, px, py, rad(pane, (layer.orientation === "COG" ? (boat.cog ?? boat.heading) : (boat.heading ?? boat.cog)) ?? 0), length, width);
     c.stroke();
     if (layer.selected === boat.id) brackets(c, px, py);
     // a Zeus3 writes no name or number beside a target; the made-up boats of a training scenario keep theirs

@@ -418,8 +418,8 @@ function scale(pane, width, height, x, y, pixels, range) {
   if (plotterLayer.layer.on) plotterLayer.draw(c, pane, x, y, pixels / range);
   else drawAis(c, pane, x, y, pixels / range);
   drawSectors(c, pane, x, y, pixels / RANGE_SHARE, "#d485cf");
-  // up to 1/8 nm; at longer ranges a Zeus3 leaves them out
-  if (plotterLayer.layer.on && range <= NM / 8 + 1) plotterLayer.drawOwnShip(c, x, y, pixels / range, (bow * Math.PI) / 180);
+  // up to 100 m; at longer ranges a Zeus3 leaves her out
+  if (plotterLayer.layer.on && range < NM / 8 - 1) plotterLayer.drawOwnShip(c, x, y, pixels / range, (bow * Math.PI) / 180);
   if (!view.headingLine) return;
   c.strokeStyle = ink;
   c.lineWidth = 1;
