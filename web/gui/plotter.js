@@ -1078,11 +1078,21 @@ async function askScenes(choice) {
   }
   naturalShown = scenes?.natural;
   pausedByTrainer(Boolean(scenes?.paused));
+  plotterOfTrainer(scenes?.plotter);
   programme(scenes?.programme);
   for (const it of panes) {
     it.element.querySelector(".scene").textContent = scenes?.status || "";
     it.element.querySelector(".standby").textContent = say(message(it));
   }
+}
+
+/* In a training the trainer chooses which plotter a page imitates; no other is offered then */
+function plotterOfTrainer(name) {
+  const wanted = PLOTTERS.includes(name) && !LATER.includes(name) ? name : null;
+  if (wanted === trainersPlotter) return;
+  trainersPlotter = wanted;
+  if (wanted && wanted !== view.plotter) choosePlotter(wanted);
+  refresh();
 }
 
 /* A trainer who wants everybody's attention pauses the radars: nothing on the page takes a tap until they go on */
@@ -1265,6 +1275,7 @@ function choosePlotter(name) {
 }
 // not offered yet
 const LATER = ["Zeus S"];
+let trainersPlotter = null;
 const SECTORS = [1, 2, 3, 4].map((n) => `noTransmitSector${n}`);
 const MODE_SHORT = { 0: "Cus", 1: "Hbr", 2: "OfSh", 4: "Wx", 5: "Bird" };
 // names the plotter uses where the radar's differ
@@ -1842,7 +1853,7 @@ const PAGES = {
   scenario: scenarioMenu,
   view: views,
   plotter: () =>
-    PLOTTERS.map((name) =>
+    PLOTTERS.filter((name) => !trainersPlotter || name === trainersPlotter).map((name) =>
       LATER.includes(name)
         ? absent(name, "not yet")
         : item(name, "", () => choosePlotter(name), { className: view.plotter === name ? "chosen" : "" }),
