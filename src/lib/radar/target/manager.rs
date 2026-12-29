@@ -2,7 +2,7 @@
 //!
 //! Manages target trackers based on merge mode (single shared tracker vs per-radar trackers).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::f64::consts::TAU;
 use std::time::{Duration, Instant};
 
@@ -12,6 +12,7 @@ use super::availability::MissingInputs;
 use super::blob::CompletedBlob;
 use super::tracker::{
     CandidateSource, ProcessResult, TargetCandidate, TargetStatus, TargetTracker,
+    calculate_distance,
 };
 use super::{
     ArpaTargetApi, PositionCovariance, TargetDangerApi, TargetMotionApi, TargetPositionApi,
@@ -23,6 +24,46 @@ use crate::stream::{NotificationMethod, NotificationState, NotificationValue, Si
 /// before another radar is allowed to take it over. Long enough that a
 /// slow antenna between sweeps is never mistaken for a departed radar.
 const MERGED_CLOCK_TAKEOVER: Duration = Duration::from_secs(30);
+
+/// How long after its last echo a radar still counts as sweeping when the
+/// radars that share a tracker divide the water between them, by the echoes'
+/// own clock. Four revolutions of a 24 rpm antenna: a radar that goes to
+/// standby hands its water to the others that soon.
+const COVERAGE_FRESH_MS: u64 = 10_000;
+
+/// The outer share of a radar's picture that it leaves to a radar that sees
+/// farther. An echo at the edge of a picture is cut off there, which moves
+/// its mean inward; the other radar sees it whole.
+const COVERAGE_EDGE_MARGIN: f64 = 0.05;
+
+/// What a radar that shares a tracker was last seen to cover
+/// How long a radar's antenna position holds for telling its clients of
+/// targets after it last sent one.
+const ANTENNA_FRESH: Duration = Duration::from_secs(10);
+
+struct Coverage {
+    /// Where its antenna was
+    position: GeoPosition,
+    /// How far its picture reaches, in metres
+    reach_m: f64,
+    /// The time of its last echo
+    time: u64,
+    /// Whether it acquires by Doppler
+    doppler_auto_track: bool,
+}
+
+impl Coverage {
+    /// Whether `position` lies in the part of the picture this radar keeps
+    /// when a radar that sees farther is there to take the rest.
+    fn keeps(&self, position: &GeoPosition) -> bool {
+        calculate_distance(&self.position, position) < self.reach_m * (1.0 - COVERAGE_EDGE_MARGIN)
+    }
+
+    /// Whether `position` lies in the picture at all.
+    fn reaches(&self, position: &GeoPosition) -> bool {
+        calculate_distance(&self.position, position) < self.reach_m
+    }
+}
 
 /// Position variance (m²) of a manually acquired target. 1250 m² in each
 /// axis is a ~100 m uncertainty, which is about how well a user can place a
@@ -66,6 +107,9 @@ pub struct SpokeContext {
     /// Whether DopplerAutoTrack is enabled (track approaching and receding
     /// Doppler targets everywhere)
     pub doppler_auto_track: bool,
+    /// Whether clients are told of targets still being acquired (the
+    /// control "Show acquiring targets")
+    pub show_acquiring: bool,
     /// Whether the radar is shore-based, with no own ship around it
     pub stationary: bool,
 }
@@ -103,6 +147,8 @@ pub enum TrackerInput {
         /// Whether a guard zone or Doppler auto-track asks this radar for
         /// targets.
         tracking_requested: bool,
+        /// The radar's "Show acquiring targets" control.
+        show_acquiring: bool,
     },
     /// What a radar that is not sweeping lacks for tracking, rechecked while
     /// no revolution does it. Unlike `Revolution` it leaves the revolution
@@ -111,6 +157,9 @@ pub enum TrackerInput {
         radar_key: String,
         missing: MissingInputs,
         tracking_requested: bool,
+        /// The radar's "Show acquiring targets" control. A radar in
+        /// standby sends no echoes to carry it.
+        show_acquiring: bool,
     },
 }
 
@@ -180,6 +229,16 @@ pub struct TrackerManager {
     guard_zone_alarm: HashMap<String, [bool; GUARD_ZONE_COUNT as usize]>,
     /// What each radar's last revolution lacked for tracking.
     missing_inputs: HashMap<String, MissingInputs>,
+    /// What each radar's "Show acquiring targets" control last said
+    show_acquiring: HashMap<String, bool>,
+    /// The radars that feed the shared tracker. Its targets belong to all
+    /// of them alike, so each target is reported under every one.
+    merged_radars: BTreeSet<String>,
+    /// What each of those radars covers; see [`Self::leaves_echo_to`].
+    coverage: HashMap<String, Coverage>,
+    /// Where each radar's antenna last was, and when it said so; see
+    /// [`Self::antenna_of`].
+    antennas: HashMap<String, (GeoPosition, Instant)>,
 }
 
 impl TrackerManager {
@@ -205,6 +264,10 @@ impl TrackerManager {
             merged_clock: None,
             guard_zone_alarm: HashMap::new(),
             missing_inputs: HashMap::new(),
+            show_acquiring: HashMap::new(),
+            merged_radars: BTreeSet::new(),
+            coverage: HashMap::new(),
+            antennas: HashMap::new(),
         };
 
         (manager, command_tx)
@@ -225,7 +288,8 @@ impl TrackerManager {
             self.per_radar_trackers.get_mut(radar_key)
         };
         if let Some(target) = tracker.and_then(|t| t.get_target_mut(target_id)) {
-            target.zone_alarm_radar = Some(radar_key.to_string());
+            target.zone_radar = Some(radar_key.to_string());
+            target.zone_announced = true;
         }
         self.guard_zone_alarm
             .entry(radar_key.to_string())
@@ -253,14 +317,11 @@ impl TrackerManager {
             self.per_radar_trackers.values().collect()
         };
         for target in trackers.iter().flat_map(|t| t.get_active_targets()) {
-            if target.status == TargetStatus::Lost || !target.is_shown() {
+            if target.status == TargetStatus::Lost || !target.may_alarm() {
                 continue;
             }
             if let Some(idx) = target.source_zone.and_then(guard_zone_index) {
-                let radar_key = target
-                    .zone_alarm_radar
-                    .as_deref()
-                    .unwrap_or(&target.last_radar_key);
+                let radar_key = target.zone_owner();
                 occupied
                     .entry(radar_key)
                     .or_insert([false; GUARD_ZONE_COUNT as usize])[idx] = true;
@@ -314,7 +375,9 @@ impl TrackerManager {
                 radar_position,
                 missing,
                 tracking_requested,
+                show_acquiring,
             } => {
+                self.follow_show_acquiring(&radar_key, show_acquiring);
                 self.report_inputs(&radar_key, missing, tracking_requested);
                 self.process_revolution(&radar_key, radar_position);
             }
@@ -322,7 +385,12 @@ impl TrackerManager {
                 radar_key,
                 missing,
                 tracking_requested,
-            } => self.report_inputs(&radar_key, missing, tracking_requested),
+                show_acquiring,
+            } => {
+                self.join_merged_tracker(&radar_key);
+                self.follow_show_acquiring(&radar_key, show_acquiring);
+                self.report_inputs(&radar_key, missing, tracking_requested);
+            }
         }
     }
 
@@ -426,8 +494,160 @@ impl TrackerManager {
         }
     }
 
+    /// Note that `radar_key` feeds the shared tracker, if there is one.
+    fn join_merged_tracker(&mut self, radar_key: &str) {
+        if self.merge_mode && !self.merged_radars.contains(radar_key) {
+            self.merged_radars.insert(radar_key.to_string());
+        }
+    }
+
+    /// Tell clients of targets: `Some` as each now is, `None` when it is
+    /// gone. A radar with its own tracker reports its targets under its own
+    /// path. A shared tracker's targets belong to every radar that feeds
+    /// it, and a client watches one radar's path: so each is reported, and
+    /// taken away again, under all of them.
+    /// Remember where `radar_key`'s antenna is.
+    fn note_antenna(&mut self, radar_key: &str, position: Option<GeoPosition>) {
+        if self.merge_mode
+            && let Some(position) = position
+        {
+            self.antennas
+                .insert(radar_key.to_string(), (position, Instant::now()));
+        }
+    }
+
+    /// Where `radar_key`'s antenna is, if it said so within
+    /// [`ANTENNA_FRESH`]. A radar in standby says nothing while the vessel
+    /// moves on, and its last position is then farther off than another
+    /// antenna on the same vessel.
+    fn antenna_of(&self, radar_key: &str) -> Option<&GeoPosition> {
+        self.antennas
+            .get(radar_key)
+            .filter(|(_, at)| at.elapsed() < ANTENNA_FRESH)
+            .map(|(position, _)| position)
+    }
+
+    fn send_targets(&self, radar_key: &str, targets: Vec<(u64, Option<ArpaTargetApi>)>) {
+        if targets.is_empty() {
+            return;
+        }
+        let own = [radar_key];
+        let radars: Vec<&str> = if self.merge_mode {
+            self.merged_radars
+                .iter()
+                .map(String::as_str)
+                .chain(
+                    own.into_iter()
+                        .filter(|key| !self.merged_radars.contains(*key)),
+                )
+                .collect()
+        } else {
+            own.to_vec()
+        };
+        let mut delta = SignalKDelta::new();
+        for radar in radars.iter().filter(|key| !key.is_empty()) {
+            for (id, target) in &targets {
+                let target = match target {
+                    Some(target) if self.merge_mode => {
+                        // Bearing and distance are from each radar's own
+                        // antenna; one that is silent gets the reporter's.
+                        Some(target.for_radar(radar).seen_from(self.antenna_of(radar)))
+                    }
+                    other => other.clone(),
+                };
+                delta.add_target_update(radar, *id, target);
+            }
+        }
+        if let Err(e) = self.sk_client_tx.send(delta) {
+            log::trace!("Failed to broadcast targets of {radar_key}: {e}");
+        }
+    }
+
+    /// Follow a radar's "Show acquiring targets" control. Radars that share
+    /// a tracker show acquiring targets when any of them asks for it. When
+    /// it is turned off, clients are told to forget the acquiring targets
+    /// they had been shown; when it is turned on, they are told at once of
+    /// those there are, as a radar in standby has no revolution to do it.
+    fn follow_show_acquiring(&mut self, radar_key: &str, show: bool) {
+        if self.show_acquiring.get(radar_key) == Some(&show) {
+            return;
+        }
+        self.show_acquiring.insert(radar_key.to_string(), show);
+        let show = if self.merge_mode {
+            self.show_acquiring.values().any(|show| *show)
+        } else {
+            show
+        };
+        let tracker = self.get_or_create_tracker(radar_key);
+        if tracker.shows_acquiring() == show {
+            return;
+        }
+        let withdrawn = tracker.set_show_acquiring(show);
+        let now_shown: Vec<(u64, Option<ArpaTargetApi>)> = tracker
+            .get_active_targets()
+            .filter(|target| show && target.is_shown() && !target.may_alarm())
+            .map(|target| {
+                let api = active_target_to_api(target, target.last_radar_position.as_ref());
+                (target.id, Some(api))
+            })
+            .collect();
+        for (target_id, last_radar_key) in withdrawn {
+            self.broadcast_deletion(target_id, &last_radar_key);
+        }
+        self.send_targets(radar_key, now_shown);
+    }
+
+    /// The radar that an echo of `radar_key` at `position` is left to, if
+    /// any, when radars share a tracker.
+    ///
+    /// Two radars that see the same water, as the two ranges of one antenna
+    /// do, would each give a target an echo per sweep: the target would be
+    /// confirmed in half the sweeps, and the rule that a target takes one
+    /// echo a sweep, which holds per radar, would let a second echo beside a
+    /// vessel through from the other radar. So the water is divided: the
+    /// radar with the shorter reach, which has the finer picture, keeps what
+    /// it covers but for its outer edge, and a radar that reaches farther
+    /// takes the rest. A radar that has sent no echo for
+    /// [`COVERAGE_FRESH_MS`] covers nothing.
+    ///
+    /// An echo is never left to a radar that would not acquire it: one in a
+    /// guard zone of its own radar, as zones are each radar's own, or one
+    /// marked by Doppler when only its own radar acquires by Doppler. There
+    /// both radars still update the target.
+    fn leaves_echo_to(
+        &self,
+        radar_key: &str,
+        position: &GeoPosition,
+        source: CandidateSource,
+    ) -> Option<&str> {
+        let own = self.coverage.get(radar_key)?;
+        if matches!(
+            source,
+            CandidateSource::GuardZone(_) | CandidateSource::OwnShip
+        ) {
+            return None;
+        }
+        self.coverage
+            .iter()
+            .filter(|(key, other)| {
+                key.as_str() != radar_key && own.time.abs_diff(other.time) < COVERAGE_FRESH_MS
+            })
+            .filter(|(_, other)| source != CandidateSource::Doppler || other.doppler_auto_track)
+            .find(|(key, other)| {
+                let finer = (other.reach_m, key.as_str()) < (own.reach_m, radar_key);
+                if finer {
+                    other.keeps(position)
+                } else {
+                    !own.keeps(position) && other.reaches(position)
+                }
+            })
+            .map(|(key, _)| key.as_str())
+    }
+
     /// Process a blob message
     pub fn process_blob(&mut self, msg: BlobMessage) {
+        self.join_merged_tracker(&msg.radar_key);
+        self.follow_show_acquiring(&msg.radar_key, msg.context.show_acquiring);
         let ctx = &msg.context;
 
         // Convert blob to geo position
@@ -441,6 +661,7 @@ impl TrackerManager {
             (Some(lat), Some(lon)) => Some(GeoPosition::new(lat, lon)),
             _ => None,
         };
+        self.note_antenna(&msg.radar_key, radar_position);
 
         // Determine candidate source: an echo that may be own ship's takes
         // priority, then guard zone, then Doppler auto-track of anything
@@ -458,6 +679,30 @@ impl TrackerManager {
             CandidateSource::Anywhere
         };
 
+        if self.merge_mode
+            && let Some(radar_position) = radar_position
+        {
+            self.coverage.insert(
+                msg.radar_key.clone(),
+                Coverage {
+                    position: radar_position,
+                    reach_m: f64::from(ctx.range),
+                    time: ctx.time,
+                    doppler_auto_track: ctx.doppler_auto_track,
+                },
+            );
+            if let Some(other) = self.leaves_echo_to(&msg.radar_key, &position, source) {
+                log::trace!(
+                    "{}: echo at ({:.6}, {:.6}) left to {}",
+                    msg.radar_key,
+                    position.lat(),
+                    position.lon(),
+                    other
+                );
+                return;
+            }
+        }
+
         // Create target candidate
         let candidate = TargetCandidate {
             time: ctx.time,
@@ -468,6 +713,7 @@ impl TrackerManager {
             max_target_speed_ms: ctx.max_target_speed_ms,
             position_covariance: blob_to_covariance(&msg.blob, ctx),
             source,
+            has_doppler: msg.blob.has_doppler,
         };
 
         // Get tracker and process
@@ -488,6 +734,7 @@ impl TrackerManager {
         // Only broadcast immediately when a target is first promoted to tracking.
         // All other updates are batched and sent once per revolution to avoid flooding.
         let mut promoted_in_zone = None;
+        let mut promoted = None;
         if let ProcessResult::Promoted(target_id) = result
             && let Some(target) = tracker.get_target_mut(target_id)
         {
@@ -502,7 +749,7 @@ impl TrackerManager {
             //
             // A manual target can enter a zone, and alarm, before it has the
             // updates to promote; its promotion is then no second alarm.
-            let already_announced = target.zone_alarm_radar.is_some();
+            let already_announced = target.zone_announced;
             promoted_in_zone = target
                 .source_zone
                 .filter(|zone| !already_announced && msg.blob.in_guard_zones.contains(zone))
@@ -517,12 +764,18 @@ impl TrackerManager {
                     zone
                 );
             }
-            let target_api = active_target_to_api(target, radar_position.as_ref());
-            let mut delta = SignalKDelta::new();
-            delta.add_target_update(&msg.radar_key, target_id, Some(target_api));
-            if let Err(e) = self.sk_client_tx.send(delta) {
-                log::trace!("Failed to broadcast promoted target: {}", e);
+            // The zone is the confirming radar's own, which the alarm below
+            // is raised for; the report must already say so.
+            if promoted_in_zone.is_some() {
+                target.zone_radar = Some(msg.radar_key.clone());
             }
+            promoted = Some((
+                target_id,
+                active_target_to_api(target, radar_position.as_ref()),
+            ));
+        }
+        if let Some((target_id, target_api)) = promoted {
+            self.send_targets(&msg.radar_key, vec![(target_id, Some(target_api))]);
         }
 
         // Alarm on promotion rather than on first acquisition: a target
@@ -587,9 +840,9 @@ impl TrackerManager {
         };
         let entered = match target.source_zone {
             None => true,
-            Some(own) => own == zone && target.zone_alarm_radar.is_none(),
+            Some(own) => own == zone && !target.zone_announced,
         };
-        if !target.is_shown() || !entered {
+        if !target.may_alarm() || !entered {
             return;
         }
         target.source_zone = Some(zone);
@@ -602,10 +855,15 @@ impl TrackerManager {
     /// delete timeouts, deduplication and the per-revolution broadcast all
     /// keep running through a sweep that produced no echoes at all.
     pub fn process_revolution(&mut self, radar_key: &str, radar_position: Option<GeoPosition>) {
+        self.join_merged_tracker(radar_key);
+        self.note_antenna(radar_key, radar_position);
         if self.merge_mode && !self.drives_merged_clock(radar_key) {
             return;
         }
-        self.get_or_create_tracker(radar_key).complete_revolution();
+        let gone = self.get_or_create_tracker(radar_key).complete_revolution();
+        for (target_id, last_radar_key) in gone {
+            self.broadcast_deletion(target_id, &last_radar_key);
+        }
         // Every timeout counts revolutions, so this is when one can expire.
         self.check_all_timeouts();
         self.broadcast_all_targets(radar_key, radar_position.as_ref());
@@ -654,12 +912,18 @@ impl TrackerManager {
             .flat_map(|tracker| tracker.get_active_targets())
             .filter(|target| target.is_shown())
             .map(|target| active_target_to_api(target, radar_position.as_ref()))
+            .map(|target| match radar_key {
+                Some(radar) if self.merge_mode => target.for_radar(radar),
+                _ => target,
+            })
             .collect()
     }
 
     /// Process a MARPA request (manual target acquisition from user click)
     /// MARPA targets are immediately added as active (no acquisition phase needed)
     pub fn process_marpa(&mut self, request: MarpaRequest) -> u64 {
+        self.join_merged_tracker(&request.radar_key);
+        self.note_antenna(&request.radar_key, request.radar_position);
         log::info!(
             "MARPA acquisition at ({:.6}, {:.6}) for radar {}",
             request.position.lat(),
@@ -680,6 +944,7 @@ impl TrackerManager {
             // bearing of its own, so it starts as a circle.
             position_covariance: PositionCovariance::isotropic(MARPA_CLICK_VARIANCE),
             source: CandidateSource::GuardZone(0), // 0 = manual/MARPA
+            has_doppler: false,
         };
 
         let tracker = self.get_or_create_tracker(&request.radar_key);
@@ -688,16 +953,10 @@ impl TrackerManager {
         let target_id = tracker.add_active_target(&candidate);
 
         // Broadcast the new target
-        if let Some(target) = tracker.get_target(target_id) {
-            let target_api = active_target_to_api(target, request.radar_position.as_ref());
-
-            let mut delta = SignalKDelta::new();
-            delta.add_target_update(&request.radar_key, target_id, Some(target_api));
-
-            if let Err(e) = self.sk_client_tx.send(delta) {
-                log::trace!("Failed to broadcast MARPA target update: {}", e);
-            }
-        }
+        let target_api = tracker
+            .get_target(target_id)
+            .map(|target| active_target_to_api(target, request.radar_position.as_ref()));
+        self.send_targets(&request.radar_key, vec![(target_id, target_api)]);
 
         target_id
     }
@@ -813,12 +1072,16 @@ impl TrackerManager {
 
                 // Collect lost status updates
                 for id in &lost_ids {
-                    if let Some(target) = tracker.get_target(*id)
-                        && target.is_shown()
-                    {
-                        let radar_key = target.last_radar_key.clone();
+                    let Some(target) = tracker.get_target(*id) else {
+                        continue;
+                    };
+                    let radar_key = target.last_radar_key.clone();
+                    if target.is_shown() {
                         let api = active_target_to_api(target, target.last_radar_position.as_ref());
                         lost_updates.push((*id, radar_key, api));
+                    } else if target.was_shown_acquiring() {
+                        // Lost before it was confirmed: gone, for a client
+                        deletions.push((*id, radar_key));
                     }
                 }
 
@@ -840,12 +1103,16 @@ impl TrackerManager {
 
                     // Collect lost status updates
                     for id in &lost_ids {
-                        if let Some(target) = tracker.get_target(*id)
-                            && target.is_shown()
-                        {
+                        let Some(target) = tracker.get_target(*id) else {
+                            continue;
+                        };
+                        if target.is_shown() {
                             let api =
                                 active_target_to_api(target, target.last_radar_position.as_ref());
                             lost_updates.push((*id, radar_key.clone(), api));
+                        } else if target.was_shown_acquiring() {
+                            // Lost before it was confirmed: gone, for a client
+                            deletions.push((*id, radar_key.clone()));
                         }
                     }
 
@@ -903,35 +1170,21 @@ impl TrackerManager {
             self.sk_client_tx.receiver_count()
         );
 
-        let mut delta = SignalKDelta::new();
-        for (id, api) in targets {
-            delta.add_target_update(radar_key, id, Some(api));
-        }
-
-        if let Err(e) = self.sk_client_tx.send(delta) {
-            log::trace!("Failed to broadcast batched target update: {}", e);
-        }
+        let targets = targets
+            .into_iter()
+            .map(|(id, api)| (id, Some(api)))
+            .collect();
+        self.send_targets(radar_key, targets);
     }
 
     /// Broadcast a lost status update to SignalK
     fn broadcast_lost_update(&self, target_id: u64, radar_key: &str, target_api: ArpaTargetApi) {
-        let mut delta = SignalKDelta::new();
-        delta.add_target_update(radar_key, target_id, Some(target_api));
-
-        if let Err(e) = self.sk_client_tx.send(delta) {
-            log::trace!("Failed to broadcast lost status update: {}", e);
-        }
+        self.send_targets(radar_key, vec![(target_id, Some(target_api))]);
     }
 
-    /// Broadcast a deletion (null target) to SignalK
+    /// Broadcast a target deletion to SignalK
     fn broadcast_deletion(&self, target_id: u64, radar_key: &str) {
-        let mut delta = SignalKDelta::new();
-        delta.add_target_update(radar_key, target_id, None);
-
-        if let Err(e) = self.sk_client_tx.send(delta) {
-            log::trace!("Failed to broadcast target deletion: {}", e);
-        }
-
+        self.send_targets(radar_key, vec![(target_id, None)]);
         log::info!("Broadcast deletion for target {}", target_id);
     }
 }
@@ -954,15 +1207,15 @@ fn blob_to_polar(blob: &CompletedBlob, ctx: &SpokeContext) -> Option<(f64, f64)>
     // Heading offset = ctx.bearing - ctx.angle (in spokes)
     // True bearing of blob = blob.center_spoke + heading_offset
     let heading_offset = spoke_true_bearing as i32 - ctx.angle as i32;
-    let blob_true_bearing = (blob.center_spoke as i32 + heading_offset)
-        .rem_euclid(ctx.spokes_per_revolution as i32) as u16;
+    let blob_true_bearing =
+        (blob.center_spoke + heading_offset as f64).rem_euclid(ctx.spokes_per_revolution as f64);
 
     // Convert true bearing from spokes to radians
-    let bearing_rad = (blob_true_bearing as f64 / ctx.spokes_per_revolution as f64) * TAU;
+    let bearing_rad = (blob_true_bearing / ctx.spokes_per_revolution as f64) * TAU;
 
     // Calculate distance from pixel position
     let distance_m = if ctx.spoke_len > 0 {
-        (blob.center_pixel as f64 / ctx.spoke_len as f64) * ctx.range as f64
+        (blob.center_pixel / ctx.spoke_len as f64) * ctx.range as f64
     } else {
         0.0
     };
@@ -1037,34 +1290,27 @@ fn active_target_to_api(
     target: &super::tracker::ActiveTarget,
     radar_position: Option<&GeoPosition>,
 ) -> ArpaTargetApi {
-    let (bearing, distance) = if let Some(radar_pos) = radar_position {
-        let dlat = (target.position.lat() - radar_pos.lat()) * super::METERS_PER_DEGREE_LATITUDE;
-        let dlon = (target.position.lon() - radar_pos.lon())
-            * super::meters_per_degree_longitude(&radar_pos.lat());
-
-        let dist = (dlat * dlat + dlon * dlon).sqrt();
-        let bearing = dlon.atan2(dlat);
-        let bearing = if bearing < 0.0 {
-            bearing + TAU
-        } else {
-            bearing
-        };
-
-        (bearing, dist as i32)
-    } else {
-        (0.0, 0)
-    };
+    let (bearing, distance) = radar_position
+        .map(|radar| super::bearing_and_distance(radar, &target.position))
+        .unwrap_or((0.0, 0));
 
     // Use the target's actual status
     let status_str = target.status.as_str();
 
-    // Calculate CPA/TCPA if we have own-ship motion data
-    let danger = calculate_danger(target, radar_position);
+    // A target still being acquired has no course, speed or CPA to tell:
+    // its first few fixes may give any speed, and it may yet prove to be an
+    // echo of sea. Unknown motion is told apart from lying still (speed 0).
+    let settled = target.may_alarm();
 
-    // Motion is only included when we have computed SOG/COG.
-    // This distinguishes "unknown motion" (acquiring) from "stationary" (speed=0).
+    // Calculate CPA/TCPA if we have own-ship motion data
+    let danger = if settled {
+        calculate_danger(target, radar_position)
+    } else {
+        TargetDangerApi::unknown()
+    };
+
     let motion = match (target.sog, target.cog) {
-        (Some(speed), Some(course)) => Some(TargetMotionApi { course, speed }),
+        (Some(speed), Some(course)) if settled => Some(TargetMotionApi { course, speed }),
         _ => None,
     };
 
@@ -1081,6 +1327,7 @@ fn active_target_to_api(
         danger,
         acquisition: if target.is_manual { "manual" } else { "auto" }.to_string(),
         source_zone: target.source_zone,
+        zone_radar: target.source_zone.map(|_| target.zone_owner().to_string()),
         first_seen: millis_to_iso8601(target.first_seen),
         last_seen: millis_to_iso8601(target.last_update),
     }
@@ -1177,8 +1424,8 @@ mod tests {
         CompletedBlob {
             contour: vec![(center_spoke, center_pixel)],
             all_pixels: vec![(center_spoke, center_pixel)],
-            center_spoke,
-            center_pixel,
+            center_spoke: center_spoke as f64,
+            center_pixel: center_pixel as f64,
             spoke_extent: 1,
             pixel_extent: 1,
             size_meters,
@@ -1199,6 +1446,7 @@ mod tests {
             angle: bearing,
             max_target_speed_ms: SpokeContext::max_speed_from_mode(0), // Normal mode
             doppler_auto_track: false,
+            show_acquiring: false,
             stationary: false,
         }
     }
@@ -1585,6 +1833,7 @@ mod tests {
             max_target_speed_ms: max_speed,
             position_covariance: TEST_COV,
             source: CandidateSource::GuardZone(1),
+            has_doppler: false,
         };
 
         let mut tracker = super::super::tracker::TargetTracker::new_merged();
@@ -1600,6 +1849,7 @@ mod tests {
                 max_target_speed_ms: max_speed,
                 position_covariance: TEST_COV,
                 source: CandidateSource::GuardZone(1),
+                has_doppler: false,
             };
             tracker.process_candidate(c);
         }
@@ -1614,6 +1864,39 @@ mod tests {
         assert!(api.position.latitude.is_some());
         assert!(api.position.longitude.is_some());
         assert_eq!(api.acquisition, "auto");
+    }
+
+    #[test]
+    fn a_target_still_being_acquired_is_told_without_motion_or_cpa() {
+        let radar_pos = GeoPosition::new(52.0, 4.0);
+        let mut tracker = super::super::tracker::TargetTracker::new_merged();
+        tracker.set_show_acquiring(true);
+        let mut echo = |i: u64| {
+            tracker.process_candidate(super::super::tracker::TargetCandidate {
+                time: 1000 + i * 3000,
+                position: GeoPosition::new(52.001 + i as f64 * 0.0001, 4.001),
+                size_meters: 30.0,
+                radar_key: "test".to_string(),
+                radar_position: Some(radar_pos),
+                max_target_speed_ms: SpokeContext::max_speed_from_mode(0),
+                position_covariance: TEST_COV,
+                source: CandidateSource::GuardZone(1),
+                has_doppler: false,
+            });
+            let target = tracker.get_active_targets().next().unwrap();
+            active_target_to_api(target, Some(&radar_pos))
+        };
+
+        echo(0);
+        echo(1);
+        let acquiring = echo(2);
+        assert_eq!(acquiring.status, "acquiring");
+        assert!(acquiring.motion.is_none());
+        assert!(!acquiring.danger.is_dangerous);
+
+        let confirmed = (3..PROMOTING_HITS).map(&mut echo).last().unwrap();
+        assert_eq!(confirmed.status, "tracking");
+        assert!(confirmed.motion.is_some());
     }
 
     #[test]
@@ -1733,6 +2016,66 @@ mod tests {
                 "alert".to_string()
             )]
         );
+    }
+
+    /// A radar's "Show acquiring targets" control decides whether clients
+    /// hear of a target before it is confirmed, and turning it off takes
+    /// the acquiring targets they were shown away again.
+    #[test]
+    fn acquiring_targets_follow_the_radars_control() {
+        let (mut manager, rx) = make_test_manager_with_rx();
+        let position = GeoPosition::new(52.0, 4.0);
+        let hit = |manager: &mut TrackerManager, i: u64, show_acquiring: bool| {
+            let mut blob = make_blob(0, 256 - 2 * i as usize, 30.0);
+            blob.in_guard_zones = vec![1];
+            manager.process_blob(BlobMessage {
+                radar_key: "nav1".to_string(),
+                blob,
+                context: SpokeContext {
+                    show_acquiring,
+                    ..make_context(1000 + i * 3000, 0)
+                },
+            });
+            manager
+                .get_targets_api(Some("nav1"), Some(position))
+                .iter()
+                .map(|target| target.status.clone())
+                .collect::<Vec<_>>()
+        };
+
+        assert!(hit(&mut manager, 0, false).is_empty());
+        assert!(hit(&mut manager, 1, false).is_empty(), "control off");
+        assert_eq!(hit(&mut manager, 2, true), ["acquiring"], "control on");
+        assert!(hit(&mut manager, 3, false).is_empty(), "control off again");
+
+        // A radar in standby sends no echoes, only what it lacks
+        assert_eq!(hit(&mut manager, 4, true), ["acquiring"]);
+        manager.handle_input(TrackerInput::Inputs {
+            radar_key: "nav1".to_string(),
+            missing: MissingInputs::default(),
+            tracking_requested: true,
+            show_acquiring: false,
+        });
+        let listed = manager.get_targets_api(Some("nav1"), Some(position));
+        assert!(listed.is_empty(), "control off in standby");
+
+        // Turned on again in standby, the target is told at once: no
+        // revolution will come to do it
+        let told_before = rx.len();
+        manager.handle_input(TrackerInput::Inputs {
+            radar_key: "nav1".to_string(),
+            missing: MissingInputs::default(),
+            tracking_requested: true,
+            show_acquiring: true,
+        });
+        assert_eq!(rx.len(), told_before + 1, "control on in standby");
+
+        let withdrawn = drain_sk_deltas(rx)
+            .iter()
+            .map(|delta| serde_json::to_string(delta).unwrap())
+            .filter(|delta| delta.contains(".targets.") && delta.contains("null"))
+            .count();
+        assert_eq!(withdrawn, 2);
     }
 
     #[test]
@@ -2046,12 +2389,330 @@ mod tests {
         );
     }
 
+    /// Radars that share a tracker share its targets, and a client watches
+    /// one radar's path. Whichever radar saw a target or counts the
+    /// revolutions, each radar's client hears of it and hears when it goes.
+    #[test]
+    fn a_merged_target_comes_and_goes_under_every_radars_path() {
+        let (mut manager, rx) = make_test_manager_with_rx_mode(true);
+        // nav1 counts the revolutions; nav2 sees the target
+        manager.process_revolution("nav1", None);
+        feed_guard_zone_target(&mut manager, "nav2", 0, 1, PROMOTING_HITS);
+        manager.process_revolution("nav1", None);
+        let target_id = first_target_id(&manager, "nav2");
+        assert!(manager.delete_target("nav2", target_id));
+
+        let sent: Vec<String> = drain_sk_deltas(rx)
+            .iter()
+            .map(|delta| serde_json::to_string(delta).unwrap())
+            .collect();
+        for radar in ["nav1", "nav2"] {
+            let path = format!("radars.{radar}.targets.{target_id}");
+            let told = |gone: bool| {
+                sent.iter()
+                    .any(|delta| delta.contains(&path) && delta.contains("\"value\":null") == gone)
+            };
+            assert!(told(false), "{radar} is not told of the target: {sent:?}");
+            assert!(told(true), "{radar} is not told it is gone: {sent:?}");
+        }
+
+        // The guard zone is nav2's own: nav1's viewer must not sound for it
+        let with_zone = |radar: &str| {
+            let path = format!("radars.{radar}.targets.{target_id}");
+            sent.iter()
+                .flat_map(|delta| delta.split("{\"path\":"))
+                .any(|update| update.contains(&path) && update.contains("sourceZone"))
+        };
+        assert!(with_zone("nav2"), "{sent:?}");
+        assert!(!with_zone("nav1"), "{sent:?}");
+    }
+
+    /// One radar acquires a target in its zone and another confirms it in
+    /// its own: the zone reported and the alarm raised are both the
+    /// confirming radar's, from the first report on.
+    #[test]
+    fn a_merged_target_is_reported_in_the_zone_of_the_radar_that_confirms_it() {
+        let (mut manager, rx) = make_test_manager_with_rx_mode(true);
+        feed_guard_zone_target(&mut manager, "nav1", 0, 1, PROMOTING_HITS - 1);
+        hit_in_zone(&mut manager, "nav2", 0, 1, PROMOTING_HITS - 1);
+        let target_id = first_target_id(&manager, "nav1");
+
+        let deltas = drain_sk_deltas(rx);
+        assert_eq!(
+            notifications(&deltas),
+            vec![(
+                "notifications.radar.nav2.guardZone.1".to_string(),
+                "alert".to_string()
+            )]
+        );
+        let sent: Vec<String> = deltas
+            .iter()
+            .map(|delta| serde_json::to_string(delta).unwrap())
+            .collect();
+        let with_zone = |radar: &str| {
+            let path = format!("radars.{radar}.targets.{target_id}");
+            sent.iter()
+                .flat_map(|delta| delta.split("{\"path\":"))
+                .any(|update| update.contains(&path) && update.contains("sourceZone"))
+        };
+        assert!(with_zone("nav2"), "{sent:?}");
+        assert!(!with_zone("nav1"), "{sent:?}");
+    }
+
+    /// The distances at which the deltas last told each radar's clients
+    /// target `target_id` lies.
+    fn told_distances(deltas: &[SignalKDelta], target_id: u64) -> HashMap<String, i64> {
+        fn walk(value: &serde_json::Value, target_id: u64, told: &mut HashMap<String, i64>) {
+            match value {
+                serde_json::Value::Object(map) => {
+                    let path = map.get("path").and_then(|path| path.as_str());
+                    let radar = path.and_then(|path| {
+                        path.strip_prefix("radars.")?
+                            .strip_suffix(&format!(".targets.{target_id}"))
+                    });
+                    let distance = map
+                        .get("value")
+                        .and_then(|target| target.pointer("/position/distance"))
+                        .and_then(|distance| distance.as_i64());
+                    if let (Some(radar), Some(distance)) = (radar, distance) {
+                        told.insert(radar.to_string(), distance);
+                    }
+                    map.values().for_each(|inner| walk(inner, target_id, told));
+                }
+                serde_json::Value::Array(items) => {
+                    items.iter().for_each(|inner| walk(inner, target_id, told));
+                }
+                _ => {}
+            }
+        }
+        let mut told = HashMap::new();
+        for delta in deltas {
+            walk(&serde_json::to_value(delta).unwrap(), target_id, &mut told);
+        }
+        told
+    }
+
+    /// A target 500 m north of radar `south`, which shares its tracker with
+    /// radar `north`, whose antenna is 20 m further north.
+    fn target_north_of_two_antennas(manager: &mut TrackerManager) -> (u64, GeoPosition) {
+        let south = GeoPosition::new(52.0, 4.0);
+        let north = GeoPosition::new(
+            52.0 + 20.0 / crate::radar::target::METERS_PER_DEGREE_LATITUDE,
+            4.0,
+        );
+        let target_id = manager.process_marpa(MarpaRequest {
+            radar_key: "south".to_string(),
+            position: GeoPosition::new(
+                52.0 + 500.0 / crate::radar::target::METERS_PER_DEGREE_LATITUDE,
+                4.0,
+            ),
+            radar_position: Some(south),
+            time: 500,
+            size_meters: 30.0,
+        });
+        (target_id, north)
+    }
+
+    /// Radars that share a tracker each tell their clients how far a target
+    /// is from their own antenna (#1101).
+    #[test]
+    fn a_merged_target_is_told_from_each_radars_own_antenna() {
+        let (mut manager, rx) = make_test_manager_with_rx_mode(true);
+        let (target_id, north) = target_north_of_two_antennas(&mut manager);
+        manager.process_revolution("north", Some(north));
+
+        let told = told_distances(&drain_sk_deltas(rx), target_id);
+        assert!((499..=500).contains(&told["south"]), "{told:?}");
+        assert!((479..=480).contains(&told["north"]), "{told:?}");
+    }
+
+    /// A radar that has been silent may have moved on with the vessel: its
+    /// clients are told the distance from the antenna that reports.
+    #[test]
+    fn a_silent_merged_radar_is_told_from_the_reporting_antenna() {
+        let (mut manager, rx) = make_test_manager_with_rx_mode(true);
+        let (target_id, north) = target_north_of_two_antennas(&mut manager);
+        let long_ago = Instant::now().checked_sub(ANTENNA_FRESH * 2).unwrap();
+        manager.antennas.get_mut("south").unwrap().1 = long_ago;
+        manager.process_revolution("north", Some(north));
+
+        let told = told_distances(&drain_sk_deltas(rx), target_id);
+        assert!((479..=480).contains(&told["south"]), "{told:?}");
+        assert!((479..=480).contains(&told["north"]), "{told:?}");
+    }
+
+    /// A radar with its own tracker is told from the position it reports.
+    #[test]
+    fn a_radar_with_its_own_tracker_is_told_from_the_position_it_reports() {
+        let (mut manager, rx) = make_test_manager_with_rx_mode(false);
+        let (target_id, north) = target_north_of_two_antennas(&mut manager);
+        manager.process_revolution("south", Some(north));
+
+        let told = told_distances(&drain_sk_deltas(rx), target_id);
+        assert!((479..=480).contains(&told["south"]), "{told:?}");
+        assert!(!told.contains_key("north"), "{told:?}");
+    }
+
+    /// One Doppler-marked echo `distance` metres north of a radar whose
+    /// picture reaches `reach` metres, on sweep `sweep`.
+    fn doppler_echo(
+        manager: &mut TrackerManager,
+        radar_key: &str,
+        reach: u32,
+        distance: f64,
+        sweep: u64,
+    ) {
+        echo_of(manager, radar_key, reach, distance, sweep, true, &[]);
+    }
+
+    fn echo_of(
+        manager: &mut TrackerManager,
+        radar_key: &str,
+        reach: u32,
+        distance: f64,
+        sweep: u64,
+        doppler_auto_track: bool,
+        zones: &[u8],
+    ) {
+        let mut blob = make_blob(0, 0, 30.0);
+        blob.center_pixel = distance / f64::from(reach) * 512.0;
+        blob.in_guard_zones = zones.to_vec();
+        blob.has_doppler = true;
+        let mut context = make_context(1000 + sweep * 2500, 0);
+        context.range = reach;
+        context.doppler_auto_track = doppler_auto_track;
+        manager.process_blob(BlobMessage {
+            radar_key: radar_key.to_string(),
+            blob,
+            context,
+        });
+    }
+
+    /// The radar that last saw each target of the shared tracker.
+    fn merged_targets(manager: &TrackerManager) -> Vec<String> {
+        manager
+            .shared_tracker
+            .iter()
+            .flat_map(|tracker| tracker.get_active_targets())
+            .map(|target| target.last_radar_key.clone())
+            .collect()
+    }
+
+    /// Two ranges of one antenna both see a vessel 500 m out. She gets one
+    /// echo a sweep, from the short range, and is confirmed no sooner than
+    /// one radar would confirm her.
+    #[test]
+    fn a_vessel_two_merged_radars_see_gets_one_echo_a_sweep() {
+        let (mut manager, _rx) = make_test_manager_with_rx_mode(true);
+        for sweep in 0..3 {
+            doppler_echo(&mut manager, "short", 1000, 500.0, sweep);
+            doppler_echo(&mut manager, "long", 8000, 500.0, sweep);
+        }
+        assert_eq!(merged_targets(&manager), ["short"]);
+        let tracker = manager.shared_tracker.as_ref().unwrap();
+        let target = tracker.get_active_targets().next().unwrap();
+        assert_eq!(target.update_count, 3);
+        assert_eq!(target.status, TargetStatus::Acquiring);
+    }
+
+    /// An echo the long range sees beside a vessel within the short range's
+    /// picture starts no target: the short range did not see it.
+    #[test]
+    fn a_merged_radar_starts_no_target_in_water_a_finer_radar_covers() {
+        let (mut manager, _rx) = make_test_manager_with_rx_mode(true);
+        doppler_echo(&mut manager, "short", 1000, 500.0, 0);
+        doppler_echo(&mut manager, "long", 8000, 700.0, 0);
+        assert_eq!(merged_targets(&manager), ["short"]);
+    }
+
+    /// Past the short range's picture, and in its outer edge where an echo
+    /// is cut off, the long range tracks and the short range does not.
+    #[test]
+    fn the_radar_that_reaches_farther_has_the_water_beyond_the_finer_one() {
+        let (mut manager, _rx) = make_test_manager_with_rx_mode(true);
+        doppler_echo(&mut manager, "long", 8000, 3000.0, 0);
+        assert_eq!(merged_targets(&manager), ["long"]);
+
+        doppler_echo(&mut manager, "short", 1000, 980.0, 0);
+        assert_eq!(merged_targets(&manager), ["long"], "the edge is left");
+        doppler_echo(&mut manager, "long", 8000, 980.0, 0);
+        assert_eq!(merged_targets(&manager), ["long", "long"]);
+    }
+
+    /// A radar that stopped sweeping covers nothing: the other takes over.
+    #[test]
+    fn a_merged_radar_takes_over_the_water_of_one_that_fell_silent() {
+        let (mut manager, _rx) = make_test_manager_with_rx_mode(true);
+        doppler_echo(&mut manager, "short", 1000, 500.0, 0);
+        doppler_echo(&mut manager, "long", 8000, 700.0, 3);
+        assert_eq!(merged_targets(&manager), ["short"], "3 sweeps is 7.5 s");
+        doppler_echo(&mut manager, "long", 8000, 700.0, 5);
+        assert_eq!(merged_targets(&manager), ["long"], "the target is its");
+    }
+
+    /// Guard zones are each radar's own, and so is Doppler acquisition: an
+    /// echo is not left to a radar that would not acquire it.
+    #[test]
+    fn a_merged_radar_keeps_an_echo_the_finer_radar_would_not_acquire() {
+        let (mut manager, _rx) = make_test_manager_with_rx_mode(true);
+        echo_of(&mut manager, "short", 1000, 300.0, 0, false, &[]);
+        assert!(merged_targets(&manager).is_empty());
+        // The long range acquires by Doppler, the short range does not
+        doppler_echo(&mut manager, "long", 8000, 500.0, 0);
+        assert_eq!(merged_targets(&manager), ["long"]);
+        // The long range has a guard zone there
+        echo_of(&mut manager, "long", 8000, 800.0, 0, false, &[1]);
+        assert_eq!(merged_targets(&manager), ["long", "long"]);
+    }
+
+    /// Radars that each have their own tracker do not divide the water.
+    #[test]
+    fn radars_with_their_own_tracker_each_track_what_they_see() {
+        let (mut manager, _rx) = make_test_manager_with_rx_mode(false);
+        doppler_echo(&mut manager, "short", 1000, 500.0, 0);
+        doppler_echo(&mut manager, "long", 8000, 500.0, 0);
+        assert_eq!(manager.per_radar_trackers["short"].active_count(), 1);
+        assert_eq!(manager.per_radar_trackers["long"].active_count(), 1);
+    }
+
+    /// A lost target's alarm state is reset, but its zone stays that of the
+    /// radar it was announced on, whichever radar saw it last.
+    #[test]
+    fn a_lost_merged_target_keeps_its_zone_on_the_radar_that_owns_it() {
+        let (mut manager, _rx) = make_test_manager_with_rx_mode(true);
+        feed_guard_zone_target(&mut manager, "nav1", 0, 1, PROMOTING_HITS);
+        // nav1 has been silent for long enough that nav2 has its water
+        hit_in_zones(&mut manager, "nav2", 0, &[], PROMOTING_HITS + 3);
+        for _ in 0..LOST_REVOLUTION_COUNT {
+            manager.process_revolution("nav1", None);
+        }
+        let target_id = first_target_id(&manager, "nav1");
+        let target = manager
+            .shared_tracker
+            .as_ref()
+            .unwrap()
+            .get_target(target_id)
+            .unwrap();
+        assert_eq!(target.status, TargetStatus::Lost);
+        assert_eq!(target.last_radar_key, "nav2");
+        assert_eq!(target.zone_owner(), "nav1");
+
+        let zone_for = |radar: &str| {
+            manager
+                .get_targets_api(Some(radar), None)
+                .iter()
+                .find(|t| t.id == target_id)
+                .map(|t| t.source_zone)
+        };
+        assert_eq!(zone_for("nav1"), Some(Some(1)));
+        assert_eq!(zone_for("nav2"), Some(None));
+    }
+
     #[test]
     fn guard_zone_alarms_work_in_merged_mode() {
         // Merged mode routes every radar through one shared tracker, so
-        // occupancy is keyed by the radar that raised the target's alarm,
-        // or its last_radar_key before one is raised, rather than by
-        // which tracker it came from.
+        // occupancy is keyed by the radar whose zone the target holds
+        // rather than by which tracker it came from.
         let (mut manager, rx) = make_test_manager_with_rx_mode(true);
         feed_guard_zone_target(&mut manager, "nav1", 0, 1, PROMOTING_HITS);
 
@@ -2455,6 +3116,7 @@ mod tests {
                 max_target_speed_ms: max_speed,
                 position_covariance: TEST_COV,
                 source: CandidateSource::GuardZone(1),
+                has_doppler: false,
             });
         }
 
@@ -2474,6 +3136,7 @@ mod tests {
             max_target_speed_ms: max_speed,
             position_covariance: TEST_COV,
             source: CandidateSource::GuardZone(1),
+            has_doppler: false,
         });
 
         let target = tracker.get_active_targets().next().unwrap();
@@ -2603,11 +3266,13 @@ mod tests {
             radar_position: None,
             missing: without_heading(),
             tracking_requested: true,
+            show_acquiring: false,
         });
         manager.handle_input(TrackerInput::Inputs {
             radar_key: "nav1".to_string(),
             missing: MissingInputs::default(),
             tracking_requested: true,
+            show_acquiring: false,
         });
         assert_eq!(
             notifications(&drain_sk_deltas(rx)),

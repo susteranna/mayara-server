@@ -113,6 +113,8 @@ pub(crate) struct Radar {
     /// The settings asked of an emulated radar, to give it again
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub emulator_settings: Vec<crate::radar::settings::ControlValue>,
+    #[serde(default)]
+    pub arpa_show_acquiring: bool,
 }
 
 /// Where the answer to the telemetry question lives, so the user is asked
@@ -275,6 +277,10 @@ impl Persistence {
     pub(crate) fn new() -> Self {
         if crate::replay::is_active() {
             debug!("persistence disabled in pcap replay mode");
+            return Self::disabled(None);
+        }
+        if crate::radar::uses_tokio_spoke_clock() {
+            debug!("persistence disabled on a test's clock");
             return Self::disabled(None);
         }
         // A unit test that stores a radar must not write into the settings
@@ -698,6 +704,19 @@ impl Persistence {
             modified = true;
         }
 
+        // A run without ARPA has no such control, and its absence must not
+        // overwrite the saved choice.
+        if radar_info
+            .controls
+            .contains_key(&ControlId::ArpaShowAcquiring)
+        {
+            let arpa_show_acquiring = radar_info.controls.arpa_show_acquiring();
+            if radar.arpa_show_acquiring != arpa_show_acquiring {
+                radar.arpa_show_acquiring = arpa_show_acquiring;
+                modified = true;
+            }
+        }
+
         // Until the model is known there is no Doppler Auto Track control,
         // and its absence must not overwrite the saved choice.
         if radar_info
@@ -819,6 +838,7 @@ impl Persistence {
                     .set_exclusion_rect(&ControlId::ExclusionRect4, rect);
             }
             info.controls.set_arpa_max_speed(p.arpa_max_speed);
+            info.controls.set_arpa_show_acquiring(p.arpa_show_acquiring);
         }
     }
 }
@@ -1062,6 +1082,11 @@ mod tests {
     /// A radar as discovery finds it: with only the controls every radar of
     /// its brand has, before its model is known.
     fn found_radar() -> RadarInfo {
+        found_radar_started_with(&[])
+    }
+
+    /// The same, in a server started with these options.
+    fn found_radar_started_with(options: &[&str]) -> RadarInfo {
         use crate::radar::SharedRadars;
         use crate::radar::settings::SharedControls;
         use clap::Parser;
@@ -1070,7 +1095,7 @@ mod tests {
         const PIXEL_VALUES: u8 = 64;
         const SPOKES: usize = 2048;
         const SPOKE_LEN: usize = 1024;
-        let args = crate::Cli::parse_from(["mayara-server"]);
+        let args = crate::Cli::parse_from(["mayara-server"].iter().chain(options));
         let addr = SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), 10000);
         RadarInfo::new(
             &SharedRadars::new(),
@@ -1129,6 +1154,42 @@ mod tests {
             !p.config.radars[&info.key()].doppler_auto_track,
             "the user's later choice is saved, not undone"
         );
+    }
+
+    /// A run without ARPA has no "Show acquiring targets" control. It must
+    /// not undo the choice saved by a run that had one, and a run that has
+    /// one gets the choice back and can change it.
+    #[test]
+    fn show_acquiring_survives_a_run_without_arpa() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = persistence_at(dir.path().join("settings.json"));
+        let mut without_arpa = found_radar_started_with(&["--targets", "none"]);
+        let key = without_arpa.key();
+        assert!(
+            !without_arpa
+                .controls
+                .contains_key(&ControlId::ArpaShowAcquiring)
+        );
+        p.config.radars.insert(
+            key.clone(),
+            Radar {
+                arpa_show_acquiring: true,
+                ..Default::default()
+            },
+        );
+
+        p.update_info_from_persistence(&mut without_arpa);
+        p.store(&without_arpa);
+        assert!(p.config.radars[&key].arpa_show_acquiring);
+
+        let mut with_arpa = found_radar();
+        assert_eq!(with_arpa.key(), key);
+        p.update_info_from_persistence(&mut with_arpa);
+        assert!(with_arpa.controls.arpa_show_acquiring());
+
+        with_arpa.controls.set_arpa_show_acquiring(false);
+        p.store(&with_arpa);
+        assert!(!p.config.radars[&key].arpa_show_acquiring);
     }
 
     /// A radar removed and found again under the same key, as when an

@@ -45,6 +45,7 @@ import { TargetDataBoxes } from "./data-boxes.js";
 import { COURSE_PATHS, routeId, routePoints, coursePlot } from "./route.js";
 import { startTourIfFirstVisit } from "./tour.js";
 import { BannerDismissal } from "./status-banner.js";
+import { silentAisVessels } from "./ais-age.js";
 import "./app-dock.js";
 
 var webSocket;
@@ -65,6 +66,16 @@ function reconnectDelay(attempts) {
   return Math.min(RECONNECT_BASE_MS * Math.pow(2, attempts), RECONNECT_MAX_MS);
 }
 const aisVesselState = new Map(); // mmsi → aggregated vessel snapshot
+
+// No server says when a vessel is gone, so one that is heard of no more is
+// taken off the picture here.
+const AIS_AGE_CHECK_MS = 30000;
+setInterval(() => {
+  for (const mmsi of silentAisVessels(aisVesselState, Date.now())) {
+    aisVesselState.delete(mmsi);
+    if (ppi) ppi.removeAisVessel(mmsi);
+  }
+}, AIS_AGE_CHECK_MS);
 // Own-ship identifiers learned from Signal K's REST snapshot (`tree.self`)
 // and via the vessel.mmsi field. Deltas matching either are dropped so the
 // operator's own MMSI never shows up as an AIS target on top of own ship.
@@ -824,6 +835,7 @@ async function primeAisFromRestSnapshot() {
       if (nav?.headingTrue?.value != null)
         agg.heading = nav.headingTrue.value;
       if (!agg.position) continue;
+      agg.lastSeen = Date.now();
       aisVesselState.set(mmsi, agg);
       if (ppi) ppi.updateAisVessel(mmsi, agg);
     }
@@ -928,6 +940,11 @@ function handleAisDelta(context, update) {
       break;
     }
 
+    // Only a position says the vessel is still there: its name or
+    // dimensions come on their own and say nothing of where it is now.
+    if (leafPath === "navigation.position" || agg.lastSeen === undefined) {
+      agg.lastSeen = Date.now();
+    }
     aisVesselState.set(mmsi, agg);
     if (ppi) {
       ppi.updateAisVessel(mmsi, agg);
@@ -2105,6 +2122,7 @@ function controlUpdate(controlId, value) {
         ppi.removeTarget(targetId);
       }
       knownTargets.clear();
+      announcedTargets.clear();
     } else {
       const control = getControl(controlId);
       powerState = "off";
@@ -2160,7 +2178,12 @@ function controlUpdate(controlId, value) {
   }
 }
 
-// Track known targets to detect new acquisitions
+// Targets already announced by sound. A target is announced when it is first
+// reported as tracked, not while the server is still acquiring it: most
+// acquiring targets are withdrawn again within seconds.
+const announcedTargets = new Set();
+
+// Targets on the display, to clear them when the radar disconnects
 const knownTargets = new Set();
 
 // Handle stream messages (targets, navigation, etc.)
@@ -2182,17 +2205,18 @@ function handleStreamMessage(path, value) {
           // Target lost
           ppi.removeTarget(targetId);
           knownTargets.delete(targetId);
+          announcedTargets.delete(targetId);
         } else {
-          // Check if this is a NEW automatic target (guard zone detection)
-          if (!knownTargets.has(targetId) && value.sourceZone) {
-            // Play audio alert for the specific guard zone
+          knownTargets.add(targetId);
+          if (value.status === "tracking" && !announcedTargets.has(targetId)) {
+            announcedTargets.add(targetId);
+            // Play audio alert for the guard zone that acquired it
             if (value.sourceZone === 1) {
               playAudioAlert("guard_zone_1");
             } else if (value.sourceZone === 2) {
               playAudioAlert("guard_zone_2");
             }
           }
-          knownTargets.add(targetId);
 
           // Target update
           ppi.updateTarget(targetId, value);

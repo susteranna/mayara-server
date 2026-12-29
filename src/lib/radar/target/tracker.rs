@@ -55,13 +55,56 @@ pub(super) const MIN_UPDATES_FOR_TRACKING: u32 = 6;
 /// steady motion before it is confirmed, as their RMS distance from the best
 /// straight track in standard deviations of measurement error.
 ///
-/// A vessel strays by measurement error alone, so by about 1, and by more
-/// than this in one window out of ten. A track that hops between the echoes
-/// of a reef or of moored boats, and so shows 20-50 knots where nothing
-/// moves (#849), mostly strays by 2 to 4. Scored on the recordings in
+/// A vessel strays by measurement error alone, and its fixes, each the mean
+/// of an echo's samples, are steadier than that error is taken to be: it
+/// mostly strays by less than 1. A track that hops between the echoes of a
+/// reef or of moored boats, and so shows 20-50 knots where nothing moves
+/// (#849), mostly strays by 2 to 4. Scored on the recordings in
 /// `tests/arpa`: a higher limit lets more of those through, a lower one
 /// starts to delay real vessels.
-const MAX_MISFIT_SIGMAS: f64 = 1.3;
+const MAX_MISFIT_SIGMAS: f64 = 0.9;
+
+/// The share of a Doppler-acquired target's last
+/// [`MIN_UPDATES_FOR_TRACKING`] fixes that the radar must have marked as
+/// approaching or receding before the target is confirmed.
+///
+/// A buoy, a beacon or a moored boat is marked in a sweep now and then, and
+/// one such sweep starts a target on it that would then follow its echo for
+/// as long as it stands there. A vessel under way is marked in most sweeps.
+/// On the Lauwersoog recordings in `tests/arpa` three tracks in four were of
+/// the first kind.
+///
+/// Breaking waves are marked more often than a buoy, in one to four sweeps
+/// in ten on those recordings, where the vessels were marked in every sweep
+/// while they were acquired. At a half, a target on waves was confirmed as
+/// soon as three of six sweeps happened to be marked; this asks for five.
+const MIN_DOPPLER_FIX_SHARE: f64 = 0.8;
+
+/// Echoes after which a Doppler-acquired target that is still not confirmed
+/// is given up, if the radar marked fewer than
+/// [`MIN_DOPPLER_SHARE_TO_GO_ON`] of them all as approaching or receding.
+///
+/// Such a target is on something that mostly stands still. Left alone it
+/// follows that echo for as long as it is there, minutes on the Lauwersoog
+/// recordings, waiting for a run of marked sweeps to confirm it. Given up,
+/// the next marked echo starts a new target, which a vessel that then gets
+/// under way confirms at once.
+const UPDATES_TO_JUDGE_DOPPLER: u32 = 8;
+
+/// See [`UPDATES_TO_JUDGE_DOPPLER`].
+const MIN_DOPPLER_SHARE_TO_GO_ON: f64 = 0.5;
+
+/// Echoes after which clients are told of a target that is still being
+/// acquired.
+///
+/// A target is confirmed on its sixth echo at the earliest, a quarter of a
+/// minute on a radar that turns in 2.5 s, and until then a vessel entering
+/// a guard zone showed nothing at all. With the control "Show acquiring
+/// targets" on, it is shown from its third echo as
+/// acquiring: without course, speed or CPA, and raising no alarm. Earlier
+/// is too many: every echo in a guard zone starts a target, most of those
+/// get no second echo, and on waves many get a second and no third.
+const MIN_UPDATES_TO_SHOW: u32 = 3;
 
 /// Minimum number of updates before a target can be considered stationary.
 ///
@@ -112,6 +155,44 @@ const MAX_MATCH_COAST_S: f64 = 10.0;
 
 /// [`MAX_MATCH_COAST_S`] in milliseconds, the unit target timestamps use.
 const MAX_MATCH_COAST_MS: u64 = (MAX_MATCH_COAST_S * 1000.0) as u64;
+
+/// Two echoes one radar gives a target within this time are of one sweep, and
+/// the target takes only the one that fits it best. Under half a turn of the
+/// fastest antenna, 60 rpm, and far longer than the antenna takes to sweep a
+/// gate.
+const SAME_SWEEP_MS: u64 = 500;
+
+/// A confirmed target's turn is judged only over a leg at least this many
+/// standard deviations of the echo's position long.
+const MIN_TURN_LEG_SIGMAS: f64 = 2.0;
+
+/// A target is gated by its own speed from this many echoes on. Until then
+/// its next echo may lie anywhere ARPA Max Speed could have taken it, which
+/// on a reef or a breakwater is the next echo along: a young target allowed
+/// that for all six sweeps hops from one to the next and is confirmed as a
+/// vessel making 10 or 20 m/s. Three echoes are two steps, enough for the
+/// filter to have a speed.
+const MIN_UPDATES_FOR_OWN_SPEED: u32 = 3;
+
+/// How far in range (metres) and bearing (degrees) from a confirmed target
+/// an echo is taken for that target's own, received through a side lobe of
+/// the antenna, and starts no target.
+///
+/// A strong echo is also received, weaker, when the antenna points a few
+/// degrees past the vessel: a second echo at the very same range, to one
+/// side. On the Lauwersoog departure recording the ferry had one in three
+/// sweeps of four, 3.5-5.4 degrees off and within 20 m of her own echo's
+/// range, and it was tracked beside her for ten minutes. The range margin
+/// is wider than that because a target's position is the middle of an echo
+/// that may be 200 m deep.
+///
+/// The cost: a second vessel is not acquired for as long as it stays at
+/// the range of a confirmed one and this close in bearing. A target that
+/// exists is not affected, whatever it passes.
+const SIDE_LOBE_RANGE_M: f64 = 60.0;
+
+/// See [`SIDE_LOBE_RANGE_M`].
+const SIDE_LOBE_BEARING_DEG: f64 = 7.0;
 
 /// Maximum COG difference (radians) for two close-by candidate targets
 /// to be treated as duplicates. Two real vessels close together (a tug
@@ -200,13 +281,18 @@ pub struct TargetCandidate {
     pub position_covariance: PositionCovariance,
     /// How this candidate was detected
     pub source: CandidateSource,
+    /// Whether enough of the echo approaches or recedes for the radar to
+    /// have marked it
+    pub has_doppler: bool,
 }
 
 /// One measured position of a target
+#[derive(Clone)]
 struct Fix {
     time: u64,
     position: GeoPosition,
     covariance: PositionCovariance,
+    has_doppler: bool,
 }
 
 impl Fix {
@@ -215,6 +301,7 @@ impl Fix {
             time: candidate.time,
             position: candidate.position,
             covariance: candidate.position_covariance,
+            has_doppler: candidate.has_doppler,
         }
     }
 }
@@ -264,6 +351,44 @@ fn steady_motion_misfit(fixes: &VecDeque<Fix>) -> f64 {
     (chi_squared / degrees_of_freedom).sqrt()
 }
 
+/// What an echo changes in a target when it updates it
+struct Motion {
+    position: GeoPosition,
+    prev_position: Option<GeoPosition>,
+    fixes: VecDeque<Fix>,
+    size_meters: f64,
+    sog: Option<f64>,
+    cog: Option<f64>,
+    motion_model: Box<dyn MotionModel>,
+    last_update: u64,
+    update_count: u32,
+    doppler_updates: u32,
+    status: TargetStatus,
+    confirmed: bool,
+    last_radar_key: String,
+    last_radar_position: Option<GeoPosition>,
+}
+
+impl Clone for Motion {
+    fn clone(&self) -> Self {
+        Motion {
+            fixes: self.fixes.clone(),
+            motion_model: self.motion_model.clone_box(),
+            last_radar_key: self.last_radar_key.clone(),
+            ..*self
+        }
+    }
+}
+
+/// The echo a target was last given
+struct TakenEcho {
+    /// Where the echo lay in the target's gate; see [`gate_position`]
+    fit: f64,
+    /// The target as it was before the echo, `None` for the echo that
+    /// created it
+    before: Option<Motion>,
+}
+
 /// A confirmed target being actively tracked
 pub struct ActiveTarget {
     /// Unique target ID
@@ -297,6 +422,9 @@ pub struct ActiveTarget {
     pub status: TargetStatus,
     /// Whether target was manually or automatically acquired
     pub is_manual: bool,
+    /// Whether clients are told of this target while it is still being
+    /// acquired; the tracker keeps it to its own setting
+    shown_acquiring: bool,
     /// Guard zone (1 or 2) this target occupies: the zone that acquired it,
     /// or the last zone a tracked target was announced entering
     pub source_zone: Option<u8>,
@@ -309,13 +437,25 @@ pub struct ActiveTarget {
     /// Whether `clicked_in_zones` still waits for the first echo from
     /// `click_radar`, which tells the zones the target was clicked in
     pub awaiting_click_echo: bool,
-    /// Radar whose alarm announced this target in `source_zone`. The target
-    /// holds that radar's zone occupied even when another radar of a merged
-    /// set saw it last; cleared when it goes Lost, so a target found again in
-    /// that zone alarms again
-    pub zone_alarm_radar: Option<String>,
+    /// Radar whose guard zone `source_zone` is: the one that acquired the
+    /// target in it, or that last raised the alarm for it. The target holds
+    /// that radar's zone even when another radar of a merged set saw it
+    /// last, and after it is lost
+    pub zone_radar: Option<String>,
+    /// Whether the alarm for `source_zone` has announced this target; reset
+    /// when it goes Lost, so a target found again in that zone alarms again
+    pub zone_announced: bool,
     /// Reached Tracking at least once: confirmed, whatever its status now
     pub confirmed: bool,
+    /// Acquired because its echo approached or receded, not by a guard zone
+    /// or by hand
+    by_doppler: bool,
+    /// How many of the `update_count` echoes the radar marked as approaching
+    /// or receding
+    doppler_updates: u32,
+    /// The echo that made `last_update`, which a better one of the same
+    /// sweep may still replace
+    taken: Option<TakenEcho>,
     /// Key of radar that last updated this target (for Signal K broadcast path)
     pub last_radar_key: String,
     /// Position of radar that last updated this target (for bearing/distance calculation)
@@ -354,17 +494,115 @@ impl ActiveTarget {
             last_update_revolution: 0, // Will be set by tracker on first update
             lost_revolution: u64::MAX,
             update_count: 1,
+            doppler_updates: u32::from(candidate.has_doppler),
             status: TargetStatus::Acquiring,
             is_manual,
+            shown_acquiring: false,
             source_zone,
             clicked_in_zones: [false; GUARD_ZONE_COUNT as usize],
             click_radar: is_manual.then(|| candidate.radar_key.clone()),
             awaiting_click_echo: is_manual,
-            zone_alarm_radar: None,
+            zone_radar: source_zone.map(|_| candidate.radar_key.clone()),
+            zone_announced: false,
             confirmed: false,
+            by_doppler: candidate.source == CandidateSource::Doppler,
+            // A click is no echo: the echo under it, though it arrive in
+            // the same sweep, is the target's first
+            taken: (!is_manual).then_some(TakenEcho {
+                fit: 0.0,
+                before: None,
+            }),
             last_radar_key: candidate.radar_key.clone(),
             last_radar_position: candidate.radar_position,
         }
+    }
+
+    fn motion(&self) -> Motion {
+        Motion {
+            position: self.position,
+            prev_position: self.prev_position,
+            fixes: self.fixes.clone(),
+            size_meters: self.size_meters,
+            sog: self.sog,
+            cog: self.cog,
+            motion_model: self.motion_model.clone_box(),
+            last_update: self.last_update,
+            update_count: self.update_count,
+            doppler_updates: self.doppler_updates,
+            status: self.status,
+            confirmed: self.confirmed,
+            last_radar_key: self.last_radar_key.clone(),
+            last_radar_position: self.last_radar_position,
+        }
+    }
+
+    fn set_motion(&mut self, motion: Motion) {
+        self.position = motion.position;
+        self.prev_position = motion.prev_position;
+        self.fixes = motion.fixes;
+        self.size_meters = motion.size_meters;
+        self.sog = motion.sog;
+        self.cog = motion.cog;
+        self.motion_model = motion.motion_model;
+        self.last_update = motion.last_update;
+        self.update_count = motion.update_count;
+        self.doppler_updates = motion.doppler_updates;
+        self.status = motion.status;
+        self.confirmed = motion.confirmed;
+        self.last_radar_key = motion.last_radar_key;
+        self.last_radar_position = motion.last_radar_position;
+    }
+
+    /// The echo this target took earlier in the sweep `candidate` belongs
+    /// to, if it took one.
+    fn taken_in_sweep_of(&self, candidate: &TargetCandidate) -> Option<&TakenEcho> {
+        self.taken.as_ref().filter(|_| {
+            candidate.radar_key == self.last_radar_key
+                && candidate.time.abs_diff(self.last_update) < SAME_SWEEP_MS
+        })
+    }
+
+    /// Update the target with `candidate`, which lies at `fit` in its gate.
+    /// If the target already took an echo of this sweep, `candidate` takes
+    /// its place: the caller has found it the better fit. Returns false if
+    /// the update is rejected, which leaves the target as it was.
+    fn take(&mut self, candidate: &TargetCandidate, fit: f64) -> bool {
+        let replaced = self
+            .taken_in_sweep_of(candidate)
+            .is_some_and(|taken| taken.before.is_some());
+        let before = if replaced {
+            let taken = self.taken.take().expect("an echo to replace");
+            let before = taken.before.expect("the target before that echo");
+            let with_first_echo = self.motion();
+            let first_echo_confirmed = self.confirmed && !before.confirmed;
+            self.set_motion(before.clone());
+            if !self.update(candidate) {
+                self.set_motion(with_first_echo);
+                self.taken = Some(TakenEcho {
+                    fit: taken.fit,
+                    before: Some(before),
+                });
+                return false;
+            }
+            // Clients were told of a target the first echo confirmed
+            if first_echo_confirmed && !self.confirmed {
+                self.status = TargetStatus::Tracking;
+                self.confirmed = true;
+                self.fixes.clear();
+            }
+            before
+        } else {
+            let before = self.motion();
+            if !self.update(candidate) {
+                return false;
+            }
+            before
+        };
+        self.taken = Some(TakenEcho {
+            fit,
+            before: Some(before),
+        });
+        true
     }
 
     /// Update target with new candidate position.
@@ -404,7 +642,15 @@ impl ActiveTarget {
             if turn < -180.0 {
                 turn += 360.0;
             }
-            if turn.abs() > MAX_TURN_ANGLE_DEG {
+            // The course from the last echo to this one means something only
+            // over a leg longer than the echoes can be out. A vessel making
+            // 30 m a sweep at 3 km, where an echo's centre wanders by more,
+            // would be seen to turn about at random. A target still being
+            // acquired gets no such allowance: clutter turns about too.
+            let leg = calculate_distance(&self.position, &candidate.position);
+            let PositionCovariance { nn, ee, .. } = candidate.position_covariance;
+            let judged = !self.confirmed || leg > MIN_TURN_LEG_SIGMAS * nn.max(ee).sqrt();
+            if judged && turn.abs() > MAX_TURN_ANGLE_DEG {
                 log::debug!(
                     "Target {}: rejecting update - turn {:.1}° at {:.1} m/s (Kalman)",
                     self.id,
@@ -434,6 +680,7 @@ impl ActiveTarget {
         self.size_meters = candidate.size_meters;
         self.last_update = candidate.time;
         self.update_count += 1;
+        self.doppler_updates += u32::from(candidate.has_doppler);
         self.last_radar_key = candidate.radar_key.clone();
         self.last_radar_position = candidate.radar_position;
 
@@ -458,7 +705,27 @@ impl ActiveTarget {
     /// Whether the target moves like one object. A confirmed target has shown
     /// that it does, and may turn; a manual one is the user's own choice.
     fn moves_steadily(&self) -> bool {
-        self.confirmed || self.is_manual || steady_motion_misfit(&self.fixes) <= MAX_MISFIT_SIGMAS
+        self.confirmed
+            || self.is_manual
+            || (steady_motion_misfit(&self.fixes) <= MAX_MISFIT_SIGMAS && self.keeps_its_doppler())
+    }
+
+    /// Whether a target that Doppler acquired went on approaching or
+    /// receding; see [`MIN_DOPPLER_FIX_SHARE`].
+    fn keeps_its_doppler(&self) -> bool {
+        let marked = self.fixes.iter().filter(|f| f.has_doppler).count();
+        !self.by_doppler || marked as f64 >= MIN_DOPPLER_FIX_SHARE * self.fixes.len() as f64
+    }
+
+    /// Whether a target that Doppler acquired has been followed long enough
+    /// without being confirmed, on echoes that mostly stood still, to be
+    /// given up; see [`UPDATES_TO_JUDGE_DOPPLER`].
+    fn has_lost_its_doppler(&self) -> bool {
+        self.by_doppler
+            && !self.confirmed
+            && !self.is_manual
+            && self.update_count >= UPDATES_TO_JUDGE_DOPPLER
+            && (self.doppler_updates as f64) < MIN_DOPPLER_SHARE_TO_GO_ON * self.update_count as f64
     }
 
     /// Predict position at given time using motion model
@@ -466,10 +733,36 @@ impl ActiveTarget {
         self.motion_model.predict(time)
     }
 
-    /// Whether clients are told about this target: one the user acquired, or
-    /// one that has been confirmed. A candidate that dies young is never
-    /// seen by a client and never alarms.
+    /// Whether clients are told about this target: one the user acquired,
+    /// one that has been confirmed, or, where acquiring targets are shown,
+    /// one with enough echoes; see [`MIN_UPDATES_TO_SHOW`].
+    ///
+    /// A target that loses its echo while still being acquired is shown no
+    /// longer: "lost" is for a target that was tracked.
     pub fn is_shown(&self) -> bool {
+        self.may_alarm() || (self.is_past_its_first_echo() && self.status != TargetStatus::Lost)
+    }
+
+    /// Whether clients were told of this target while it was being acquired
+    /// and never confirmed, so that they are to be told when it is gone.
+    pub fn was_shown_acquiring(&self) -> bool {
+        !self.may_alarm() && self.is_past_its_first_echo()
+    }
+
+    fn is_past_its_first_echo(&self) -> bool {
+        self.shown_acquiring && self.update_count >= MIN_UPDATES_TO_SHOW
+    }
+
+    /// The radar whose guard zone `source_zone` is.
+    pub fn zone_owner(&self) -> &str {
+        self.zone_radar.as_deref().unwrap_or(&self.last_radar_key)
+    }
+
+    /// Whether this target may raise an alarm, and has a course, speed and
+    /// CPA worth telling: one the user acquired, or one that has been
+    /// confirmed. A target still being acquired may be an echo of sea or of
+    /// a reef, and its speed anything.
+    pub fn may_alarm(&self) -> bool {
         self.is_manual || self.confirmed
     }
 
@@ -485,6 +778,108 @@ impl ActiveTarget {
     /// Update the revolution count when target was last seen
     fn set_last_update_revolution(&mut self, revolution: u64) {
         self.last_update_revolution = revolution;
+    }
+}
+
+/// What [`TargetTracker::match_active_target`] found a candidate to be
+enum Association {
+    /// The echo of this target, at this position in its gate
+    Target(u64, f64),
+    /// A second echo of a target that already has a better one this sweep
+    Covered,
+    /// No target's echo
+    None,
+}
+
+/// The speed a target's gate allows for: its own once it has shown one, and
+/// `None`, for any speed up to ARPA Max Speed, before that.
+fn gate_speed(sog: Option<f64>, confirmed: bool, update_count: u32) -> Option<f64> {
+    sog.filter(|_| confirmed || update_count >= MIN_UPDATES_FOR_OWN_SPEED)
+}
+
+/// Where `candidate` lies in the gate of a target last updated at
+/// `last_update`: 0 at the position `model` predicts, 1 on the gate. `sog` is
+/// the speed the gate allows for; see [`gate_speed`].
+fn gate_position(
+    candidate: &TargetCandidate,
+    sight: Option<f64>,
+    model: &dyn MotionModel,
+    last_update: u64,
+    sog: Option<f64>,
+) -> f64 {
+    // Stop coasting the association at MAX_MATCH_COAST_S: both the
+    // dead-reckoned position the gate is centred on and the gate's
+    // own radius. Capping only the radius would leave a mature
+    // track predicting kilometres down its old course, where it
+    // would happily adopt whatever vessel it landed on.
+    let match_time = candidate.time.min(last_update + MAX_MATCH_COAST_MS);
+    let predicted_pos = model.predict(match_time);
+    let delta_time_s = (match_time.saturating_sub(last_update)) as f64 / 1000.0;
+
+    // How far the target itself could have travelled since it was
+    // last seen: one with a speed of its own not much faster than that,
+    // a new one at up to ARPA Max Speed. The 1.5
+    // multiplier covers prediction error while it manoeuvres. This
+    // term is the same in every direction.
+    //
+    // An echo that may be own ship's must fit the target's own motion
+    // as it is: with no speed it might have gained, and without the
+    // floor that lets a slow track's echo wander. Either would let it
+    // pull a boat moored 40 m off onto own ship, the gain only after
+    // a missed sweep. A vessel coming alongside carries its own speed
+    // and still fits.
+    let own_ship = candidate.source == CandidateSource::OwnShip;
+    let speed = if own_ship {
+        sog.unwrap_or(0.0).min(candidate.max_target_speed_ms)
+    } else {
+        match sog {
+            Some(sog) => (sog + MAX_SPEED_GAIN_MS).min(candidate.max_target_speed_ms),
+            None => candidate.max_target_speed_ms,
+        }
+    };
+    let floor = if own_ship { 0.0 } else { MIN_MATCH_DISTANCE_M };
+    let travel = speed * delta_time_s * MATCH_DISTANCE_SPEED_MULTIPLIER;
+
+    match sight {
+        Some(bearing) => {
+            // ...plus how far the measurement itself could be out,
+            // which is a different distance along the beam than
+            // across it. Beyond a few hundred metres the cross-range
+            // term dominates: at 5 km a beam width is around 450 m,
+            // while the range is still good to a few metres. A
+            // circle wide enough for the one is far too loose for
+            // the other.
+            let radial =
+                travel + GATE_SIGMAS * candidate.position_covariance.variance_along(bearing).sqrt();
+            let cross = travel
+                + GATE_SIGMAS
+                    * candidate
+                        .position_covariance
+                        .variance_along(bearing + FRAC_PI_2)
+                        .sqrt();
+            let (offset_radial, offset_cross) =
+                resolve_offset(&predicted_pos, &candidate.position, bearing);
+
+            ellipse_position(
+                offset_radial,
+                offset_cross,
+                radial.max(floor),
+                cross.max(floor),
+            )
+        }
+        None => {
+            // No radar position, so no line of sight to orient the
+            // ellipse on. Fall back to a circle sized by the largest
+            // axis of the measurement error.
+            let sigma = candidate
+                .position_covariance
+                .nn
+                .max(candidate.position_covariance.ee)
+                .sqrt();
+            let radius = (travel + GATE_SIGMAS * sigma).max(floor);
+            let distance = calculate_distance(&predicted_pos, &candidate.position);
+            (distance / radius).powi(2)
+        }
     }
 }
 
@@ -525,6 +920,9 @@ pub struct TargetTracker {
     revolution_count: u64,
     /// Statistics for current revolution
     stats: TrackerStats,
+    /// Whether clients are told of targets still being acquired; the
+    /// control "Show acquiring targets"
+    show_acquiring: bool,
 }
 
 impl TargetTracker {
@@ -537,6 +935,7 @@ impl TargetTracker {
             max_id_offset: RADAR_ID_MULTIPLIER - 1,
             revolution_count: 0,
             stats: TrackerStats::default(),
+            show_acquiring: false,
         }
     }
 
@@ -549,7 +948,28 @@ impl TargetTracker {
             max_id_offset: RADAR_ID_MULTIPLIER - 1,
             revolution_count: 0,
             stats: TrackerStats::default(),
+            show_acquiring: false,
         }
+    }
+
+    /// Whether clients are told of targets still being acquired.
+    pub fn shows_acquiring(&self) -> bool {
+        self.show_acquiring
+    }
+
+    /// Start or stop telling clients of targets still being acquired.
+    /// Returns the targets clients had been told of and are now to forget,
+    /// each with the radar that last saw it.
+    pub fn set_show_acquiring(&mut self, show: bool) -> Vec<(u64, String)> {
+        self.show_acquiring = show;
+        let mut withdrawn = Vec::new();
+        for target in self.active_targets.values_mut() {
+            if !show && target.was_shown_acquiring() && target.status != TargetStatus::Lost {
+                withdrawn.push((target.id, target.last_radar_key.clone()));
+            }
+            target.shown_acquiring = show;
+        }
+        withdrawn
     }
 
     /// Generate next target ID
@@ -575,7 +995,10 @@ impl TargetTracker {
         self.revolution_count
     }
 
-    pub fn complete_revolution(&mut self) {
+    ///
+    /// Returns the targets it gave up that clients were told of, each with
+    /// the radar that last saw it: they are to be told that it is gone.
+    pub fn complete_revolution(&mut self) -> Vec<(u64, String)> {
         self.revolution_count += 1;
 
         // Count targets by status
@@ -591,7 +1014,19 @@ impl TargetTracker {
             .count();
 
         // Merge duplicate targets before logging final counts
-        self.deduplicate_targets();
+        let mut given_up = self.deduplicate_targets();
+        given_up.extend(
+            self.active_targets
+                .values()
+                .filter(|target| target.has_lost_its_doppler())
+                .map(|target| target.id),
+        );
+        let gone = given_up
+            .into_iter()
+            .filter_map(|id| self.active_targets.remove(&id))
+            .filter(|target| target.is_shown() || target.was_shown_acquiring())
+            .map(|target| (target.id, target.last_radar_key))
+            .collect();
 
         // Log statistics
         log::info!(
@@ -605,6 +1040,7 @@ impl TargetTracker {
 
         // Reset stats
         self.stats = TrackerStats::default();
+        gone
     }
 
     /// Merge duplicate targets that are within DUPLICATE_MERGE_DISTANCE_M
@@ -623,7 +1059,9 @@ impl TargetTracker {
     /// differ by more than `DEDUP_MAX_COG_DIFF_RAD` — that's the
     /// signature of two real tracks rather than blob fragmentation
     /// from one vessel.
-    fn deduplicate_targets(&mut self) {
+    ///
+    /// Returns the targets to remove.
+    fn deduplicate_targets(&self) -> Vec<u64> {
         let ids: Vec<u64> = self.active_targets.keys().copied().collect();
         let mut to_remove: Vec<u64> = Vec::new();
 
@@ -707,9 +1145,7 @@ impl TargetTracker {
             }
         }
 
-        for id in to_remove {
-            self.active_targets.remove(&id);
-        }
+        to_remove
     }
 
     /// Check for timed out targets.
@@ -762,7 +1198,7 @@ impl TargetTracker {
                 if revolutions_since_update >= lost_revolutions {
                     target.status = TargetStatus::Lost;
                     target.lost_revolution = current_revolution;
-                    target.zone_alarm_radar = None;
+                    target.zone_announced = false;
                     lost_ids.push(*id);
                     log::info!(
                         "Target {} marked as lost after {} revolutions without update{}",
@@ -790,13 +1226,17 @@ impl TargetTracker {
         self.stats.candidates_processed += 1;
 
         // 1. Try to match against active targets (including those in Acquiring status)
-        if let Some(target_id) = self.match_active_target(&candidate)
+        let association = self.match_active_target(&candidate);
+        if let Association::Covered = association {
+            return ProcessResult::Ignored;
+        }
+        if let Association::Target(target_id, fit) = association
             && let Some(target) = self.active_targets.get_mut(&target_id)
         {
             let was_confirmed = target.confirmed;
 
             // Update may return false if the maneuver is rejected as implausible
-            if !target.update(&candidate) {
+            if !target.take(&candidate, fit) {
                 // Rejected - don't count as match, let it potentially create new target
                 log::debug!(
                     "Update rejected for target {} - maneuver implausible",
@@ -834,6 +1274,10 @@ impl TargetTracker {
             }
         }
 
+        if self.is_side_lobe_echo(&candidate) {
+            return ProcessResult::Ignored;
+        }
+
         // 2. Only create new targets from GuardZone and Doppler candidates
         // "Anywhere" candidates are only for updating existing targets
         match candidate.source {
@@ -849,10 +1293,33 @@ impl TargetTracker {
         }
     }
 
-    /// Try to match candidate against active targets.
-    /// Returns the ID of the target the candidate fits best, if any.
-    fn match_active_target(&self, candidate: &TargetCandidate) -> Option<u64> {
+    /// Whether `candidate` lies beside a confirmed target that its radar is
+    /// tracking, at that target's range; see [`SIDE_LOBE_RANGE_M`].
+    fn is_side_lobe_echo(&self, candidate: &TargetCandidate) -> bool {
+        let Some(radar) = candidate.radar_position else {
+            return false;
+        };
+        let range = calculate_distance(&radar, &candidate.position);
+        let bearing = calculate_bearing(&radar, &candidate.position);
+        self.active_targets.values().any(|target| {
+            let off = (calculate_bearing(&radar, &target.position) - bearing).rem_euclid(TAU);
+            target.confirmed
+                && target.status == TargetStatus::Tracking
+                && target.last_radar_key == candidate.radar_key
+                && (calculate_distance(&radar, &target.position) - range).abs() < SIDE_LOBE_RANGE_M
+                && off.min(TAU - off).to_degrees() < SIDE_LOBE_BEARING_DEG
+        })
+    }
+
+    /// Find the target `candidate` is an echo of.
+    ///
+    /// A target takes one echo per sweep, the one that fits it best. An echo
+    /// in the gate of a target that already has a better one is another part
+    /// of that vessel, or a reflection beside it: it updates nothing, and
+    /// starts no target of its own.
+    fn match_active_target(&self, candidate: &TargetCandidate) -> Association {
         let mut best_match: Option<(u64, f64)> = None;
+        let mut covered = false;
 
         // The gate is an ellipse aligned with the radar's line of sight, so
         // resolve every offset along and across that line.
@@ -864,107 +1331,55 @@ impl TargetTracker {
             if candidate.source == CandidateSource::OwnShip && !target.confirmed {
                 continue;
             }
-            // Stop coasting the association at MAX_MATCH_COAST_S: both the
-            // dead-reckoned position the gate is centred on and the gate's
-            // own radius. Capping only the radius would leave a mature
-            // track predicting kilometres down its old course, where it
-            // would happily adopt whatever vessel it landed on.
-            let match_time = candidate.time.min(target.last_update + MAX_MATCH_COAST_MS);
-            let predicted_pos = target.predict_position(match_time);
-            let delta_time_s = (match_time.saturating_sub(target.last_update)) as f64 / 1000.0;
-
-            // How far the target itself could have travelled since it was
-            // last seen: a confirmed target not much faster than its own
-            // estimate, one still acquiring at up to ARPA Max Speed. The 1.5
-            // multiplier covers prediction error while it manoeuvres. This
-            // term is the same in every direction.
-            //
-            // An echo that may be own ship's must fit the target's own motion
-            // as it is: with no speed it might have gained, and without the
-            // floor that lets a slow track's echo wander. Either would let it
-            // pull a boat moored 40 m off onto own ship, the gain only after
-            // a missed sweep. A vessel coming alongside carries its own speed
-            // and still fits.
-            let own_ship = candidate.source == CandidateSource::OwnShip;
-            let speed = if own_ship {
-                target.sog.unwrap_or(0.0).min(candidate.max_target_speed_ms)
-            } else {
-                match target.sog {
-                    Some(sog) if target.confirmed => {
-                        (sog + MAX_SPEED_GAIN_MS).min(candidate.max_target_speed_ms)
-                    }
-                    _ => candidate.max_target_speed_ms,
-                }
-            };
-            let floor = if own_ship { 0.0 } else { MIN_MATCH_DISTANCE_M };
-            let travel = speed * delta_time_s * MATCH_DISTANCE_SPEED_MULTIPLIER;
-
-            let normalized = match sight {
-                Some(bearing) => {
-                    // ...plus how far the measurement itself could be out,
-                    // which is a different distance along the beam than
-                    // across it. Beyond a few hundred metres the cross-range
-                    // term dominates: at 5 km a beam width is around 450 m,
-                    // while the range is still good to a few metres. A
-                    // circle wide enough for the one is far too loose for
-                    // the other.
-                    let radial = travel
-                        + GATE_SIGMAS
-                            * candidate.position_covariance.variance_along(bearing).sqrt();
-                    let cross = travel
-                        + GATE_SIGMAS
-                            * candidate
-                                .position_covariance
-                                .variance_along(bearing + FRAC_PI_2)
-                                .sqrt();
-                    let (offset_radial, offset_cross) =
-                        resolve_offset(&predicted_pos, &candidate.position, bearing);
-
-                    ellipse_position(
-                        offset_radial,
-                        offset_cross,
-                        radial.max(floor),
-                        cross.max(floor),
-                    )
-                }
-                None => {
-                    // No radar position, so no line of sight to orient the
-                    // ellipse on. Fall back to a circle sized by the largest
-                    // axis of the measurement error.
-                    let sigma = candidate
-                        .position_covariance
-                        .nn
-                        .max(candidate.position_covariance.ee)
-                        .sqrt();
-                    let radius = (travel + GATE_SIGMAS * sigma).max(floor);
-                    let distance = calculate_distance(&predicted_pos, &candidate.position);
-                    (distance / radius).powi(2)
-                }
+            // A target that took an echo of this sweep is matched as it was
+            // before that echo, to see which of the two fits it better.
+            let taken = target.taken_in_sweep_of(candidate);
+            let fit = match taken.and_then(|taken| taken.before.as_ref()) {
+                Some(before) => gate_position(
+                    candidate,
+                    sight,
+                    before.motion_model.as_ref(),
+                    before.last_update,
+                    gate_speed(before.sog, before.confirmed, before.update_count),
+                ),
+                None => gate_position(
+                    candidate,
+                    sight,
+                    target.motion_model.as_ref(),
+                    target.last_update,
+                    gate_speed(target.sog, target.confirmed, target.update_count),
+                ),
             };
 
             log::debug!(
-                "Match check: target {} predicted ({:.6}, {:.6}), candidate ({:.6}, {:.6}), distance={:.1}m, gate position={:.2} (1.0 = on the gate)",
+                "Match check: target {}, candidate ({:.6}, {:.6}), gate position={:.2} (1.0 = on the gate)",
                 id,
-                predicted_pos.lat(),
-                predicted_pos.lon(),
                 candidate.position.lat(),
                 candidate.position.lon(),
-                calculate_distance(&predicted_pos, &candidate.position),
-                normalized
+                fit
             );
 
-            if normalized < 1.0 {
-                // Keep whichever target the candidate fits best, measured in
-                // gate widths rather than metres: an echo one beam width off
-                // in bearing is a better fit than one the same distance out
-                // in range, where the radar is far more precise.
-                if best_match.is_none_or(|(_, best)| normalized < best) {
-                    best_match = Some((*id, normalized));
-                }
+            if fit >= 1.0 {
+                continue;
+            }
+            if taken.is_some_and(|taken| taken.before.is_none() || fit >= taken.fit) {
+                covered = true;
+                continue;
+            }
+            // Keep whichever target the candidate fits best, measured in
+            // gate widths rather than metres: an echo one beam width off
+            // in bearing is a better fit than one the same distance out
+            // in range, where the radar is far more precise.
+            if best_match.is_none_or(|(_, best)| fit < best) {
+                best_match = Some((*id, fit));
             }
         }
 
-        best_match.map(|(id, _)| id)
+        match best_match {
+            Some((id, fit)) => Association::Target(id, fit),
+            None if covered => Association::Covered,
+            None => Association::None,
+        }
     }
 
     /// Create a new active target in Acquiring status
@@ -972,6 +1387,7 @@ impl TargetTracker {
         let id = self.next_target_id();
         let mut target = ActiveTarget::new(id, candidate);
         target.set_last_update_revolution(self.revolution_count);
+        target.shown_acquiring = self.show_acquiring;
 
         log::info!(
             "Created acquiring target {} at ({:.6}, {:.6}), size={:.1}m",
@@ -1037,7 +1453,7 @@ impl TargetTracker {
 }
 
 /// Calculate distance between two positions in meters
-fn calculate_distance(p1: &GeoPosition, p2: &GeoPosition) -> f64 {
+pub(super) fn calculate_distance(p1: &GeoPosition, p2: &GeoPosition) -> f64 {
     let dlat = (p2.lat() - p1.lat()) * METERS_PER_DEGREE_LATITUDE;
     let dlon = (p2.lon() - p1.lon()) * meters_per_degree_longitude(&p1.lat());
     (dlat * dlat + dlon * dlon).sqrt()
@@ -1104,7 +1520,22 @@ mod tests {
             max_target_speed_ms: TEST_MAX_SPEED_MS,
             position_covariance: TEST_COV,
             source,
+            has_doppler: source == CandidateSource::Doppler,
         }
+    }
+
+    /// A click is no echo. The echo under it counts as the target's first,
+    /// also when the beam passes there a moment after the click.
+    #[test]
+    fn the_echo_under_a_click_counts_though_it_comes_in_the_same_sweep() {
+        let mut tracker = TargetTracker::new_merged();
+        let click = make_candidate_with_source(52.01, 4.0, 1000, CandidateSource::GuardZone(0));
+        let id = tracker.add_active_target(&click);
+        assert_eq!(tracker.get_target(id).unwrap().update_count, 1);
+
+        let echo = make_candidate_with_source(52.01, 4.0, 1200, CandidateSource::Anywhere);
+        tracker.process_candidate(echo);
+        assert_eq!(tracker.get_target(id).unwrap().update_count, 2);
     }
 
     #[test]
@@ -1213,7 +1644,83 @@ mod tests {
                 .all(|r| matches!(r, ProcessResult::Updated(1))),
             "one track takes every echo, unconfirmed: {results:?}"
         );
-        assert!(!tracker.get_target(1).unwrap().is_shown());
+        assert!(!tracker.get_target(1).unwrap().may_alarm());
+    }
+
+    #[test]
+    fn a_target_is_shown_from_its_third_echo_and_may_alarm_once_confirmed() {
+        let mut tracker = TargetTracker::new_merged();
+        tracker.set_show_acquiring(true);
+        let north = |sweep: u64| (sweep as f64 * 25.0, 0.0);
+        let shown_and_alarming = |tracker: &TargetTracker| {
+            let target = tracker.get_target(1).unwrap();
+            (target.is_shown(), target.may_alarm())
+        };
+
+        feed_sweeps(&mut tracker, 0, &[north(0)]);
+        assert_eq!(shown_and_alarming(&tracker), (false, false), "one echo");
+
+        feed_sweeps(&mut tracker, 1, &[north(1)]);
+        assert_eq!(shown_and_alarming(&tracker), (false, false), "two echoes");
+
+        feed_sweeps(&mut tracker, 2, &[north(2)]);
+        assert_eq!(shown_and_alarming(&tracker), (true, false), "three echoes");
+
+        tracker.active_targets.get_mut(&1).unwrap().status = TargetStatus::Lost;
+        assert_eq!(shown_and_alarming(&tracker), (false, false), "echo lost");
+        tracker.active_targets.get_mut(&1).unwrap().status = TargetStatus::Acquiring;
+
+        let rest: Vec<(f64, f64)> = (3..u64::from(MIN_UPDATES_FOR_TRACKING))
+            .map(north)
+            .collect();
+        feed_sweeps(&mut tracker, 3, &rest);
+        assert_eq!(shown_and_alarming(&tracker), (true, true), "confirmed");
+    }
+
+    /// Unless asked to show acquiring targets, a tracker tells clients of
+    /// a target only once it is confirmed; and when it is asked to stop,
+    /// it names the acquiring targets clients are to forget.
+    #[test]
+    fn acquiring_targets_are_shown_only_when_asked() {
+        let mut tracker = TargetTracker::new_merged();
+        let north = |sweep: u64| (sweep as f64 * 25.0, 0.0);
+        let shown = |tracker: &TargetTracker| tracker.get_target(1).unwrap().is_shown();
+
+        feed_sweeps(&mut tracker, 0, &[north(0), north(1), north(2)]);
+        assert!(!shown(&tracker), "not asked");
+
+        assert!(tracker.set_show_acquiring(true).is_empty());
+        assert!(shown(&tracker), "asked");
+
+        let withdrawn = tracker.set_show_acquiring(false);
+        assert_eq!(withdrawn.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [1]);
+        assert!(!shown(&tracker), "asked to stop");
+
+        let rest: Vec<(f64, f64)> = (3..u64::from(MIN_UPDATES_FOR_TRACKING))
+            .map(north)
+            .collect();
+        feed_sweeps(&mut tracker, 3, &rest);
+        assert!(shown(&tracker), "confirmed");
+    }
+
+    #[test]
+    fn a_shown_target_that_is_given_up_is_reported_gone() {
+        let mut tracker = TargetTracker::new_merged();
+        tracker.set_show_acquiring(true);
+        let mut gone = Vec::new();
+        for i in 0..u64::from(UPDATES_TO_JUDGE_DOPPLER) {
+            assert!(gone.is_empty(), "given up too soon, after {i} echoes");
+            let source = if i == 0 {
+                CandidateSource::Doppler
+            } else {
+                CandidateSource::Anywhere
+            };
+            let mut candidate = make_candidate_with_source(52.01, 4.0, i * 2500, source);
+            candidate.has_doppler = i == 0;
+            tracker.process_candidate(candidate);
+            gone = tracker.complete_revolution();
+        }
+        assert_eq!(gone, vec![(1, "test".to_string())]);
     }
 
     #[test]
@@ -1255,11 +1762,83 @@ mod tests {
                         4.0,
                     ),
                     covariance: if i == 5 { last } else { sigma(5.0) },
+                    has_doppler: false,
                 })
                 .collect()
         };
         assert!(steady_motion_misfit(&fixes(sigma(100.0))) < 1.0);
         assert!(steady_motion_misfit(&fixes(sigma(5.0))) > MAX_MISFIT_SIGMAS);
+    }
+
+    /// Feeds a tracker one Doppler-acquired echo standing still, marked by
+    /// the radar in the sweeps `marked` names, and returns its target.
+    fn doppler_target_marked_in(marked: &[u64]) -> ActiveTarget {
+        let mut tracker = TargetTracker::new_merged();
+        for i in 0..MIN_UPDATES_FOR_TRACKING as u64 + 2 {
+            let mut candidate = make_candidate_with_source(
+                52.01,
+                4.0,
+                i * 2500,
+                if i == 0 {
+                    CandidateSource::Doppler
+                } else {
+                    CandidateSource::Anywhere
+                },
+            );
+            candidate.has_doppler = marked.contains(&i);
+            tracker.process_candidate(candidate);
+        }
+        tracker.active_targets.into_values().next().unwrap()
+    }
+
+    #[test]
+    fn a_buoy_marked_by_doppler_once_is_not_confirmed() {
+        assert!(!doppler_target_marked_in(&[0]).confirmed);
+    }
+
+    #[test]
+    fn a_target_marked_by_doppler_in_most_sweeps_is_confirmed() {
+        assert!(doppler_target_marked_in(&[0, 1, 3, 4, 5, 7]).confirmed);
+    }
+
+    #[test]
+    fn a_target_marked_by_doppler_in_half_its_sweeps_is_not_confirmed() {
+        assert!(!doppler_target_marked_in(&[0, 2, 4, 6]).confirmed);
+    }
+
+    /// Feeds a tracker a Doppler-acquired echo standing still for `sweeps`
+    /// sweeps, marked by the radar in the first only, and returns how many
+    /// targets it then holds.
+    fn targets_after_unmarked_sweeps(sweeps: u64) -> usize {
+        let mut tracker = TargetTracker::new_merged();
+        for i in 0..sweeps {
+            let mut candidate = make_candidate_with_source(
+                52.01,
+                4.0,
+                i * 2500,
+                if i == 0 {
+                    CandidateSource::Doppler
+                } else {
+                    CandidateSource::Anywhere
+                },
+            );
+            candidate.has_doppler = i == 0;
+            tracker.process_candidate(candidate);
+            tracker.complete_revolution();
+        }
+        tracker.active_targets.len()
+    }
+
+    #[test]
+    fn a_target_doppler_marked_once_is_given_up_after_eight_echoes() {
+        assert_eq!(
+            targets_after_unmarked_sweeps(UPDATES_TO_JUDGE_DOPPLER as u64 - 1),
+            1
+        );
+        assert_eq!(
+            targets_after_unmarked_sweeps(UPDATES_TO_JUDGE_DOPPLER as u64),
+            0
+        );
     }
 
     #[test]
@@ -1276,6 +1855,106 @@ mod tests {
             tracker.get_target(1).unwrap().status,
             TargetStatus::Tracking
         );
+    }
+
+    /// Feeds a tracker five sweeps of a vessel making 10 m/s north, then a
+    /// sixth sweep with two echoes: hers, and a stray 60 m east of her. The
+    /// stray comes `stray_first` or last. Returns the tracker and what it
+    /// made of the sixth sweep's two echoes.
+    fn vessel_with_a_stray_echo(stray_first: bool) -> (TargetTracker, [ProcessResult; 2]) {
+        let lat_at = |sweep: u64| 52.0 + sweep as f64 * 25.0 / METERS_PER_DEGREE_LATITUDE;
+        let mut tracker = TargetTracker::new_merged();
+        for sweep in 0..5 {
+            tracker.process_candidate(make_candidate(lat_at(sweep), 4.0, sweep * 2500));
+        }
+        let stray_lon = 4.0 + 60.0 / meters_per_degree_longitude(&52.0);
+        let mut echoes = [(4.0, 12_500), (stray_lon, 12_540)];
+        if stray_first {
+            echoes = [(stray_lon, 12_500), (4.0, 12_540)];
+        }
+        let results = echoes
+            .map(|(lon, time)| tracker.process_candidate(make_candidate(lat_at(5), lon, time)));
+        (tracker, results)
+    }
+
+    #[test]
+    fn a_target_takes_the_echo_of_a_sweep_that_fits_it_best() {
+        for stray_first in [true, false] {
+            let (tracker, _) = vessel_with_a_stray_echo(stray_first);
+            let target = tracker.get_target(1).unwrap();
+            assert!(
+                (target.position.lon() - 4.0).abs() < 1e-9,
+                "the target is on the stray echo when it comes {}",
+                if stray_first { "first" } else { "last" }
+            );
+            assert_eq!(target.update_count, 6, "one update for each sweep");
+        }
+    }
+
+    #[test]
+    fn a_second_echo_in_a_targets_gate_starts_no_target() {
+        for stray_first in [true, false] {
+            let (tracker, results) = vessel_with_a_stray_echo(stray_first);
+            assert_eq!(tracker.active_count(), 1);
+            // The stray updates the target until the better echo arrives
+            let stray = &results[if stray_first { 0 } else { 1 }];
+            assert_eq!(matches!(stray, ProcessResult::Ignored), !stray_first);
+        }
+    }
+
+    #[test]
+    fn an_echo_outside_a_targets_gate_still_starts_its_own() {
+        let (mut tracker, _) = vessel_with_a_stray_echo(false);
+        let far_lon = 4.0 + 400.0 / meters_per_degree_longitude(&52.0);
+        let result = tracker.process_candidate(make_candidate(52.0, far_lon, 12_580));
+        assert!(matches!(result, ProcessResult::NewAcquiring(_)));
+    }
+
+    /// A tracker with a confirmed target standing 3 km north of the radar,
+    /// and what it makes of an echo `range` metres from the radar at
+    /// `bearing_deg`, one sweep later.
+    fn echo_beside_a_confirmed_target(range: f64, bearing_deg: f64) -> ProcessResult {
+        let mut tracker = TargetTracker::new_merged();
+        let lat_of = |range: f64, bearing: f64| {
+            52.0 + range * bearing.to_radians().cos() / METERS_PER_DEGREE_LATITUDE
+        };
+        let lon_of = |range: f64, bearing: f64| {
+            4.0 + range * bearing.to_radians().sin() / meters_per_degree_longitude(&52.0)
+        };
+        let sweeps = u64::from(MIN_UPDATES_FOR_TRACKING);
+        for i in 0..sweeps {
+            tracker.process_candidate(make_candidate(lat_of(3000.0, 0.0), 4.0, i * 2500));
+        }
+        assert!(tracker.get_active_targets().next().unwrap().confirmed);
+        tracker.process_candidate(make_candidate(
+            lat_of(range, bearing_deg),
+            lon_of(range, bearing_deg),
+            sweeps * 2500,
+        ))
+    }
+
+    #[test]
+    fn an_echo_at_a_targets_range_a_few_degrees_aside_starts_no_target() {
+        assert!(matches!(
+            echo_beside_a_confirmed_target(3000.0, 4.0),
+            ProcessResult::Ignored
+        ));
+        assert!(matches!(
+            echo_beside_a_confirmed_target(3000.0, -4.0),
+            ProcessResult::Ignored
+        ));
+    }
+
+    #[test]
+    fn an_echo_well_aside_of_a_target_or_at_another_range_starts_its_own() {
+        assert!(matches!(
+            echo_beside_a_confirmed_target(3000.0, 10.0),
+            ProcessResult::NewAcquiring(_)
+        ));
+        assert!(matches!(
+            echo_beside_a_confirmed_target(3150.0, 4.0),
+            ProcessResult::NewAcquiring(_)
+        ));
     }
 
     #[test]
@@ -2239,6 +2918,7 @@ mod tests {
             max_target_speed_ms: max_speed_ms,
             position_covariance: TEST_COV,
             source: CandidateSource::GuardZone(1),
+            has_doppler: false,
         }
     }
 
@@ -2463,6 +3143,7 @@ mod tests {
                 max_target_speed_ms: max_speed_ms,
                 position_covariance: TEST_COV,
                 source: CandidateSource::GuardZone(1),
+                has_doppler: false,
             });
         }
 
@@ -2479,6 +3160,7 @@ mod tests {
                 max_target_speed_ms: max_speed_ms,
                 position_covariance: TEST_COV,
                 source: CandidateSource::GuardZone(1),
+                has_doppler: false,
             });
         }
 
@@ -2513,6 +3195,48 @@ mod tests {
         );
     }
 
+    /// Feeds a tracker `echoes` sweeps of an echo standing still, then one
+    /// 70 m north of it, and returns what it made of that.
+    fn hop_after(echoes: u64) -> ProcessResult {
+        let mut tracker = TargetTracker::new_merged();
+        for sweep in 0..echoes {
+            tracker.process_candidate(make_candidate(52.0, 4.0, sweep * 2500));
+        }
+        let north = 52.0 + 70.0 / METERS_PER_DEGREE_LATITUDE;
+        tracker.process_candidate(make_candidate(north, 4.0, echoes * 2500))
+    }
+
+    #[test]
+    fn a_new_target_may_be_as_fast_as_arpa_max_speed() {
+        assert!(matches!(hop_after(2), ProcessResult::Updated(1)));
+    }
+
+    #[test]
+    fn a_young_target_that_stood_still_does_not_hop_to_the_next_echo() {
+        assert!(matches!(hop_after(3), ProcessResult::NewAcquiring(2)));
+    }
+
+    #[test]
+    fn a_step_back_within_the_echoes_uncertainty_is_no_turn() {
+        // A confirmed target making 30 m a sweep east, whose next echo lies
+        // 30 m west of the last: a reversal by the course between the two,
+        // but each is only good to 25 m.
+        let lon_step = 30.0 / meters_per_degree_longitude(&52.0);
+        let echo = |i: f64, time: u64, sigma: f64| {
+            let mut candidate = make_candidate(52.0, 4.0 + lon_step * i, time);
+            candidate.position_covariance = PositionCovariance::isotropic(sigma * sigma);
+            candidate
+        };
+        let mut tracker = TargetTracker::new_merged();
+        for i in 0..10u64 {
+            tracker.process_candidate(echo(i as f64, i * 3000, 5.0));
+        }
+        assert!(tracker.get_target(1).unwrap().confirmed);
+
+        let result = tracker.process_candidate(echo(8.0, 30_000, 25.0));
+        assert!(matches!(result, ProcessResult::Updated(1)));
+    }
+
     #[test]
     fn turn_rejection_applies_to_mature_tracks() {
         // A long-tracked fast target receives an "update" 180° off its
@@ -2537,6 +3261,7 @@ mod tests {
                 max_target_speed_ms: max_speed_ms,
                 position_covariance: TEST_COV,
                 source: CandidateSource::GuardZone(1),
+                has_doppler: false,
             });
         }
         let target = tracker.get_active_targets().next().unwrap();
@@ -2561,6 +3286,7 @@ mod tests {
             max_target_speed_ms: max_speed_ms,
             position_covariance: TEST_COV,
             source: CandidateSource::GuardZone(1),
+            has_doppler: false,
         };
         // The mature track rejects the bogus update; because the candidate
         // comes from a guard zone, a fresh acquiring target is created

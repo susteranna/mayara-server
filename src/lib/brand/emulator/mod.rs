@@ -41,6 +41,7 @@ mod settings;
 mod spin_up;
 mod spoke_source;
 mod stay_on;
+pub mod truth;
 
 #[cfg(test)]
 pub(crate) use settings::controls_for_every_model;

@@ -27,7 +27,7 @@ pub use tracker::{
 use serde::Serialize;
 use utoipa::ToSchema;
 
-use super::NM_F64;
+use super::{GeoPosition, NM_F64};
 
 // ============================================================================
 // Geographic constants and utilities
@@ -110,7 +110,15 @@ impl PositionCovariance {
 pub struct ArpaTargetApi {
     /// Target ID (unique within radar)
     pub id: u64,
-    /// Current status: "tracking", "acquiring", or "lost"
+    /// Current status: "acquiring", "tracking", or "lost".
+    ///
+    /// A target acquired by hand is reported from the click. Any other
+    /// "acquiring" target is reported only while the control
+    /// `arpaShowAcquiring` is on, and is a guess: it has no course, speed or CPA,
+    /// raises no alarm, and most are withdrawn (a `null` value on the
+    /// stream) within seconds without ever being tracked. A client should
+    /// draw it differently and announce a target only when it first reports
+    /// "tracking".
     pub status: String,
     /// Target position relative to radar
     pub position: TargetPositionApi,
@@ -128,13 +136,57 @@ pub struct ArpaTargetApi {
     pub acquisition: String,
     /// Guard zone (1 or 2) this target raised an alarm for: the zone that
     /// acquired it, or the last zone it was announced entering. It keeps the
-    /// zone after its echo leaves it.
+    /// zone after its echo leaves it. Where radars share their targets, only
+    /// the radar whose zone it is gets it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_zone: Option<u8>,
+    /// The radar whose guard zone `source_zone` is
+    #[serde(skip)]
+    pub zone_radar: Option<String>,
     /// ISO 8601 timestamp when target was first seen
     pub first_seen: String,
     /// ISO 8601 timestamp when target was last updated
     pub last_seen: String,
+}
+
+impl ArpaTargetApi {
+    /// This target as `radar` is told of it: guard zones are each radar's
+    /// own, so another radar's zone is left out.
+    pub fn for_radar(&self, radar: &str) -> ArpaTargetApi {
+        let mut target = self.clone();
+        if target.zone_radar.as_deref() != Some(radar) {
+            target.source_zone = None;
+        }
+        target
+    }
+
+    /// This target with its bearing and distance as from `antenna`. They
+    /// stay as they are when the antenna's position is not known.
+    pub fn seen_from(mut self, antenna: Option<&GeoPosition>) -> ArpaTargetApi {
+        if let (Some(antenna), Some(lat), Some(lon)) =
+            (antenna, self.position.latitude, self.position.longitude)
+        {
+            (self.position.bearing, self.position.distance) =
+                bearing_and_distance(antenna, &GeoPosition::new(lat, lon));
+        }
+        self
+    }
+}
+
+/// True bearing in radians [0, 2π) and distance in whole metres from
+/// `from` to `to`.
+pub(crate) fn bearing_and_distance(from: &GeoPosition, to: &GeoPosition) -> (f64, i32) {
+    let north = (to.lat() - from.lat()) * METERS_PER_DEGREE_LATITUDE;
+    // The short way round, also across the antimeridian
+    let lon_difference = (to.lon() - from.lon() + 180.0).rem_euclid(360.0) - 180.0;
+    let east = lon_difference * meters_per_degree_longitude(&from.lat());
+    let bearing = east.atan2(north);
+    let bearing = if bearing < 0.0 {
+        bearing + std::f64::consts::TAU
+    } else {
+        bearing
+    };
+    (bearing, north.hypot(east) as i32)
 }
 
 /// Target position in the API format
@@ -220,6 +272,21 @@ impl TargetDangerApi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two positions either side of the antimeridian are close together.
+    #[test]
+    fn bearing_and_distance_take_the_short_way_across_the_antimeridian() {
+        let west_of_it = GeoPosition::new(0.0, 179.999);
+        let east_of_it = GeoPosition::new(0.0, -179.999);
+
+        let (bearing, distance) = bearing_and_distance(&west_of_it, &east_of_it);
+        assert!((bearing - std::f64::consts::FRAC_PI_2).abs() < 1e-6);
+        assert!((221..=223).contains(&distance), "{distance}");
+
+        let (bearing, distance) = bearing_and_distance(&east_of_it, &west_of_it);
+        assert!((bearing - 3.0 * std::f64::consts::FRAC_PI_2).abs() < 1e-6);
+        assert!((221..=223).contains(&distance), "{distance}");
+    }
 
     #[test]
     fn target_danger_api_flags_imminent_close_pass() {

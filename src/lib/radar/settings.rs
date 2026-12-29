@@ -70,6 +70,11 @@ pub fn get_api_version() -> ApiVersion {
 // The order is the one in which we deem the representation is "right"
 // when present as a straight list of controls. This is the same order
 // as shown in the radar page for HALO on NOS MFDs.
+//
+// A control's number is its place in this list and nothing more: clients
+// get it as `id` to sort by, and identify a control by its name. So a new
+// control goes where it belongs in the order, and the numbers of those
+// after it shift.
 pub enum ControlId {
     Power,
     WarmupTime,
@@ -96,6 +101,7 @@ pub enum ControlId {
     GuardZone2,
     DopplerAutoTrack,
     ArpaDetectMaxSpeed,
+    ArpaShowAcquiring,
     ClearTargets,
 
     // Exclusion zones (stationary installations only)
@@ -178,7 +184,6 @@ pub enum ControlId {
     AutoStandby,
     Supply12Voltage,
     Supply5Voltage,
-    // Added last, so the numeric ids above stay as they are
     ImageResolution,
     TimedIdleScans,
     TimedIdleStandby,
@@ -232,6 +237,7 @@ impl ControlId {
             | ControlId::DopplerMode => Category::Base,
             ControlId::DopplerAutoTrack
             | ControlId::ArpaDetectMaxSpeed
+            | ControlId::ArpaShowAcquiring
             | ControlId::ClearTargets
             | ControlId::GuardZone1
             | ControlId::GuardZone2
@@ -334,6 +340,9 @@ impl ControlId {
             }
             ControlId::ArpaDetectMaxSpeed => {
                 "Maximum target speed: Normal (25kn), Medium (40kn), Fast (50kn)"
+            }
+            ControlId::ArpaShowAcquiring => {
+                "Show a target from its third echo, before it is confirmed and has a course"
             }
             ControlId::ClearTargets => "Clear all ARPA targets",
             ControlId::GuardZone1 => "First guard zone for target detection",
@@ -448,6 +457,7 @@ impl ControlId {
             ControlId::DopplerMode => "Doppler mode",
             ControlId::DopplerAutoTrack => "Doppler Auto Track",
             ControlId::ArpaDetectMaxSpeed => "ARPA Max Speed",
+            ControlId::ArpaShowAcquiring => "Show acquiring targets",
             ControlId::DopplerSpeedThreshold => "Doppler speed threshold",
             ControlId::DopplerSensitivity => "Doppler sensitivity",
             ControlId::DopplerTrailsOnly => "Doppler trails only",
@@ -569,6 +579,7 @@ impl ControlId {
             ControlId::DopplerMode => ControlDestination::Command,
             ControlId::DopplerAutoTrack => ControlDestination::Target,
             ControlId::ArpaDetectMaxSpeed => ControlDestination::Target,
+            ControlId::ArpaShowAcquiring => ControlDestination::Target,
             ControlId::DopplerSpeedThreshold => ControlDestination::Command,
             ControlId::DopplerSensitivity => ControlDestination::Command,
             ControlId::TargetTrails => ControlDestination::Trail,
@@ -821,6 +832,8 @@ impl Controls {
 
             new_list(ControlId::ArpaDetectMaxSpeed, &["Normal", "Medium", "Fast"])
                 .build(&mut controls);
+
+            new_list(ControlId::ArpaShowAcquiring, &["Off", "On"]).build(&mut controls);
 
             new_button(ControlId::ClearTargets).build(&mut controls);
         }
@@ -2294,6 +2307,20 @@ impl SharedControls {
             .and_then(|c| c.value)
             .map(|v| v as i32)
             .unwrap_or(0)
+    }
+
+    /// Whether clients are told of a target while it is still being acquired
+    pub fn arpa_show_acquiring(&self) -> bool {
+        self.get(&ControlId::ArpaShowAcquiring)
+            .and_then(|c| c.value)
+            .is_some_and(|v| v != 0.0)
+    }
+
+    pub fn set_arpa_show_acquiring(&self, value: bool) {
+        let mut locked = self.controls.write().unwrap();
+        if let Some(control) = locked.controls.get_mut(&ControlId::ArpaShowAcquiring) {
+            let _ = control.set(if value { 1.0 } else { 0.0 }, None, None, None);
+        }
     }
 
     pub fn set_arpa_max_speed(&self, value: i32) {
@@ -4343,6 +4370,9 @@ pub(crate) enum ControlDestination {
 #[derive(Clone, Debug, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ControlDefinition {
+    /// The control's place in a list of controls: a display order, not an
+    /// identifier. It changes when a release adds a control earlier in the
+    /// list. Identify a control by its name, the key it is listed under.
     pub(crate) id: u8,
     #[serde(skip)]
     pub control_id: ControlId,
