@@ -367,7 +367,7 @@ function scale(pane, width, height, x, y, pixels, range) {
   c.textBaseline = "middle";
   // where the boat stands on the screen, for the plotter layer's pointer and symbols
   plotterLayer.geometry(pane, x, y, pixels / range, turned(pane) * 360 - (pane.heading || 0));
-  // on the chart: no rings or scale of the radar, only the heading line and the vessels
+  // on the chart: no rings or scale of the radar, only our boat and the vessels
   if (view.chart) {
     if (view.overlay) drawSectors(c, pane, x, y, pixels, "rgba(140, 150, 155, 0.7)");
     if (plotterLayer.layer.on) plotterLayer.draw(c, pane, x, y, pixels / range);
@@ -378,15 +378,8 @@ function scale(pane, width, height, x, y, pixels, range) {
       chart.marks(c, width, height, x, y, pixels / range, null);
       return;
     }
-    const a = turned(pane) * 2 * Math.PI;
-    // red as on a Zeus3 (seen 2026-12-29)
-    c.strokeStyle = "#e00000";
-    c.lineWidth = 2;
-    c.beginPath();
-    c.moveTo(x, y);
-    c.lineTo(x + (width + height) * Math.sin(a), y - (width + height) * Math.cos(a));
-    c.stroke();
-    chart.marks(c, width, height, x, y, pixels / range, a);
+    // no heading line, as on a Zeus3: Extension lines has one
+    chart.marks(c, width, height, x, y, pixels / range, turned(pane) * 2 * Math.PI);
     return;
   }
   // Symbology off leaves the echoes only
