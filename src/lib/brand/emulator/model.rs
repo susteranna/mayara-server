@@ -51,14 +51,19 @@ impl EmulatedModel {
     pub(super) fn from_args(args: &Cli) -> Vec<Self> {
         let mut models = Vec::new();
         for name in &args.emulator_model {
-            let Some(model) = MODELS.into_iter().find(|m| &m.to_string() == name) else {
+            let Some(model) = Self::named(name) else {
                 continue;
             };
-            if !models.contains(&Self(model)) {
-                models.push(Self(model));
+            if !models.contains(&model) {
+                models.push(model);
             }
         }
         models
+    }
+
+    /// The model of this name, offered or not
+    pub(super) fn named(name: &str) -> Option<Self> {
+        MODELS.into_iter().find(|m| m.to_string() == name).map(Self)
     }
 
     pub(super) fn name(self) -> String {

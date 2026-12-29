@@ -58,9 +58,10 @@ impl Choice {
         true
     }
 
-    /// Radars there or not; nothing changes when one of them is not offered
+    /// Radars there or not, offered or not: what an earlier start kept counts
+    /// too. Nothing changes when one of them does not exist
     fn renew(&mut self, names: &[&str]) -> bool {
-        let models: Option<Vec<_>> = names.iter().map(|name| self.offered(name)).collect();
+        let models: Option<Vec<_>> = names.iter().map(|n| EmulatedModel::named(n)).collect();
         let Some(models) = models.filter(|models| !models.is_empty()) else {
             return false;
         };
@@ -180,7 +181,7 @@ pub(super) fn reset(name: &str) {
 }
 
 /// Make radars as new, how they are mounted included, which a factory reset
-/// leaves; false when one is not offered
+/// leaves; false when one does not exist
 pub fn renew(names: &[&str]) -> bool {
     change(|choice| choice.renew(names))
 }
@@ -252,10 +253,10 @@ mod tests {
     #[test]
     fn radars_are_made_new_together_or_not_at_all() {
         let mut c = choice();
-        assert!(!c.renew(&["HALO20+", "4G"]), "4G is not offered");
+        assert!(!c.renew(&["HALO20+", "5G"]), "no such radar");
         assert!(!c.renew(&[]));
         assert_eq!((c.renewals, c.renewed.len()), (0, 0));
-        assert!(c.renew(&["HALO20+", "3G"]), "3G is not there, but offered");
+        assert!(c.renew(&["HALO20+", "4G"]), "4G is not even offered");
         assert_eq!((c.renewals, c.renewed.len()), (1, 2));
         assert_eq!(names(&c), ["HALO20+"]);
     }
