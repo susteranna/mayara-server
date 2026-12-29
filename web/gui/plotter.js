@@ -6,6 +6,7 @@
 import { apiBase, wsBase } from "./api.js";
 import * as plotterLayer from "./plotter-layer.js";
 import * as chart from "./plotter-chart.js";
+import { say, language, LANGUAGES, QUESTIONS, changeLanguage } from "./plotter-words.js";
 
 const RADARS = "/signalk/v2/api/vessels/self/radars";
 const SPOKES = 2048;
@@ -556,7 +557,7 @@ function pane() {
   const element = document.createElement("section");
   element.className = "pane";
   element.innerHTML = `<canvas class="chart" hidden></canvas><canvas class="echoes"></canvas><canvas class="scale"></canvas>
-    <div class="title"><div class="name"></div><div class="proof"></div><div class="range"></div><div class="mode">HU<br>RM</div><div class="scene"></div></div>
+    <div class="title"><div class="name"></div><div class="proof"></div><div class="range"></div><div class="mode"></div><div class="scene"></div></div>
     <div class="dials"></div><div class="timer"></div><div class="nearest" hidden></div><div class="quick" hidden></div><div class="standby"></div>
     <div class="zoom"><button type="button" data-step="1" aria-label="Range out">−</button>
     <button type="button" data-step="-1" aria-label="Range in">+</button></div>`;
@@ -792,13 +793,13 @@ function popup(it) {
   const box = it.element.querySelector(".quick");
   const definition = it.definitions[it.quick];
   box.hidden = !definition || value(it, "power") !== 2;
-  if (!box.hidden) box.replaceChildren(make("h2", definition.name), ...(PAGES[it.quick] || PAGES.setting)(it, it.quick, true));
+  if (!box.hidden) box.replaceChildren(make("h2", NAMES[it.quick] || definition.name), ...(PAGES[it.quick] || PAGES.setting)(it, it.quick, true));
 }
 
 function level(it, id) {
   const control = it.controls[id] || {};
   if (id === "mode") return MODE_SHORT[control.value] ?? "";
-  if (id === "sea" && control.auto && it.type === "4G") return control.autoValue >= 1 ? "Ofsh" : "Hrbr";
+  if (id === "sea" && control.auto && it.type === "4G") return control.autoValue >= 1 ? "Ofsh" : say("Hrbr");
   return control.auto ? (id === "sea" ? "Auto" : "AUTO") : String(Math.round(control.value ?? 0));
 }
 
@@ -877,23 +878,23 @@ function size() {
 function show() {
   for (const [i, it] of panes.entries()) {
     it.element.classList.toggle("active", i === active);
-    it.element.querySelector(".name").textContent = gone(it) ? "Unknown Radar Scanner" : it.name;
+    it.element.querySelector(".name").textContent = gone(it) ? say("Unknown Radar Scanner") : it.name;
     it.element.querySelector(".proof").textContent = gone(it) ? "" : it.note;
     const range = gone(it) ? NO_RANGE : value(it, "range");
     const label = gone(it) ? "1/8 NM" : range ? rangeText(it, range) : "";
     const [figure, unit] = label.split(" ");
-    it.element.querySelector(".mode").innerHTML = `${["HU", "NU", "CU"][it.heading === null ? 0 : view.orientation]}<br>RM`;
+    it.element.querySelector(".mode").innerHTML = `${say(["HU", "NU", "CU"][it.heading === null ? 0 : view.orientation])}<br>RM`;
     it.element.querySelector(".range").innerHTML = figure ? `${figure}<small>${(unit || "").toUpperCase()}</small>` : "";
     const dials = ["gain", "sea", "rain", ...(it.halo && !gone(it) ? ["mode"] : [])]
       .map((id) => {
-        const letter = id === "mode" ? "Mode" : id[0].toUpperCase();
+        const letter = id === "mode" ? say("Mode") : id[0].toUpperCase();
         return `<button type="button" data-dial="${id}" aria-label="${id}">${dial(letter, gone(it) ? "0" : level(it, id), dialBand(it, id), !gone(it) && it.controls[id]?.auto)}</button>`;
       })
       .join("");
     // only on a change: a button replaced under the finger loses the tap
     if (dials !== it.dialsShown) it.element.querySelector(".dials").innerHTML = it.dialsShown = dials;
     const power = value(it, "power");
-    it.element.querySelector(".standby").textContent = message(it);
+    it.element.querySelector(".standby").textContent = say(message(it));
     const ring = timer(it);
     if (ring !== it.ringShown) it.element.querySelector(".timer").innerHTML = it.ringShown = ring;
   }
@@ -939,7 +940,7 @@ function timer(it) {
 
 /* Power Save on the Standby menu: what it is set to, and start it */
 function powerSave(it) {
-  if (!it.definitions.timedIdle) return [it.halo ? absent("Power Save", "not offered by the radar") : null];
+  if (!it.definitions.timedIdle) return [it.halo ? absent("Power Save", "", "not offered by the radar") : null];
   return [
     // starting closes the menu: with it open the radar would be paused at once
     item("Power Save", "", () => {
@@ -961,7 +962,7 @@ function powerSaveSettings(it) {
     const select = make("select");
     for (const choice of choices) select.append(make("option", `${choice} ${unit}`, { value: choice * factor }));
     select.value = value(it, id) || choices[0] * factor;
-    select.setAttribute("aria-label", label);
+    select.setAttribute("aria-label", say(label));
     return [make("label", label), select];
   };
   const scans = choose("Transmit (amount of scans)", "timedIdleScans", SAVE_SCANS, 1, "scans");
@@ -1076,7 +1077,7 @@ async function askScenes(choice) {
   programme(scenes?.programme);
   for (const it of panes) {
     it.element.querySelector(".scene").textContent = scenes?.status || "";
-    it.element.querySelector(".standby").textContent = message(it);
+    it.element.querySelector(".standby").textContent = say(message(it));
   }
 }
 
@@ -1133,7 +1134,7 @@ function scenarioMenu(it) {
   if (scenes.blocked) {
     // the holder refuses a choice from here; what runs is told by its name
     const names = list.filter((s) => scenes.on.includes(s.n)).map((s) => s.name);
-    return [...layerRows(), aisRow(), absent("Scenario", names.join(", ") || "none"), absent("Chosen by your trainer", "")];
+    return [...layerRows(), aisRow(), absent("Scenario", names.join(", ") || "none"), absent("Chosen by your trainer", "", "")];
   }
   // radar scenarios only: the anchor watch's own are not offered, and are not kept running
   const radar = list.filter((s) => s.group !== "Anchor watch");
@@ -1267,13 +1268,13 @@ const NAMES = {
   gain: "Gain", sea: "Sea clutter", rain: "Rain clutter", mode: "Mode", seaState: "Sea state",
   noiseRejection: "Noise rejection", targetExpansion: "Target expansion", interferenceRejection: "Interf. rej",
   targetSeparation: "Target separation", scanSpeed: "Fast scan", targetBoost: "Target boost",
-  localInterferenceRejection: "Local interference rejection", bearingAlignment: "Bearing alignment",
-  sideLobeSuppression: "Sidelobe suppression", accentLight: "Halo light", antennaForward: "Y-axis (forward)",
-  antennaStarboard: "X-axis (starboard)", antennaHeight: "Height", doppler: "VelocityTrack",
+  localInterferenceRejection: "Local IR", bearingAlignment: "Bearing alignment",
+  sideLobeSuppression: "Sidelobe suppres...", accentLight: "Halo light", antennaForward: "Y-axis",
+  antennaStarboard: "X-axis", antennaHeight: "Height", doppler: "VelocityTrack",
 };
 const SCAN_SPEEDS = { 4: ["Off", "Medium", "Medium-High"], halo: { 0: "Off", 1: "Medium", 2: "Medium-High", 3: "High" } };
 // 6 is mayara's longest (10 minutes); it stands for the plotter's Continuous
-const TRAILS = { 0: "Off", 1: "15 s", 2: "30 s", 3: "1 min", 4: "3 min", 6: "Continuous" };
+const TRAILS = { 0: "Off|trail", 1: "15 s|trail", 2: "30 s|trail", 3: "1 min|trail", 4: "3 mins|trail", 6: "Continuous" };
 const ORIENTATIONS = ["Heading up", "North up", "Course up"];
 const VELOCITY_TRACK = { 0: "Off", 1: "Normal", 2: "Approaching only" };
 const KNOT = NM / 3600;
@@ -1308,17 +1309,27 @@ let path = [];
 // the mouse button is down: nothing may be redrawn under it
 let held = false;
 
+/* Every text of the page's own elements passes here, and is put in the language of this window. What is kept or compared stays English */
 function make(tag, text, properties) {
-  return Object.assign(document.createElement(tag), { textContent: text }, properties);
+  const element = Object.assign(document.createElement(tag), { textContent: say(text) }, properties);
+  if (properties?.title) element.title = say(properties.title);
+  return element;
 }
 
 /* A message of the plotter, closed with OK */
+/* The title of a question or message: no key to close it, as on a Zeus3 */
+function titled(text) {
+  const head = make("div", "", { className: "head" });
+  head.append(make("h2", text));
+  return head;
+}
+
 function warn(text) {
   const window_ = make("div", "", { className: "window" });
   const keys = make("div", "", { className: "keys" });
   keys.append(make("button", "OK", { type: "button", onclick: () => window_.remove() }));
   const box = make("div", "", { className: "box" });
-  box.append(make("p", text), keys);
+  box.append(titled("Warning"), make("p", text), keys);
   window_.append(box);
   app.append(window_);
 }
@@ -1360,8 +1371,8 @@ function to(text, page, under = "") {
   return item(text, under, () => path.push(page), { className: "to" });
 }
 
-function absent(text, under = "not simulated") {
-  return item(text, under, () => {}, { disabled: true });
+function absent(text, under = "", why = "not simulated") {
+  return item(text, under, () => {}, { disabled: true, title: why });
 }
 
 function tick(text, on, act) {
@@ -1377,6 +1388,9 @@ function names(it, id) {
 /* What a setting is at now, in words */
 function now(it, id) {
   const control = it.controls[id] || {};
+  // as a Zeus3 writes them
+  if (control.auto && id === "gain") return "AUTO";
+  if (control.auto && id === "sea" && it.type === "4G") return `Auto ${seaModeNow(it)}`;
   if (control.auto) return "Auto";
   if (control.value === undefined) return "no data";
   if (it.definitions[id].units === "rad") return `${Math.round((control.value * 180) / Math.PI)}°`;
@@ -1386,7 +1400,7 @@ function now(it, id) {
 /* A setting on a menu: its name and value, leading to its own page */
 function setting(it, id, page = id) {
   if (!it.definitions[id]) return null;
-  if (it.controls[id]?.allowed === false) return absent(NAMES[id], `${now(it, id)} (set by the mode)`);
+  if (it.controls[id]?.allowed === false) return absent(NAMES[id], now(it, id), "set by the mode");
   return to(NAMES[id] || it.definitions[id].name, PAGES[page] ? page : `setting:${id}`, now(it, id));
 }
 
@@ -1408,7 +1422,7 @@ function bar(label, low, high, step, at, unit, act, show = (v) => `${v}${unit}`,
   const figure = make("output", first);
   const slider = make("input", "", { type: "range", min: low, max: high, step });
   slider.value = at;
-  slider.setAttribute("aria-label", label);
+  slider.setAttribute("aria-label", say(label));
   slider.oninput = () => (figure.textContent = show(slider.value));
   slider.onchange = async () => {
     await act(Number(slider.value));
@@ -1475,7 +1489,7 @@ const gainSlider = (it) => (it.controls.gain?.auto ? heldSlider(it, "gain", "AUT
 /* One sea clutter slider, as on the plotter: while a HALO is on auto it sets how far below or above what it finds itself */
 function seaSlider(it) {
   const definition = it.definitions.sea;
-  if (it.type === "4G" && it.controls.sea?.auto) return heldSlider(it, "sea", `Auto ${seaModeNow(it)}`);
+  if (it.type === "4G" && it.controls.sea?.auto) return heldSlider(it, "sea", say(`Auto ${seaModeNow(it)}`));
   if (!it.halo || !definition.hasAutoAdjustable || !it.controls.sea?.auto) return slider(it, "sea");
   const act = (v) => set(it, "sea", { auto: true, autoValue: v });
   return upright(bar(NAMES.sea || definition.name, definition.autoAdjustMinValue, definition.autoAdjustMaxValue, 1,
@@ -1488,7 +1502,7 @@ const seaModeNow = (it) => (!it.controls.sea?.auto ? "Manual" : it.controls.sea.
 
 function seaModes(it) {
   return ["Manual", "Harbour", "Offshore"].map((mode) =>
-    item(mode, "", () => set(it, "sea", mode === "Manual" ? { auto: false } : { auto: true, autoValue: mode === "Offshore" ? 1 : 0 }),
+    item(mode === "Offshore" ? "Offshore|sea" : mode, "", () => set(it, "sea", mode === "Manual" ? { auto: false } : { auto: true, autoValue: mode === "Offshore" ? 1 : 0 }),
       { className: seaModeNow(it) === mode ? "chosen" : "" }),
   );
 }
@@ -1567,7 +1581,7 @@ function drawZones(c, pane, x, y, perMetre) {
 /* A zone's rows on a menu: its shape changes at once, its measures only with Save */
 function zoneRows(it, id) {
   const zone = zoneOf(it, id);
-  if (!zone.enabled) return [absent("Shape", zone.circle ? "Circle" : "Sector"), absent("Adjust", "the zone is off")];
+  if (!zone.enabled) return [absent("Shape", zone.circle ? "Circle" : "Sector"), absent("Adjust", "", "the zone is off")];
   return [
     item("Shape", zone.circle ? "Circle" : "Sector", () => {
       // a circle has no bearing or width: the sector's are kept for the way back
@@ -1580,7 +1594,7 @@ function zoneRows(it, id) {
 }
 
 function zoneTick(it, id, text) {
-  if (!it.definitions[id]) return absent(text, "no zones in this mayara");
+  if (!it.definitions[id]) return absent(text, "", "no zones in this mayara");
   const zone = zoneOf(it, id);
   return tick(text, zone.enabled, () => writeZone(it, { ...zone, enabled: !zone.enabled }));
 }
@@ -1602,7 +1616,7 @@ function sources() {
   const now = panes[active];
   return [
     ...all.filter((it) => !gone(it)).map((it) => item(it.name, it.note, () => choose(it), { className: it === now.radar ? "chosen" : "" })),
-    gone(now) && now.name ? item(`(Invalid) ${now.name}`, "", () => {}, { className: "chosen" }) : null,
+    gone(now) && now.name ? item(`${say("(Invalid)")} ${now.name}`, "", () => {}, { className: "chosen" }) : null,
   ];
 }
 
@@ -1668,16 +1682,36 @@ const lost = (it) => value(it, "power") === 0;
 const NO_RANGE = NM / 8;
 const gone = (it) => it.missing || it.lost || Boolean(scenes?.radarLost) || (lost(it) && !it.switchedOff);
 /* Both channels of the radar in use */
+/* A page of the installation: what is changed on it goes to the radar at once, as on a Zeus3; Save keeps it, Cancel puts back what there was */
+function installationPage(it, id, rows) {
+  if (it.before?.id !== id) {
+    const { value, auto } = it.controls[id] || {};
+    it.before = { id, body: auto === undefined ? { value } : { value, auto } };
+  }
+  const leave = () => {
+    it.before = null;
+    path.pop();
+  };
+  return [
+    item("Save", "", leave),
+    ...rows,
+    item("Standby", "", () => set(it, "power", { value: 1 })),
+    item("Cancel", "", async () => {
+      const { body } = it.before;
+      leave();
+      await set(it, id, body);
+    }),
+  ];
+}
+
 const antenna = () => all.filter((it) => it.type === panes[active].type);
 
-/* The question a Zeus3 asks before it turns a 4G off */
 /* Ask in the page, as the plotter does: the radar's settings go back to those from the factory, how it is mounted stays */
 function askReset(it) {
   const window_ = make("div", "", { className: "window" });
   const close = () => window_.remove();
   const keys = make("div", "", { className: "keys" });
   keys.append(
-    make("button", "No", { type: "button", onclick: close }),
     make("button", "Yes", {
       type: "button",
       onclick: async () => {
@@ -1687,20 +1721,21 @@ function askReset(it) {
         await set(it, "restoreDefaults", { value: "" });
       },
     }),
+    make("button", "No", { type: "button", onclick: close }),
   );
   const box = make("div", "", { className: "box" });
-  box.append(make("p", `Are you sure you want to reset ${it.type} to factory defaults?`), keys);
+  box.append(titled("Reset radar"), make("p", "Are you sure you want to reset the radar to factory defaults?"), keys);
   window_.append(box);
   app.append(window_);
 }
 
+/* The question a Zeus3 asks before it turns a 4G off */
 function askPowerOff(it) {
   const window_ = make("div", "", { className: "window" });
   const close = () => window_.remove();
   const keys = make("div", "", { className: "keys" });
   keys.append(
-    make("button", "Cancel", { type: "button", onclick: close }),
-    make("button", "OK", {
+    make("button", "Yes", {
       type: "button",
       onclick: async () => {
         close();
@@ -1709,9 +1744,10 @@ function askPowerOff(it) {
         refresh();
       },
     }),
+    make("button", "No", { type: "button", onclick: close }),
   );
   const box = make("div", "", { className: "box" });
-  box.append(make("p", "Are you sure you want to turn off radar power?"), keys);
+  box.append(titled("Radar"), make("p", "Are you sure you want to turn off radar power?"), keys);
   window_.append(box);
   app.append(window_);
 }
@@ -1772,7 +1808,7 @@ const PAGES = {
     if (power !== 2 && power !== 3 && !saving(it))
       return [item("Transmit", "", () => set(it, "power", { value: 2 })), to("Sources", "sources", it.name), ...powerSave(it)];
     return [
-      to("Adjust", "overlayAdjust"),
+      to("Adjust|overlay", "overlayAdjust"),
       to("Advanced", "advanced"),
       to("Transparency", "transparency", transparencyText(view.transparency)),
       to("More", "overlayMore"),
@@ -1817,7 +1853,7 @@ const PAGES = {
     const power = value(it, "power");
     if (power === 0 && it.switchedOff) return [item("Transmit", "", () => powerOnAndTransmit(it)), to("Sources", "sources", it.name)];
     // as the Zeus3 has it for a radar that is gone: Transmit does nothing, the source is marked
-    if (gone(it)) return [item("Transmit", "", () => {}), to("Sources", "sources", it.name ? `(Invalid) ${it.name}` : "")];
+    if (gone(it)) return [item("Transmit", "", () => {}), to("Sources", "sources", it.name ? `${say("(Invalid)")} ${it.name}` : "")];
     // while Power Save runs an open menu has paused it: the menu is the one of a transmitting radar
     if (power !== 2 && power !== 3 && !saving(it)) {
       return [
@@ -1841,22 +1877,21 @@ const PAGES = {
   },
   // the rows as the plotter lists them; the first depends on the plotter
   tracking: (it) => [
-    absent("AutoTrack", "not simulated yet"),
+    absent("AutoTrack"),
     tick("ZoneTrack", view.zoneTrack, () => (view.zoneTrack = !view.zoneTrack)),
     ...ZONES.map((id, i) =>
-      view.zoneTrack && it.definitions[id] ? to(`Zone ${i + 1}`, `zone:${id}`) : absent(`Zone ${i + 1}`, "ZoneTrack is off"),
+      view.zoneTrack && it.definitions[id] ? to(`Zone ${i + 1}`, `zone:${id}`) : absent(`Zone ${i + 1}`, "", "ZoneTrack is off"),
     ),
-    absent("Settings", "not simulated yet"),
+    plotterLayer.layer.on ? item("Settings", "", () => vesselsDialog()) : absent("Settings", "", needsLayer),
   ],
   zone: (it, id) => [
     zoneTick(it, id, "Show if in zone"),
     ...zoneRows(it, id),
-    absent("Raise alarm", "not in mayara"),
-    absent("Alarm if", "not in mayara"),
+    absent("Raise alarm"),
+    absent("Alarm if", "Target in zone"),
   ],
   guardZones: (it) => [
-    absent("Sensitivity", "not in mayara"),
-    ...ZONES.flatMap((id, i) => [zoneTick(it, id, `Guard zone ${i + 1}`), ...zoneRows(it, id), absent("Alarm when", "not in mayara")]),
+    ...ZONES.flatMap((id, i) => [zoneTick(it, id, `Guard zone ${i + 1}`), ...zoneRows(it, id), absent("Alarm when", "Enter|zone")]),
   ],
   // kept aside until Save; leaving the page any other way stores nothing
   adjust(it, id) {
@@ -1875,7 +1910,7 @@ const PAGES = {
       bar("Range", 0, Math.max(top, zone.range), 1, zone.range, "", (v) => change({ range: Math.max(v, zone.depth) }), metres),
       zone.range
         ? bar("Depth", 0, zone.range, 1, zone.depth, "", (v) => change({ depth: v }), metres)
-        : absent("Depth", "set the range first"),
+        : absent("Depth", "", "set the range first"),
       zone.circle ? null : bar("Bearing", 0, 359, 1, zone.bearing, "°", (v) => change({ bearing: v })),
       zone.circle ? null : bar("Width", 0, 359, 1, zone.width, "°", (v) => change({ width: v })),
     ];
@@ -1906,8 +1941,8 @@ const PAGES = {
     return [
       setting(it, "noiseRejection"),
       it.halo && [4, 5].includes(value(it, "mode"))
-        ? absent("Threshold", "0% (set by the mode)")
-        : it.halo && value(it, "mode") !== 0 ? absent("Threshold", `${it.threshold}% (set by the mode)`)
+        ? absent("Threshold", "0%", "set by the mode")
+        : it.halo && value(it, "mode") !== 0 ? absent("Threshold", `${it.threshold}%`, "set by the mode")
         : to("Threshold", "threshold", `${it.threshold}%`),
       expansion(),
       setting(it, "interferenceRejection"),
@@ -1919,12 +1954,12 @@ const PAGES = {
   more: (it) => [
     ["Zeus3", NO_PLOTTER].includes(view.plotter) && it.definitions.doppler ? setting(it, "doppler") : null,
     to("Palette", "palette", PALETTES[view.palette].name),
-    it.heading === null ? absent("Orientation", "Heading up (no heading)") : to("Orientation", "orientation", ORIENTATIONS[view.orientation]),
+    it.heading === null ? absent("Orientation", "Heading up", "no heading") : to("Orientation", "orientation", ORIENTATIONS[view.orientation]),
     to("Position", "position", view.lookAhead ? "Look ahead" : "Centre"),
     tick("Symbology", view.symbology, () => (view.symbology = !view.symbology)),
     it.definitions.targetTrails ? to("Target trails", "trails", TRAILS[value(it, "targetTrails")] ?? now(it, "targetTrails"))
-      : absent("Target trails", "not in this mayara"),
-    view.plotter === NO_PLOTTER ? null : plotterLayer.layer.on ? to("EBL/VRM", "ebl") : absent("EBL/VRM", needsLayer),
+      : absent("Target trails", "", "not in this mayara"),
+    view.plotter === NO_PLOTTER ? null : plotterLayer.layer.on ? to("EBL/VRM", "ebl") : absent("EBL/VRM", "", needsLayer),
   ],
   // Settings > Radar > Data bar, as on a Zeus3
   dataBar: () => [
@@ -1939,8 +1974,8 @@ const PAGES = {
       rows.push(
         tick(`EBL/VRM ${i + 1}`, marker.on, () => plotterLayer.toggle(i)),
         marker.on ? to("Adjust...", `markerAdjust:${i}`) : absent("Adjust..."),
-        absent("Set offset...", "not simulated yet"),
-        absent("Data box", "needs an offset"),
+        absent("Set offset..."),
+        absent("Data box", "", "needs an offset"),
       );
     });
     return rows;
@@ -1967,7 +2002,7 @@ const PAGES = {
     absent("Offset..."),
     view.orientation === 0
       ? item("True motion", "", () => warn("True motion mode is not allowed under Head-up mode"))
-      : absent("True motion", "not simulated yet"),
+      : absent("True motion"),
   ],
   threshold: (it) => [thresholdKeys(it, "menu")],
   // the plotter's list
@@ -1979,7 +2014,7 @@ const PAGES = {
   ],
   doppler: (it) => [
     ...options(it, "doppler"),
-    value(it, "doppler") ? to("Settings...", "dopplerSettings") : absent("Settings...", "VelocityTrack is off"),
+    value(it, "doppler") ? to("Settings...", "dopplerSettings") : absent("Settings...", "", "VelocityTrack is off"),
   ],
   // the radar takes metres a second; a plotter shows knots
   dopplerSettings: (it) => [
@@ -2002,7 +2037,8 @@ const PAGES = {
     ),
   sources,
   // as on a Zeus3: Home, Settings, then the group
-  settings: () => [to("Radar", "radarSettings"), to("Vessels", "vesselsSettings")],
+  settings: () => [to("System", "systemSettings"), to("Radar", "radarSettings"), to("Vessels", "vesselsSettings")],
+  systemSettings: () => [item("Language", LANGUAGES[language], () => languageDialog())],
   // as on a Zeus3; what this page does not have is only named
   vesselsSettings: () => [
     item("MMSI...", plotterLayer.layer.mmsi || "none", () => mmsiDialog()),
@@ -2010,11 +2046,11 @@ const PAGES = {
     item("Vessels and Tracked Targets...", "", () => vesselsDialog()),
     to("Speed and course", "speedCourse", plotterLayer.layer.motion),
     to("AIS icon orientation", "aisOrientation", plotterLayer.layer.orientation),
-    to("History length", "historyLength", plotterLayer.layer.history),
+    to("History length", "historyLength", `${plotterLayer.layer.history}|history`),
   ],
   speedCourse: () => choices("motion", ["Absolute", "Relative"]),
   aisOrientation: () => choices("orientation", ["Heading", "COG"]),
-  historyLength: () => choices("history", Object.keys(plotterLayer.HISTORY)),
+  historyLength: () => choices("history", Object.keys(plotterLayer.HISTORY), "|history"),
   radarSettings() {
     const shows = (text, key) => tick(text, view[key], () => (view[key] = !view[key]));
     return [
@@ -2031,51 +2067,63 @@ const PAGES = {
         view.relativeBearings = plotterLayer.layer.bearings === "R";
       }),
       // these belong to the plotter layer: with it off they are only named
-      plotterLayer.layer.on ? to("Data bar", "dataBar") : absent("Data bar", needsLayer),
-      plotterLayer.layer.on ? item("Vessels and Tracked Targets...", "", () => vesselsDialog()) : absent("Vessels and Tracked Targets...", needsLayer),
-      plotterLayer.layer.on ? tick("Safe ring", plotterLayer.layer.safeRing, () => plotterLayer.flip("safeRing")) : absent("Safe ring", needsLayer),
-      to("Installation", "installation"),
+      plotterLayer.layer.on ? to("Data bar", "dataBar") : absent("Data bar", "", needsLayer),
+      plotterLayer.layer.on ? item("Vessels and Tracked Targets...", "", () => vesselsDialog()) : absent("Vessels and Tracked Targets...", "", needsLayer),
+      plotterLayer.layer.on ? tick("Safe ring", plotterLayer.layer.safeRing, () => plotterLayer.flip("safeRing")) : absent("Safe ring", "", needsLayer),
+      to("Installation...", "installation"),
     ];
   },
   installation(it) {
     return [
       to("Radar source", "sources", it.name),
-      to("Radar status", "status"),
-      to("Antenna setup", "antenna"),
-      setting(it, "bearingAlignment"),
-      setting(it, "sideLobeSuppression", "sidelobe"),
-      it.halo ? to("Sector blanking", "sectors") : setting(it, "localInterferenceRejection"),
+      to("Radar status...", "status"),
+      to("Antenna setup...", "antenna"),
+      it.definitions.bearingAlignment ? to("Adjust bearing alignment...", "aligning") : null,
+      it.definitions.sideLobeSuppression ? to("Sidelobe suppression...", "sidelobe") : null,
+      it.halo ? to("Sector blanking...", "sectors") : null,
+      !it.halo && it.definitions.localInterferenceRejection ? to("Adjust local interference rejection...", "localIr") : null,
       it.halo ? setting(it, "accentLight") : null,
       // of an emulated radar only: a real one is not reset from this page
       offer && it.definitions.restoreDefaults
-        ? item("Reset radar to factory defaults", "", () => askReset(it))
-        : absent("Reset radar to factory defaults"),
+        ? item("Reset radar to factory defaults...", "", () => askReset(it))
+        : absent("Reset radar to factory defaults..."),
     ];
   },
   status(it) {
     const line = (text, under) => item(text, String(under ?? "no data"), () => {});
+    const group = (text) => make("h3", text, { className: "group" });
+    const heading = it.heading === null ? null : Math.round(it.heading + 360) % 360;
     return [
+      group("Scanner info"),
       line("Type", it.type),
       line("Software version", it.controls.firmwareVersion?.value || "simulated"),
-      line("Operating hours", Math.round((value(it, "transmitTime") || 0) / 3600)),
+      it.halo ? line("Operating hours", Math.round((value(it, "transmitTime") || 0) / 3600)) : null,
       line("Serial number", it.controls.serialNumber?.value),
-      // the features of the radar, as read on a 4G; a HALO's status page was not read
-      ...(it.type !== "4G" ? [] : [
-        line("Target boost", "yes"),
-        line("Sea state", "yes"),
-        line("Target tracking", "yes"),
-        line("Local interference rejection", "yes"),
-        line("Fast scan", "Off / Medium / Medium-High"),
-        line("Sidelobe suppression", "yes"),
-        line("Multiradar", "yes"),
-      ]),
+      // as a Zeus3 lists them for a 4G and for a Halo20+
+      group("Scanner features"),
+      line("Target boost", it.halo ? "no" : "yes"),
+      line("Sea state", "yes"),
+      line("Target tracking", "yes"),
+      line("Local IR", it.halo ? "no" : "yes"),
+      line("Fast scan|status", it.halo ? "Off/Medium/Medium-High/High" : "Off/Medium/Medium-High"),
+      line("Sidelobe suppression", "yes"),
+      line("Multiradar support", "yes"),
+      line("Radar overlay status", "OK"),
+      line("Target tracking status", "OK"),
+      line("Heading on radar", heading === null ? "no" : `${say("yes")},${say("true")}: ${String(heading).padStart(3, "0")} °T`),
+      heading === null ? null : line("Heading on network", "valid"),
+      plotterLayer.gpsFix() ? line("GPS on network", "valid") : null,
       line("Error codes", "none"),
     ];
   },
-  antenna: (it) => ["antennaStarboard", "antennaForward", "antennaHeight"]
-    .map((id) => (it.definitions[id] ? slider(it, id) : null)),
-  sidelobe: (it) => [slider(it, "sideLobeSuppression"), auto(it, "sideLobeSuppression", "Auto sidelobe suppression")],
-  sectors: (it) => SECTORS.map((id, i) => to(`Sector ${i + 1}`, `sector:${id}`, sector(it, id).enabled ? "on" : "off")),
+  antenna: (it) => [
+    make("p", "Set radar offset from the boat center. Make sure your Boat Settings are configured first.", { className: "note" }),
+    ...["antennaStarboard", "antennaForward", "antennaHeight"].map((id) => (it.definitions[id] ? slider(it, id) : null)),
+  ],
+  aligning: (it) => installationPage(it, "bearingAlignment", [slider(it, "bearingAlignment")]),
+  localIr: (it) => installationPage(it, "localInterferenceRejection", options(it, "localInterferenceRejection")),
+  sidelobe: (it) => installationPage(it, "sideLobeSuppression", [slider(it, "sideLobeSuppression"), auto(it, "sideLobeSuppression", "Auto sidelobe su...")]),
+  sectors: (it) => SECTORS.map((id, i) => to(`Sector ${i + 1}`, `sector:${id}`)),
   sector(it, id) {
     const { bearing, width, enabled } = sector(it, id);
     return [
@@ -2096,7 +2144,7 @@ const MENU_TITLES = {
   antenna: "Antenna setup",
   gain: "Gain",
   guardZones: "Guard zones",
-  installation: "Installation",
+  installation: "Radar installation",
   more: "More",
   palette: "Palette",
   sea: "Sea clutter",
@@ -2105,12 +2153,13 @@ const MENU_TITLES = {
   home: "Home",
   overlay: "Overlay",
   radarOptions: "Radar options",
-  overlayAdjust: "Adjust",
+  overlayAdjust: "Adjust|overlay",
   overlayMore: "More",
   overlayPalette: "Palette",
   transparency: "Transparency",
   settings: "Settings",
   radarSettings: "Radar",
+  systemSettings: "System",
   vesselsSettings: "Vessels",
   historyLength: "History length",
   speedCourse: "Speed and course",
@@ -2129,10 +2178,12 @@ const MENU_TITLES = {
   dataBar: "Data bar",
   markerAdjust: "EBL/VRM",
   status: "Radar status",
+  aligning: "Adjust bearing alignment",
+  localIr: "Adjust local interference rejection",
 };
 
 function menuTitle(it, page, id) {
-  if (page === "setting") return it.definitions[id].name;
+  if (page === "setting") return NAMES[id] || it.definitions[id].name;
   if (page === "sector") return `Sector ${SECTORS.indexOf(id) + 1}`;
   if (page === "zone") return `Zone ${ZONES.indexOf(id) + 1}`;
   return MENU_TITLES[page];
@@ -2161,8 +2212,8 @@ function menu() {
             $("menu").hidden = true;
             plotterLayer.showDetails();
           }, { disabled: !plotterLayer.hasVessel() }),
-        absent("New waypoint", "no charts or routes here"),
-        absent("Goto cursor", "no charts or routes here"),
+        absent("New waypoint", "", "no charts or routes here"),
+        absent("Goto cursor", "", "no charts or routes here"),
         absent("Watch target"),
         to("More", "radar"),
         last?.className === "stop" ? last : null,
@@ -2175,7 +2226,7 @@ function menu() {
       if (FROM_HEADER.includes(path.pop()) && !path.length) $("menu").hidden = true;
     };
     const back = item("", "", leave, { className: "back", title: "Back" });
-    back.setAttribute("aria-label", "Back");
+    back.setAttribute("aria-label", say("Back"));
     // drawn, not a font sign: every browser shows it
     back.innerHTML =
       '<svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 12H5M11 5l-7 7 7 7"/></svg>';
@@ -2532,7 +2583,7 @@ function vesselsDialog() {
   const group = (text, note) => body.append(make("h3", text, { className: "group" }), ...(note ? [make("p", note)] : []));
   const choose = (text, name) => {
     const select = make("select");
-    select.setAttribute("aria-label", text);
+    select.setAttribute("aria-label", say(text));
     for (const v of [...plotterLayer.STEPS[name]].sort((a, b) => a - b)) {
       select.append(make("option", plotterLayer.labelOf[name](v), { value: v }));
     }
@@ -2543,7 +2594,7 @@ function vesselsDialog() {
   const fixed = (text, only) => {
     const select = make("select", "", { disabled: true });
     select.append(make("option", only));
-    select.setAttribute("aria-label", text);
+    select.setAttribute("aria-label", say(text));
     body.append(make("label", text), select);
   };
   group("Dangerous targets", "Vessels are considered dangerous when their closest point of approach is predicted to be less than the following distance, within the specified time.");
@@ -2551,10 +2602,10 @@ function vesselsDialog() {
   choose("Closest point of approach", "cpa");
   group("Target of interest", "Vessels further than selected distance will be hidden.");
   choose("Range of interest", "range");
-  group("Filtering", "Define here which AIS targets will be shown. If the amount of AIS targets exceeds the maximum number set, only the most dangerous and interesting targets will be shown.");
-  fixed("Show", "All targets");
+  group("Filtering", "Define here which AIS targets will be shown. If the amount of AIS targets exceeds the maximum number set, only the most dangerous and interesting targets will be shown.\nFor radars that support ZoneTrack, target filter settings will also apply to ZoneTrack targets.");
+  choose("Show", "shown");
   fixed("Max AutoTrack targets", "All");
-  fixed("Max AIS targets", "All");
+  choose("Max AIS targets", "most");
   choose("Hide slower than", "hideSlow");
   choose("Hide lost targets after", "lost");
   const head = make("div", "", { className: "head" });
@@ -2571,9 +2622,9 @@ function vesselsDialog() {
 }
 
 /* A short list of a Zeus3: the choice is kept at once and the list closes */
-function choices(name, texts) {
+function choices(name, texts, place = "") {
   return texts.map((text) =>
-    item(text, "", () => (plotterLayer.apply({ [name]: text }), path.pop()), { className: plotterLayer.layer[name] === text ? "chosen" : "" }),
+    item(text + place, "", () => (plotterLayer.apply({ [name]: text }), path.pop()), { className: plotterLayer.layer[name] === text ? "chosen" : "" }),
   );
 }
 
@@ -2593,7 +2644,7 @@ function thresholdSlider(it) {
 function thresholdKeys(it) {
   const box = make("div", "", { className: "threshold" });
   const slider = make("input", "", { type: "range", min: 0, max: 100, step: 10 });
-  slider.setAttribute("aria-label", "Threshold");
+  slider.setAttribute("aria-label", say("Threshold"));
   const figure = make("output", "");
   const more = make("button", "+", { type: "button", title: "More", onclick: () => to(it.threshold + 10) });
   const less = make("button", "\u2212", { type: "button", title: "Less", onclick: () => to(it.threshold - 10) });
@@ -2620,7 +2671,7 @@ function thresholdKeys(it) {
 }
 
 /* A value of the data window opens its list, as on a Zeus3; the chosen one has a tick */
-const POPUPS = { interferenceRejection: "Interference rejection", targetExpansion: "Target expansion", seaState: "Sea state", targetBoost: "Target boost", threshold: "Threshold" };
+const POPUPS = { interferenceRejection: "Interf. rej", targetExpansion: "Target expansion", seaState: "Sea state", targetBoost: "Target boost", threshold: "Threshold" };
 
 function valueDialog(id) {
   if (id === "threshold") return thresholdSlider(panes[active]);
@@ -2647,6 +2698,46 @@ function valueDialog(id) {
     body.append(entry(labels[choice], value(it, id) === choice, () => set(it, id, { value: choice })));
   const box = make("div", "", { className: "box" });
   box.append(head, body);
+  window_.append(box);
+  app.append(window_);
+}
+
+/* Settings > System > Language, a list as on a Zeus3; the page starts again only after a Yes */
+function languageDialog() {
+  const window_ = make("div", "", { className: "window" });
+  const close = () => window_.remove();
+  const head = make("div", "", { className: "head" });
+  head.append(make("h2", "Select language"), make("button", "\u00d7", { type: "button", title: "Close", onclick: close }));
+  const body = make("div", "", { className: "scroll list" });
+  for (const [name, text] of Object.entries(LANGUAGES)) {
+    const chosen = name === language;
+    body.append(
+      make("button", `${chosen ? "\u2713 " : ""}${text}`, {
+        type: "button",
+        className: chosen ? "chosen" : "",
+        onclick: () => {
+          close();
+          if (!chosen) askLanguage(name);
+        },
+      }),
+    );
+  }
+  const box = make("div", "", { className: "box" });
+  box.append(head, body);
+  window_.append(box);
+  app.append(window_);
+}
+
+function askLanguage(name) {
+  const { title, text, yes, no } = QUESTIONS[name];
+  const window_ = make("div", "", { className: "window" });
+  const keys = make("div", "", { className: "keys" });
+  keys.append(
+    make("button", yes, { type: "button", onclick: () => changeLanguage(name) }),
+    make("button", no, { type: "button", onclick: () => window_.remove() }),
+  );
+  const box = make("div", "", { className: "box" });
+  box.append(titled(title), make("p", text, { style: "white-space: pre-line" }), keys);
   window_.append(box);
   app.append(window_);
 }
@@ -2724,8 +2815,8 @@ function extensionDialog() {
   };
   const length = (name) => {
     const select = make("select");
-    select.setAttribute("aria-label", "Length");
-    for (const v of plotterLayer.LENGTHS) select.append(make("option", v, { value: v }));
+    select.setAttribute("aria-label", say("Length"));
+    for (const v of plotterLayer.LENGTHS) select.append(make("option", v.endsWith("min") ? `${v}|line` : v, { value: v }));
     select.value = plotterLayer.layer[name];
     select.onchange = () => (chosen[name] = select.value);
     body.append(make("label", "Length"), select);
@@ -2772,11 +2863,11 @@ function facts(it) {
     },
     ir: word("interferenceRejection"),
     th: `${threshold(it)}%`,
-    trail: value(it, "targetTrails") ? (TRAILS[value(it, "targetTrails")] ?? now(it, "targetTrails")) : "",
-    te: word("targetExpansion"),
+    trail: value(it, "targetTrails") ? say(TRAILS[value(it, "targetTrails")] ?? now(it, "targetTrails")) : "",
+    te: it.halo ? word("targetExpansion") : say(value(it, "targetExpansion") > 0 ? "On|expansion" : "Off|zone"),
     // the fourth is the sea state of a Halo and the target boost of a 4G, which also calls its zones guard zones
     fourth: it.halo ? ["SEA", word("seaState"), "seaState"] : ["Boost", word("targetBoost"), "targetBoost"],
-    zoneName: it.halo ? "ZONE" : "GUARD ZONE",
+    zoneName: it.halo ? "ZONE" : say("GUARD ZONE"),
     zones: ZONES.map(zone),
   };
 }
@@ -2909,6 +3000,9 @@ async function start() {
   // ?dialog=vessels opens the Vessels and Tracked Targets dialog, for the checks
   if (asked.get("dialog") === "vessels") vesselsDialog();
   if (asked.get("dialog") === "extension") extensionDialog();
+  if (asked.get("dialog") === "language") languageDialog();
+  if (asked.get("dialog") === "mmsi") mmsiDialog();
+  if (asked.get("dialog") === "powerSave") powerSaveSettings(panes[active]);
   // ?editor=1 opens the page editor on a new page, ?editor=0 on the first; ?edit=1 with ?menu=home the column with its marks
   if (asked.has("editor")) editPage(Number(asked.get("editor")));
   if (asked.has("menu")) {

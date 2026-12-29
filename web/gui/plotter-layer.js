@@ -6,6 +6,7 @@
  * It reads own ship and the AIS vessels from mayara's Signal K stream (`/signalk/v1/stream`), the one the PPI viewer uses, and the
  * radar's controls from the page. It sends nothing to a radar. Positions are shown in degrees, minutes and seconds. */
 
+import { say } from "./plotter-words.js";
 import { wsBase } from "./api.js";
 
 const NM = 1852;
@@ -21,7 +22,10 @@ const CPA_STEPS = [2000, 200, 500, 1000, 3000, 5000];
 const TCPA_STEPS = [10 * 60, 5 * 60, 15 * 60, 30 * 60, 60 * 60];
 const RANGE_STEPS = [0, NM, 2 * NM, 5 * NM, 10 * NM];
 // as on a Zeus3 it starts at 10 s, which also keeps moored vessels out: they report only now and then
-const LOST_STEPS = [10, 30, 60, 3 * 60, 10 * 60];
+const LOST_STEPS = [10, 60, 2 * 60, 5 * 60, 10 * 60, 15 * 60, 20 * 60, 25 * 60, 30 * 60];
+// Show: 0 all targets, 1 the dangerous ones, 2 none; and the most AIS targets on show, 0 for all
+const SHOWN_STEPS = [0, 1, 2];
+const MOST_STEPS = [0, 5, 10, 20, 30];
 // distances under this are shown in metres, above it in nautical miles
 const SHORT = NM / 10;
 const BEARINGS = ["auto", "T", "M", "R"];
@@ -30,7 +34,7 @@ const LENGTHS = ["1 nm", "10 nm", "100 nm", "1 min", "2 min", "10 min", "30 min"
 const EXTENSION_TICKS = ["ownCog", "ownHeading", "otherCog"];
 // Settings > Vessels > History length, as on a Zeus3: the way a vessel has come, in seconds back
 const HISTORY = { off: 0, "30 secs": 30, "1 min": 60, "3 min": 180, "6 min": 360, "15 min": 900, "30 min": 1800 };
-const HIDE_STEPS = [1, 0, 0.5, 2, 3, 5];
+const HIDE_STEPS = [1, 0, 2, 5, 10, 15, 20, 25];
 const MARKER_COLOURS = ["#1bc4c4", "#3a6fe0"];
 // where a marker starts when it is first put on: the ring at this share of the range, so that it is in view, and EBL in degrees magnetic
 const MARKER_START = [{ share: 0.6, bearing: 99 }, { share: 0.4, bearing: 57 }];
@@ -55,6 +59,8 @@ const layer = {
   range: 0,
   // a vessel not heard from for this many seconds is dropped
   lost: LOST_STEPS[0],
+  shown: 0,
+  most: 0,
   // the radar data window (a Zeus3 calls it "Show data bar") and the safe ring, a disc of the CPA limit while transmitting
   dataBar: true,
   safeRing: false,
@@ -107,7 +113,7 @@ function load() {
     if (!(saved.v >= 3)) delete saved.tcpa;
     if (typeof saved.on === "boolean") layer.on = saved.on;
     if (HIDE_STEPS.includes(saved.hideSlow)) layer.hideSlow = saved.hideSlow;
-    for (const [name, steps] of [["cpa", CPA_STEPS], ["tcpa", TCPA_STEPS], ["range", RANGE_STEPS], ["lost", LOST_STEPS]]) {
+    for (const [name, steps] of [["cpa", CPA_STEPS], ["tcpa", TCPA_STEPS], ["range", RANGE_STEPS], ["lost", LOST_STEPS], ["shown", SHOWN_STEPS], ["most", MOST_STEPS]]) {
       if (steps.includes(saved[name])) layer[name] = saved[name];
     }
     for (const name of ["dataBar", "safeRing"]) if (typeof saved[name] === "boolean") layer[name] = saved[name];
@@ -131,8 +137,8 @@ function load() {
 
 function save() {
   try {
-    const { on, hideSlow, cpa, tcpa, range, lost, dataBar, safeRing, bearings, ownCog, ownHeading, ownLength, otherCog, otherLength, history, mmsi, motion, orientation, hull } = layer;
-    const kept = { v: 3, on, hideSlow, cpa, tcpa, range, lost, dataBar, safeRing, bearings, ownCog, ownHeading, ownLength, otherCog, otherLength, history, mmsi, motion, orientation, hull };
+    const { on, hideSlow, cpa, tcpa, range, lost, shown, most, dataBar, safeRing, bearings, ownCog, ownHeading, ownLength, otherCog, otherLength, history, mmsi, motion, orientation, hull } = layer;
+    const kept = { v: 3, on, hideSlow, cpa, tcpa, range, lost, shown, most, dataBar, safeRing, bearings, ownCog, ownHeading, ownLength, otherCog, otherLength, history, mmsi, motion, orientation, hull };
     localStorage.setItem(STORE, JSON.stringify(kept));
   } catch (error) {
     // storage may be absent or refuse
@@ -341,7 +347,7 @@ function relative(boat) {
 /* The vessels on show, the dangerous first, then the nearest. The data window lists all of them; the picture leaves out
    those slower than the limit, unless they are dangerous (as a Zeus3) */
 function listed(onPicture) {
-  if (!aisShown) return [];
+  if (!aisShown || layer.shown === 2) return [];
   const limit = layer.hideSlow * KNOT;
   const now = Date.now();
   const out = [];
@@ -356,9 +362,11 @@ function listed(onPicture) {
     boat.lost = silent > 0;
     const sees = relative(boat);
     if (onPicture && layer.hideSlow && boat.sog !== null && boat.sog < limit && !sees?.danger) continue;
+    if (layer.shown === 1 && !sees?.danger) continue;
     if (sees && (!layer.range || sees.range <= layer.range)) out.push({ boat, ...sees });
   }
-  return out.sort((a, b) => Number(b.danger) - Number(a.danger) || a.range - b.range);
+  out.sort((a, b) => Number(b.danger) - Number(a.danger) || a.range - b.range);
+  return layer.most ? out.slice(0, layer.most) : out;
 }
 
 /* ---------- drawing on the picture ---------- */
@@ -663,7 +671,7 @@ function draw(c, pane, x, y, perMetre) {
 /* ---------- the data window and the data bar ---------- */
 
 function zoneBlock(zone, i, name) {
-  return `<div class="zone z${i}"><h4>${name} ${i + 1}</h4><p>${escape(zone || "Off").replace("\n", "<br>")}</p></div>`;
+  return `<div class="zone z${i}"><h4>${name} ${i + 1}</h4><p>${escape(zone || say("Off|zone")).replace("\n", "<br>")}</p></div>`;
 }
 
 function markerBlock(index) {
@@ -703,13 +711,13 @@ function vesselBox({ boat, range, bearing, cpa, tcpa, danger, past }) {
   const [cpaFigure, cpaUnit] = distance(cpa);
   const ownRelative = unit();
   return (
-    `<div class="ais${layer.selected === boat.id ? " selected" : ""}" data-boat="${escape(boat.id)}"><h4${danger ? ' class="danger"' : ""}>AIS VESSEL</h4>` +
-    `<p class="who"><span>${escape(boat.name || boat.id)}</span><span>${boat.lost ? "lost" : danger ? "danger" : "safe"}</span></p>` +
+    `<div class="ais${layer.selected === boat.id ? " selected" : ""}" data-boat="${escape(boat.id)}"><h4${danger ? ' class="danger"' : ""}>${say("AIS VESSEL")}</h4>` +
+    `<p class="who"><span>${escape(boat.name || boat.id)}</span><span>${say(boat.lost ? "lost" : danger ? "danger" : "safe")}</span></p>` +
     `<div class="grid">` +
     `${pair("SOG", shownMotion(boat).sog === null ? none : knots(shownMotion(boat).sog), "kn")}` +
     `${pair("COG", shownMotion(boat).cog === null ? none : courseText(shownMotion(boat).cog), ownRelative)}` +
     `${pair("CPA", cpaFigure, cpaUnit)}` +
-    `${pair("TCPA", past ? "PAST" : tcpa === null ? none : clock(tcpa))}` +
+    `${pair("TCPA", past ? say("PAST") : tcpa === null ? none : clock(tcpa))}` +
     `${pair("RNG", rangeFigure, rangeUnit)}` +
     `${pair("BRG", bearingText(bearing), ownRelative)}` +
     `</div></div>`
@@ -726,11 +734,11 @@ function nearestHtml() {
   const far = (metres) => (metres === null ? ["-", "NM"] : length(metres));
   const { sog, cog } = shownMotion(boat);
   return (
-    `<h5>${escape(boat.name || boat.id)}</h5><h5>danger</h5>` +
+    `<h5>${escape(boat.name || boat.id)}</h5><h5>${say("danger")}</h5>` +
     row("SOG", [sog === null ? "-" : knots(sog), "kn"]) +
     row("COG", [cog === null ? "-" : courseText(cog), unit()]) +
     row("CPA", far(cpa)) +
-    row("TCPA", [past ? "PAST" : tcpa === null ? "-" : clock(tcpa), ""]) +
+    row("TCPA", [past ? say("PAST") : tcpa === null ? "-" : clock(tcpa), ""]) +
     row("RNG", far(range)) +
     row("BRG", [bearingText(bearing), unit()])
   );
@@ -744,7 +752,7 @@ function windowHtml(facts) {
     `<div class="radar">${row("IR", facts.ir, "interferenceRejection")}${row("Th", facts.th, "threshold")}` +
     `${row("TE", facts.te, "targetExpansion")}${row(...facts.fourth)}` +
     `${facts.trail ? `${row("Trail", facts.trail)}<p></p>` : ""}</div>` +
-    `<h4 class="bar">MARKERS</h4><div class="markers">${markerBlock(0)}${markerBlock(1)}</div>` +
+    `<h4 class="bar">${say("MARKERS")}</h4><div class="markers">${markerBlock(0)}${markerBlock(1)}</div>` +
     `<div class="zones">${facts.zones.map((zone, i) => zoneBlock(zone, i, facts.zoneName)).join("")}</div>` +
     vesselBoxes()
   );
@@ -766,7 +774,7 @@ function barHtml() {
     course("COG", gpsFix() ? own.cog : null) +
     speed("STW", fresh(own.stwAt) ? own.stw : null) +
     speed("SOG", gpsFix() ? own.sog : null) +
-    block("DEPTH", "m", depth() ?? none) +
+    block(say("DEPTH"), "m", depth() ?? none) +
     speed("TWS", wind ? own.windSpeed : null) +
     course("TWD", wind ? own.windFrom : null)
   );
@@ -822,7 +830,7 @@ function detailsHtml({ boat, range, bearing, cpa, tcpa, danger }) {
   const said = boat.details || {};
   const none = '<span class="none">no data</span>';
   const rows = (list) =>
-    `<div class="box">${list.map(([label, text]) => `<p><span>${label}:</span><b>${text === undefined || text === null || text === "" ? none : escape(text)}</b></p>`).join("")}</div>`;
+    `<div class="box">${list.map(([label, text]) => `<p><span>${say(label)}:</span><b>${text === undefined || text === null || text === "" ? none : escape(say(text))}</b></p>`).join("")}</div>`;
   const yes = (value, on, off) => (value === undefined ? undefined : value ? on : off);
   const figure = (value, digits) => (value === undefined || value === null ? undefined : value.toFixed(digits));
   const type = said["design.aisShipType"]?.id;
@@ -841,10 +849,10 @@ function detailsHtml({ boat, range, bearing, cpa, tcpa, danger }) {
       ["Beam (m)", figure(said["design.beam"], 1)],
     ]) +
     rows([
-      ["Bearing", `${bearingText(bearing)} ${unit()}`],
+      ["Bearing|details", `${bearingText(bearing)} ${unit()}`],
       ["Distance", length(range).join(" ")],
       ["CPA", cpa === null ? undefined : length(cpa).join(" ")],
-      ["TCPA", tcpa === null ? undefined : clock(tcpa)],
+      ["TCPA|details", tcpa === null ? undefined : clock(tcpa)],
       ["Relative speed (kn)", motion.sog === null ? undefined : knots(motion.sog)],
       ["Relative course", motion.cog === null ? undefined : `${bearingText(motion.cog)} ${unit()}`],
     ]) +
@@ -878,8 +886,8 @@ export function showDetails() {
   const element = document.createElement("div");
   element.className = "window ais-details";
   element.innerHTML =
-    '<div class="page"><div class="head"><h2>AIS vessel details</h2><button type="button" title="Close">×</button></div>' +
-    '<div class="scroll"></div><div class="foot"><button type="button" disabled>Call</button><span>DSC function is disabled: there is no VHF</span></div></div>';
+    '<div class="page"><div class="head"><h2>' + say("AIS vessel details") + '</h2><button type="button" title="Close">×</button></div>' +
+    '<div class="scroll"></div><div class="foot"><button type="button" disabled>' + say("Call") + '</button><span>DSC function is disabled: there is no VHF</span></div></div>';
   element.querySelector(".head button").onclick = () => {
     element.remove();
     details = null;
@@ -1020,7 +1028,7 @@ function start(given) {
   context = given;
   clearButton.id = "clear-cursor";
   clearButton.type = "button";
-  clearButton.textContent = "Clear cursor";
+  clearButton.textContent = say("Clear cursor");
   clearButton.hidden = true;
   clearButton.onclick = clearCursor;
   document.getElementById("app").append(clearButton);
@@ -1078,15 +1086,17 @@ const flip = (name) => {
   render(true);
 };
 
-const STEPS = { cpa: CPA_STEPS, tcpa: TCPA_STEPS, range: RANGE_STEPS, lost: LOST_STEPS, hideSlow: HIDE_STEPS };
+const STEPS = { cpa: CPA_STEPS, tcpa: TCPA_STEPS, range: RANGE_STEPS, lost: LOST_STEPS, hideSlow: HIDE_STEPS, shown: SHOWN_STEPS, most: MOST_STEPS };
 
 /* A choice in words, as the Zeus3's dialog words it */
 const labelOf = {
   cpa: (v) => `${v} m`,
   tcpa: (v) => `${clock(v).slice(2)} mm:ss`,
-  range: (v) => (v ? `${v / NM} NM` : "All"),
-  lost: (v) => (v >= 60 ? `${v / 60} min` : `${v} s`),
-  hideSlow: (v) => (v ? `${v} kn` : "Off"),
+  range: (v) => (v ? `${v / NM} NM` : "All|range"),
+  lost: (v) => (v >= 60 ? `${v / 60}min` : `${v}sec`),
+  hideSlow: (v) => (v ? `${v} kn` : "Off|slower"),
+  shown: (v) => ["All targets", "Dangerous targets", "No targets"][v],
+  most: (v) => (v ? String(v) : "All"),
 };
 
 /* Several settings at once, from the dialog's Save */
