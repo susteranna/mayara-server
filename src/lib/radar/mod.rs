@@ -49,7 +49,7 @@ use crate::radar::target::{
     has_true_heading,
 };
 use crate::radar::trail::TrailBuffer;
-use crate::stream::SignalKDelta;
+use crate::stream::{ActiveSubscriptions, SignalKDelta};
 use crate::{Brand, Cli, EmulateBrand, TargetMode};
 use range::Ranges;
 
@@ -1543,6 +1543,75 @@ impl SharedRadars {
                 .is_some_and(|key| self.get_by_key(key).is_none())
     }
 
+    /// The alarms of the errors that radars report right now, as far as
+    /// `subscriptions` asks for them: what a client that connects or
+    /// subscribes while they stand has missed. A radar that has not
+    /// reported its ranges yet may already have reported an error.
+    pub fn standing_error_alarms(
+        &self,
+        subscriptions: &mut ActiveSubscriptions,
+    ) -> Option<SignalKDelta> {
+        let mut delta = SignalKDelta::new();
+        for radar in self.get_discovered() {
+            radar.controls.add_active_error_notifications(&mut delta);
+        }
+        delta.apply_subscriptions(subscriptions);
+        delta.build()
+    }
+
+    /// What puts the error alarms of a client right after it missed updates:
+    /// the alarms that stand, as [`Self::standing_error_alarms`] gives them,
+    /// and the end of every alarm in `raised`, the ones it was told of, that
+    /// stands no more. Its radar may have been forgotten since.
+    pub fn error_alarms_after_a_gap(
+        &self,
+        subscriptions: &mut ActiveSubscriptions,
+        raised: &HashSet<String>,
+    ) -> Option<SignalKDelta> {
+        let mut delta = SignalKDelta::new();
+        for radar in self.get_discovered() {
+            radar.controls.add_active_error_notifications(&mut delta);
+        }
+        let mut standing = HashSet::new();
+        delta.note_radar_error_alarms(&mut standing);
+        delta.apply_subscriptions(subscriptions);
+        for path in raised.difference(&standing) {
+            delta.add_notification_update(path, settings::radar_error_cleared(path), "mayara");
+        }
+        delta.build()
+    }
+
+    /// The brands whose beacons the locator listens for.
+    ///
+    /// While it keeps looking that is every brand. After that it is only the
+    /// brands with a radar that is kept while silent and is silent now: such a
+    /// radar may have come back at another address, which only its beacon
+    /// tells. A replay's radar is silent whenever the recording is.
+    pub(crate) fn listen_for(&self, args: &Cli) -> ListenFor {
+        self.listen_for_at(args, now_millis())
+    }
+
+    fn listen_for_at(&self, args: &Cli, now: u64) -> ListenFor {
+        if self.keep_looking(args) {
+            return ListenFor::Every;
+        }
+        if args.is_replay() {
+            return ListenFor::Only(HashSet::new());
+        }
+        let radars = self.radars.read().unwrap();
+        ListenFor::Only(
+            radars
+                .info
+                .values()
+                .filter(|info| {
+                    kept_while_silent(&info.brand)
+                        && info.input_silence_at(now) >= Self::RADAR_SILENCE_TIMEOUT
+                })
+                .map(|info| info.brand)
+                .collect(),
+        )
+    }
+
     /// Recompute the `UserName` control for every radar that has reported a name
     /// (see [`RadarInfo::reported_name`]). A radar whose reported name is unique
     /// gets that name verbatim; radars sharing a reported name are disambiguated
@@ -1609,7 +1678,7 @@ impl SharedRadars {
     }
 
     pub fn remove(&self, key: &str) {
-        let removed = self.radars.write().unwrap().info.remove(key);
+        let removed = self.radars.write().unwrap().forget(key);
         if let Some(info) = removed {
             info.stop_tasks();
         }
@@ -1643,9 +1712,7 @@ impl SharedRadars {
                 .filter(|info| !host_has(&info.nic_addr))
                 .map(|info| info.key.clone())
                 .collect();
-            keys.iter()
-                .filter_map(|key| radars.info.remove(key))
-                .collect()
+            keys.iter().filter_map(|key| radars.forget(key)).collect()
         };
         lost.into_iter()
             .map(|info| {
@@ -1679,9 +1746,7 @@ impl SharedRadars {
                 .flatten()
                 .map(|info| info.key.clone())
                 .collect();
-            keys.iter()
-                .filter_map(|key| radars.info.remove(key))
-                .collect()
+            keys.iter().filter_map(|key| radars.forget(key)).collect()
         };
         gone.into_iter()
             .map(|info| {
@@ -1813,6 +1878,17 @@ struct Radars {
     tracker_command_tx: Option<mpsc::Sender<TrackerCommand>>,
 }
 
+impl Radars {
+    /// Take the radar `key` out of the registry and clear its error alarms.
+    /// The caller holds the registry lock, so the clears go out before the
+    /// same radar can be found again and raise an alarm of its own.
+    fn forget(&mut self, key: &str) -> Option<RadarInfo> {
+        let info = self.info.remove(key)?;
+        info.controls.retire_radar_error_notifications();
+        Some(info)
+    }
+}
+
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub enum Power {
     Off,
@@ -1893,6 +1969,35 @@ fn should_power_off(silence: Duration, current_power: Option<i32>) -> bool {
     silence >= SharedRadars::RADAR_SILENCE_TIMEOUT && current_power != Some(Power::Off as i32)
 }
 
+/// The brands the locator listens for; see [`SharedRadars::listen_for`].
+#[derive(Debug, PartialEq)]
+pub(crate) enum ListenFor {
+    Every,
+    Only(HashSet<Brand>),
+}
+
+impl ListenFor {
+    pub(crate) fn includes(&self, brand: Brand) -> bool {
+        match self {
+            ListenFor::Every => true,
+            ListenFor::Only(brands) => brands.contains(&brand),
+        }
+    }
+
+    pub(crate) fn any(&self) -> bool {
+        match self {
+            ListenFor::Every => true,
+            ListenFor::Only(brands) => !brands.is_empty(),
+        }
+    }
+}
+
+/// Whether a radar of `brand` stays listed however long it is silent; see
+/// [`should_forget`].
+fn kept_while_silent(brand: &Brand) -> bool {
+    *brand == Brand::Raymarine
+}
+
 /// Decide whether an antenna whose ranges have been silent for `silences`
 /// should be forgotten: once every range has been silent for
 /// [`SharedRadars::RADAR_FORGET_TIMEOUT`]. A Raymarine radar is kept: a
@@ -1900,10 +2005,20 @@ fn should_power_off(silence: Duration, current_power: Option<i32>) -> bool {
 /// search for radars that a forgotten one restarts would instead wake it
 /// unasked, undoing an MFD's Off.
 fn should_forget(brand: &Brand, silences: &[Duration]) -> bool {
-    *brand != Brand::Raymarine
+    !kept_while_silent(brand)
         && silences
             .iter()
             .all(|s| *s >= SharedRadars::RADAR_FORGET_TIMEOUT)
+}
+
+/// What became of a control request; see
+/// [`CommonRadar::process_control_update`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum CommandOutcome {
+    /// The request was carried out, or handed to the radar.
+    Done,
+    /// The request did not reach the radar and the client was told why.
+    Refused,
 }
 
 /// The dual-range ids a transmit claim is keyed on: the primary range and,
@@ -2350,11 +2465,13 @@ impl CommonRadar {
     ///
     /// Received a control update from the (web) client over the receiver channel
     ///
+    /// `Err` means the receiver cannot go on. A request the radar did not
+    /// get, with the client told why, is `Ok(CommandOutcome::Refused)`.
     pub async fn process_control_update<T: CommandSender>(
         &mut self,
         control_update: ControlUpdate,
         command_sender: &mut Option<T>,
-    ) -> Result<(), RadarError> {
+    ) -> Result<CommandOutcome, RadarError> {
         let cv = control_update.control_value;
         let reply_tx = control_update.reply_tx;
 
@@ -2465,7 +2582,7 @@ impl CommonRadar {
                                 }
                             }
                         }
-                        return Ok(());
+                        return Ok(CommandOutcome::Done);
                     }
                     ControlId::ArpaDetectMaxSpeed | ControlId::DopplerAutoTrack => {
                         let value = cv.as_value()?;
@@ -2478,7 +2595,7 @@ impl CommonRadar {
                         if result.is_ok() {
                             self.update(); // Persist the change
                         }
-                        return result;
+                        return result.map(|()| CommandOutcome::Done);
                     }
                     ControlId::ExclusionZone1
                     | ControlId::ExclusionZone2
@@ -2489,7 +2606,7 @@ impl CommonRadar {
                     | ControlId::ExclusionRect3
                     | ControlId::ExclusionRect4 => {
                         self.update();
-                        return Ok(());
+                        return Ok(CommandOutcome::Done);
                     }
                     ControlId::ClearTargets => {
                         if let Some(tx) = self.radars.get_tracker_command_tx() {
@@ -2497,21 +2614,22 @@ impl CommonRadar {
                                 radar_key: self.key.clone(),
                             });
                         }
-                        return Ok(());
+                        return Ok(CommandOutcome::Done);
                     }
                     _ => {}
                 }
 
                 match self.trails.set_control_value(&self.info.controls, &cv) {
                     Ok(()) => {
-                        return Ok(());
+                        return Ok(CommandOutcome::Done);
                     }
                     Err(e) => {
                         return self
                             .info
                             .controls
                             .send_error_to_client(reply_tx, &cv, &e)
-                            .await;
+                            .await
+                            .map(|()| CommandOutcome::Refused);
                     }
                 };
             }
@@ -2529,7 +2647,8 @@ impl CommonRadar {
                         .info
                         .controls
                         .send_error_to_client(reply_tx, &cv, &e)
-                        .await;
+                        .await
+                        .map(|()| CommandOutcome::Refused);
                 }
                 if let Some(command_sender) = command_sender {
                     if let Err(e) = command_sender.set_control(&cv, &self.info.controls).await {
@@ -2537,7 +2656,8 @@ impl CommonRadar {
                             .info
                             .controls
                             .send_error_to_client(reply_tx, &cv, &e)
-                            .await;
+                            .await
+                            .map(|()| CommandOutcome::Refused);
                     } else {
                         self.info.controls.set_refresh(&cv.id);
                     }
@@ -2557,12 +2677,13 @@ impl CommonRadar {
                         .info
                         .controls
                         .send_error_to_client(reply_tx, &cv, &RadarError::NotConnected)
-                        .await;
+                        .await
+                        .map(|()| CommandOutcome::Refused);
                 }
             }
         }
 
-        Ok(())
+        Ok(CommandOutcome::Done)
     }
 
     /// Begin (or continue) a spoke-batch. Idempotent: if a batch is already
@@ -3570,6 +3691,216 @@ mod tests {
         assert!(radars.get_by_key(&asleep.key()).is_some());
     }
 
+    /// Once a radar is found the locator used to stop listening for good, so
+    /// a Raymarine that came back at another address was never heard (#1039).
+    #[test]
+    fn a_silent_raymarine_is_listened_for() {
+        use clap::Parser;
+        let args = Cli::parse_from(["mayara-server"]);
+        let radars = SharedRadars::new();
+        let mut radar = test_helpers::radar_info(&radars, "0003", None);
+        radar.brand = Brand::Raymarine;
+        let radar = radars.add(radar).unwrap();
+
+        heard_before_now(&radar, Duration::ZERO);
+        let heard = radars.listen_for_at(&args, NOW);
+        assert!(!heard.any(), "a radar that reports needs no beacon");
+
+        heard_before_now(&radar, SharedRadars::RADAR_SILENCE_TIMEOUT);
+        let silent = radars.listen_for_at(&args, NOW);
+        assert!(silent.includes(Brand::Raymarine));
+        assert!(!silent.includes(Brand::Navico), "no other radar is wanted");
+    }
+
+    #[test]
+    fn a_silent_radar_of_a_brand_that_is_forgotten_is_not_listened_for() {
+        use clap::Parser;
+        let args = Cli::parse_from(["mayara-server"]);
+        let radars = SharedRadars::new();
+        let radar = radars
+            .add(test_helpers::radar_info(&radars, "0003", None))
+            .unwrap();
+        assert_ne!(radar.brand, Brand::Raymarine);
+
+        heard_before_now(&radar, SharedRadars::RADAR_SILENCE_TIMEOUT);
+
+        assert!(!radars.listen_for_at(&args, NOW).any());
+    }
+
+    #[test]
+    fn every_brand_is_listened_for_while_looking() {
+        use clap::Parser;
+        let args = Cli::parse_from(["mayara-server"]);
+
+        assert_eq!(
+            SharedRadars::new().listen_for_at(&args, NOW),
+            ListenFor::Every
+        );
+    }
+
+    use crate::stream::Subscribe;
+
+    /// A radar with an error standing, which has not reported its ranges.
+    fn radars_with_a_standing_error() -> SharedRadars {
+        let radars = SharedRadars::new();
+        let radar = radars
+            .add(test_helpers::radar_info(&radars, "1006", None))
+            .unwrap();
+        assert!(radars.get_active().is_empty());
+        radar
+            .controls
+            .send_radar_error_notification(0x12, None, true);
+        radars
+    }
+
+    fn subscribed_to(mode: Subscribe, paths: &[&str]) -> ActiveSubscriptions {
+        use crate::stream::Subscription;
+        let mut subscriptions = ActiveSubscriptions::new(mode);
+        if !paths.is_empty() {
+            let paths: Vec<Value> = paths
+                .iter()
+                .map(|path| serde_json::json!({ "path": path }))
+                .collect();
+            let subscription: Subscription =
+                serde_json::from_value(serde_json::json!({ "subscribe": paths })).unwrap();
+            subscriptions.subscribe(subscription).unwrap();
+        }
+        subscriptions
+    }
+
+    /// An error was announced once, when it appeared, so a client that
+    /// connected later never saw it (#1006).
+    #[test]
+    fn a_client_is_told_of_the_errors_that_stand() {
+        let radars = radars_with_a_standing_error();
+
+        for mut subscriptions in [
+            subscribed_to(Subscribe::All, &[]),
+            subscribed_to(Subscribe::SelfOnly, &[]),
+            subscribed_to(Subscribe::None, &["notifications.radar.*"]),
+        ] {
+            let delta = radars.standing_error_alarms(&mut subscriptions).unwrap();
+            let delta = serde_json::to_string(&delta).unwrap();
+            assert!(delta.contains(".error.0x12"), "{delta}");
+            assert!(delta.contains(r#""state":"alarm""#), "{delta}");
+        }
+    }
+
+    /// The notification that clears an alarm reaches only a client that
+    /// subscribed to it, so no other client may be told of the alarm.
+    #[test]
+    fn a_client_that_did_not_ask_is_not_told_of_an_error() {
+        let radars = radars_with_a_standing_error();
+
+        for mut subscriptions in [
+            subscribed_to(Subscribe::None, &[]),
+            subscribed_to(Subscribe::None, &["radars.*"]),
+        ] {
+            assert!(radars.standing_error_alarms(&mut subscriptions).is_none());
+        }
+    }
+
+    /// The alarms a client knows to stand once it was sent those of
+    /// `radars`.
+    fn told_of_the_standing_alarms(
+        radars: &SharedRadars,
+        subscriptions: &mut ActiveSubscriptions,
+    ) -> HashSet<String> {
+        let mut raised = HashSet::new();
+        radars
+            .standing_error_alarms(subscriptions)
+            .unwrap()
+            .note_radar_error_alarms(&mut raised);
+        raised
+    }
+
+    /// A client that fell behind on the stream may have missed the end of an
+    /// alarm, and nothing would ever lower it again.
+    #[test]
+    fn a_client_that_missed_the_end_of_an_alarm_is_told_it() {
+        let radars = radars_with_a_standing_error();
+        let mut subscriptions = subscribed_to(Subscribe::SelfOnly, &[]);
+        let mut raised = told_of_the_standing_alarms(&radars, &mut subscriptions);
+        radars.get_discovered()[0]
+            .controls
+            .send_radar_error_notification(0x12, None, false);
+
+        let delta = radars
+            .error_alarms_after_a_gap(&mut subscriptions, &raised)
+            .unwrap();
+
+        let text = serde_json::to_string(&delta).unwrap();
+        assert!(text.contains(".error.0x12"), "{text}");
+        assert!(text.contains(r#""state":"normal""#), "{text}");
+        delta.note_radar_error_alarms(&mut raised);
+        assert!(raised.is_empty());
+    }
+
+    #[test]
+    fn a_client_that_missed_a_radar_being_forgotten_is_told_its_alarms_ended() {
+        let radars = radars_with_a_standing_error();
+        let mut subscriptions = subscribed_to(Subscribe::SelfOnly, &[]);
+        let raised = told_of_the_standing_alarms(&radars, &mut subscriptions);
+        radars.remove(&radars.get_discovered()[0].key());
+
+        let delta = radars
+            .error_alarms_after_a_gap(&mut subscriptions, &raised)
+            .unwrap();
+
+        let text = serde_json::to_string(&delta).unwrap();
+        assert!(text.contains(".error.0x12"), "{text}");
+        assert!(text.contains(r#""state":"normal""#), "{text}");
+    }
+
+    #[test]
+    fn a_client_that_missed_an_alarm_being_raised_is_told_it() {
+        let radars = radars_with_a_standing_error();
+        let mut subscriptions = subscribed_to(Subscribe::SelfOnly, &[]);
+
+        let delta = radars
+            .error_alarms_after_a_gap(&mut subscriptions, &HashSet::new())
+            .unwrap();
+
+        let text = serde_json::to_string(&delta).unwrap();
+        assert!(text.contains(r#""state":"alarm""#), "{text}");
+        assert!(!text.contains(r#""state":"normal""#), "{text}");
+    }
+
+    /// An alarm that still stands is not ended, whatever the client missed.
+    #[test]
+    fn an_alarm_that_stands_is_not_ended_after_a_gap() {
+        let radars = radars_with_a_standing_error();
+        let mut subscriptions = subscribed_to(Subscribe::SelfOnly, &[]);
+        let raised = told_of_the_standing_alarms(&radars, &mut subscriptions);
+
+        let delta = radars
+            .error_alarms_after_a_gap(&mut subscriptions, &raised)
+            .unwrap();
+
+        let text = serde_json::to_string(&delta).unwrap();
+        assert!(!text.contains(r#""state":"normal""#), "{text}");
+    }
+
+    /// A radar forgotten while it reports an error leaves no receiver to
+    /// clear the alarm, so forgetting it must (#1006).
+    #[test]
+    fn forgetting_a_radar_clears_its_error_alarms() {
+        let radars = SharedRadars::new();
+        let radar = radars
+            .add(test_helpers::radar_info(&radars, "1006", None))
+            .unwrap();
+        radar
+            .controls
+            .send_radar_error_notification(0x12, None, true);
+        let mut deltas = radars.new_sk_client_subscription();
+
+        radars.remove(&radar.key());
+
+        let delta = serde_json::to_string(&deltas.try_recv().unwrap()).unwrap();
+        assert!(delta.contains(".error.0x12"), "{delta}");
+        assert!(delta.contains(r#""state":"normal""#), "{delta}");
+    }
+
     #[test]
     fn an_update_changes_the_registered_radar() {
         let radars = SharedRadars::new();
@@ -3806,6 +4137,86 @@ mod tests {
             assert!(radar.stand_down(), "{cv:?}");
             radars.refresh_stand_down_at(request + PERIOD.as_millis() as u64 - 1);
             assert!(radar.stand_down(), "{cv:?}");
+        }
+    }
+
+    /// A command sender that answers every request the same way.
+    struct FixedSender {
+        accepts: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::brand::CommandSender for FixedSender {
+        async fn set_control(
+            &mut self,
+            _cv: &ControlValue,
+            _controls: &SharedControls,
+        ) -> Result<(), RadarError> {
+            if self.accepts {
+                Ok(())
+            } else {
+                Err(RadarError::NotConnected)
+            }
+        }
+    }
+
+    /// What a Power request for `power` comes to with `sender`.
+    async fn outcome_of_power_request(
+        power: Power,
+        sender: Option<FixedSender>,
+    ) -> Result<CommandOutcome, RadarError> {
+        let radars = SharedRadars::new();
+        let info = test_helpers::radar_info(&radars, "1046", None);
+        let control_update_rx = info.controls.control_update_subscribe();
+        let args = <Cli as clap::Parser>::parse_from(["mayara-server"]);
+        let mut common = CommonRadar::new(
+            &args,
+            info.key(),
+            info,
+            radars,
+            control_update_rx,
+            false,
+            None,
+        );
+        let (reply_tx, _reply_rx) = mpsc::channel(4);
+        let update = ControlUpdate {
+            reply_tx,
+            control_value: ControlValue::new(ControlId::Power, Value::from(power as i32)),
+        };
+        let mut sender = sender;
+        common.process_control_update(update, &mut sender).await
+    }
+
+    /// A command the radar did not get used to come back as `Ok`, the same
+    /// as one it got, once the client had been told. Auto standby then took
+    /// a failed Transmit for its own and forgot one after a failed Standby
+    /// (#1046).
+    #[tokio::test]
+    async fn a_power_request_that_fails_is_refused() {
+        for power in [Power::Transmit, Power::Standby] {
+            let failing = Some(FixedSender { accepts: false });
+            assert_eq!(
+                outcome_of_power_request(power, failing).await.unwrap(),
+                CommandOutcome::Refused,
+                "{power:?}"
+            );
+            assert_eq!(
+                outcome_of_power_request(power, None).await.unwrap(),
+                CommandOutcome::Refused,
+                "{power:?} with no command channel"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_power_request_the_radar_gets_is_done() {
+        for power in [Power::Transmit, Power::Standby] {
+            let accepting = Some(FixedSender { accepts: true });
+            assert_eq!(
+                outcome_of_power_request(power, accepting).await.unwrap(),
+                CommandOutcome::Done,
+                "{power:?}"
+            );
         }
     }
 

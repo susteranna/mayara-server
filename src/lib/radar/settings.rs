@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use num_derive::{FromPrimitive, ToPrimitive};
 use num_traits::{FromPrimitive, ToPrimitive};
 use serde::{Deserialize, Deserializer, Serialize, de::Visitor, ser::Serializer};
@@ -6,6 +6,7 @@ use serde_json::{Number, Value};
 use std::cell::RefCell;
 use std::{
     borrow::Cow,
+    collections::BTreeMap,
     collections::{HashMap, HashSet},
     convert::From,
     fmt::{self, Display},
@@ -683,6 +684,18 @@ pub struct Controls {
     /// reachable.
     #[serde(skip)]
     replay_local: HashSet<ControlId>,
+
+    /// The errors the radar reports right now, by code, each with its name
+    /// when the code is recognised. Kept so that a client that connects
+    /// later can be told, and so that they can be cleared with the radar.
+    #[serde(skip)]
+    active_errors: BTreeMap<u32, Option<String>>,
+
+    /// True once the radar is forgotten and its alarms are cleared. Its
+    /// receiver may still be handling a report then, and an error from that
+    /// report would raise an alarm that nothing clears.
+    #[serde(skip)]
+    errors_retired: bool,
 }
 
 impl Controls {
@@ -838,7 +851,51 @@ impl Controls {
             control_update_tx,
             command_reachable: true,
             replay_local: HashSet::new(),
+            active_errors: BTreeMap::new(),
+            errors_retired: false,
         }
+    }
+}
+
+fn radar_error_path(radar_id: &str, code: u32) -> String {
+    format!("notifications.radar.{}.error.{:#x}", radar_id, code)
+}
+
+/// Whether `path` is the alarm of an error some radar reports.
+pub(crate) fn is_radar_error_path(path: &str) -> bool {
+    let mut parts = path.split('.');
+    parts.next() == Some("notifications")
+        && parts.next() == Some("radar")
+        && parts.next().is_some()
+        && parts.next() == Some("error")
+        && parts.next().is_some()
+        && parts.next().is_none()
+}
+
+/// The notification that ends the alarm at `path`, a radar error path.
+pub(crate) fn radar_error_cleared(path: &str) -> NotificationValue {
+    error_cleared(path.rsplit('.').next().unwrap_or_default())
+}
+
+fn error_cleared(code: &str) -> NotificationValue {
+    NotificationValue {
+        state: NotificationState::Normal,
+        method: Vec::new(),
+        message: format!("Radar error {code} cleared"),
+    }
+}
+
+fn radar_error_notification(code: u32, name: Option<&str>, active: bool) -> NotificationValue {
+    if !active {
+        return error_cleared(&format!("{code:#x}"));
+    }
+    NotificationValue {
+        state: NotificationState::Alarm,
+        method: vec![NotificationMethod::Visual, NotificationMethod::Sound],
+        message: match name {
+            Some(name) => format!("Radar error: {}", name),
+            None => format!("Radar error code {:#x}", code),
+        },
     }
 }
 
@@ -1365,6 +1422,51 @@ impl SharedControls {
         Ok(())
     }
 
+    /// As [`Self::process_client_request`], for a chartplotter that mayara
+    /// poses as a radar to.
+    ///
+    /// A plotter steps through the ranges of its own units, whatever units
+    /// the radar is set to. So a radar that can range in nautical miles and
+    /// in kilometres is asked for the nearest range of either, and takes on
+    /// the units of that range. Held to its own units it would answer 1/4 nm
+    /// with 500 m, from where a plotter's next step in is 1/4 nm again.
+    pub(crate) fn process_plotter_request(
+        &self,
+        mut control_value: ControlValue,
+        reply_tx: tokio::sync::mpsc::Sender<ControlValue>,
+    ) -> Result<(), RadarError> {
+        if control_value.id == ControlId::Range
+            && control_value.units.is_none()
+            && let Some(asked) = control_value.value.as_ref().and_then(|v| v.as_f64())
+            && let Some(range) = self.nearest_range_in_either_units(asked)
+        {
+            control_value.value = Some(range.into());
+            // In explicit units a range is not held to the current list.
+            control_value.units = Some(Units::Meters);
+        }
+        self.process_client_request(control_value, reply_tx)
+    }
+
+    /// The nautical or metric range nearest to `meters`, for a radar that
+    /// has both and is set to one of them.
+    fn nearest_range_in_either_units(&self, meters: f64) -> Option<f64> {
+        let locked = self.controls.read().unwrap();
+        let units = locked
+            .controls
+            .get(&ControlId::RangeUnits)?
+            .value
+            .map(|v| v as i32)?;
+        if units != RANGE_UNITS_NAUTICAL && units != RANGE_UNITS_METRIC {
+            return None;
+        }
+        locked
+            .all_ranges
+            .all
+            .iter()
+            .map(|range| range.distance() as f64)
+            .min_by(|a, b| (a - meters).abs().total_cmp(&(b - meters).abs()))
+    }
+
     pub fn send_to_command_handler(
         &self,
         control_value: ControlValue,
@@ -1431,32 +1533,58 @@ impl SharedControls {
         name: Option<&str>,
         active: bool,
     ) {
-        let locked = self.controls.read().unwrap();
-        let path = format!("notifications.radar.{}.error.{:#x}", locked.radar_id, code);
-        let (state, method, message) = if active {
-            let message = match name {
-                Some(name) => format!("Radar error: {}", name),
-                None => format!("Radar error code {:#x}", code),
-            };
-            (
-                NotificationState::Alarm,
-                vec![NotificationMethod::Visual, NotificationMethod::Sound],
-                message,
-            )
+        let mut locked = self.controls.write().unwrap();
+        if locked.errors_retired {
+            return;
+        }
+        if active {
+            locked.active_errors.insert(code, name.map(str::to_string));
         } else {
-            (
-                NotificationState::Normal,
-                Vec::new(),
-                format!("Radar error {:#x} cleared", code),
-            )
-        };
-        let value = NotificationValue {
-            state,
-            method,
-            message,
-        };
+            locked.active_errors.remove(&code);
+        }
         let mut delta = SignalKDelta::new();
-        delta.add_notification_update(&path, value, "mayara");
+        delta.add_notification_update(
+            &radar_error_path(&locked.radar_id, code),
+            radar_error_notification(code, name, active),
+            "mayara",
+        );
+        if let Err(e) = locked.sk_client_tx.send(delta) {
+            log::trace!("Failed to broadcast radar error notification: {}", e);
+        }
+    }
+
+    /// Add the alarm of every error this radar reports right now to `delta`,
+    /// for a client that connects while they stand: an error is announced
+    /// only when it appears.
+    pub fn add_active_error_notifications(&self, delta: &mut SignalKDelta) {
+        let locked = self.controls.read().unwrap();
+        for (code, name) in &locked.active_errors {
+            delta.add_notification_update(
+                &radar_error_path(&locked.radar_id, *code),
+                radar_error_notification(*code, name.as_deref(), true),
+                "mayara",
+            );
+        }
+    }
+
+    /// Clear the alarm of every error this radar reports, and raise no more.
+    /// For a radar that is forgotten: its receiver stops and will never clear
+    /// them itself. A radar found again has controls of its own.
+    pub(crate) fn retire_radar_error_notifications(&self) {
+        let mut locked = self.controls.write().unwrap();
+        locked.errors_retired = true;
+        let codes = std::mem::take(&mut locked.active_errors);
+        if codes.is_empty() {
+            return;
+        }
+        let mut delta = SignalKDelta::new();
+        for code in codes.into_keys() {
+            delta.add_notification_update(
+                &radar_error_path(&locked.radar_id, code),
+                radar_error_notification(code, None, false),
+                "mayara",
+            );
+        }
         if let Err(e) = locked.sk_client_tx.send(delta) {
             log::trace!("Failed to broadcast radar error notification: {}", e);
         }
@@ -2236,7 +2364,7 @@ impl SharedControls {
             control.start_distance = Some(zone.start_distance);
             control.end_distance = Some(zone.end_distance);
             control.enabled = Some(zone.enabled);
-            control.timestamp = Some(Utc::now());
+            control.timestamp = Some(Timestamp::now());
         }
     }
 
@@ -2260,7 +2388,7 @@ impl SharedControls {
             control.start_distance = Some(zone.start_distance);
             control.end_distance = Some(zone.end_distance);
             control.enabled = Some(zone.enabled);
-            control.timestamp = Some(Utc::now());
+            control.timestamp = Some(Timestamp::now());
         }
     }
 
@@ -2286,7 +2414,7 @@ impl SharedControls {
             control.y2 = Some(rect.y2);
             control.width = Some(rect.width);
             control.enabled = Some(rect.enabled);
-            control.timestamp = Some(Utc::now());
+            control.timestamp = Some(Timestamp::now());
         }
     }
 
@@ -2409,7 +2537,7 @@ pub struct ControlValue {
     pub width: Option<f64>,
     /// Timestamp when the control value was last changed
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub timestamp: Option<DateTime<Utc>>,
+    pub timestamp: Option<Timestamp>,
 }
 
 impl ControlValue {
@@ -2656,8 +2784,8 @@ pub struct RadarControlValue {
     pub width: Option<f64>,
     /// Timestamp when the control value was last changed (ISO 8601 format)
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schema(read_only = true, example = "2025-01-15T10:30:00Z")]
-    pub timestamp: Option<DateTime<Utc>>,
+    #[schema(value_type = Option<String>, format = DateTime, read_only = true, example = "2025-01-15T10:30:00Z")]
+    pub timestamp: Option<Timestamp>,
 }
 
 impl RadarControlValue {
@@ -2852,8 +2980,8 @@ pub struct BareControlValue {
     pub width: Option<f64>,
     /// Timestamp when the control value was last changed (ISO 8601 format)
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schema(read_only = true, example = "2025-01-15T10:30:00Z")]
-    pub timestamp: Option<DateTime<Utc>>,
+    #[schema(value_type = Option<String>, format = DateTime, read_only = true, example = "2025-01-15T10:30:00Z")]
+    pub timestamp: Option<Timestamp>,
 }
 
 impl BareControlValue {
@@ -3394,14 +3522,14 @@ pub struct Control {
     pub width: Option<f64>,
     /// Timestamp when the control value was last changed
     #[serde(skip)]
-    pub timestamp: Option<DateTime<Utc>>,
+    pub timestamp: Option<Timestamp>,
 }
 
 impl Control {
     fn new(item: ControlDefinition) -> Self {
         let value = item.default_value;
         let timestamp = if value.is_some() {
-            Some(Utc::now())
+            Some(Timestamp::now())
         } else {
             None
         };
@@ -3798,7 +3926,7 @@ impl Control {
                 self.enabled = enabled;
             }
             self.needs_refresh = false;
-            self.timestamp = Some(Utc::now());
+            self.timestamp = Some(Timestamp::now());
 
             Ok(Some(()))
         } else if self.needs_refresh || self.item.is_send_always {
@@ -3824,7 +3952,7 @@ impl Control {
         self.auto = auto.or(self.auto);
         self.enabled = enabled.or(self.enabled);
         self.needs_refresh = false;
-        self.timestamp = Some(Utc::now());
+        self.timestamp = Some(Timestamp::now());
         Ok(Some(()))
     }
 
@@ -3920,7 +4048,7 @@ impl Control {
             self.end_value = Some(end);
             self.enabled = enabled;
             self.needs_refresh = false;
-            self.timestamp = Some(Utc::now());
+            self.timestamp = Some(Timestamp::now());
 
             Ok(Some(()))
         } else if self.needs_refresh || self.item.is_send_always {
@@ -3980,7 +4108,7 @@ impl Control {
             self.end_distance = end_distance;
             self.enabled = enabled;
             self.needs_refresh = false;
-            self.timestamp = Some(Utc::now());
+            self.timestamp = Some(Timestamp::now());
 
             Ok(Some(()))
         } else if self.needs_refresh || self.item.is_send_always {
@@ -4032,7 +4160,7 @@ impl Control {
             self.width = width;
             self.enabled = enabled;
             self.needs_refresh = false;
-            self.timestamp = Some(Utc::now());
+            self.timestamp = Some(Timestamp::now());
 
             Ok(Some(()))
         } else if self.needs_refresh || self.item.is_send_always {
@@ -4048,7 +4176,7 @@ impl Control {
         if self.description != value {
             self.description = value;
             self.needs_refresh = false;
-            self.timestamp = Some(Utc::now());
+            self.timestamp = Some(Timestamp::now());
             log::trace!("Set {} to {:?}", self.item.control_id, self.description);
             Some(())
         } else if self.needs_refresh {
@@ -4180,6 +4308,9 @@ pub struct AutomaticValue {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) auto_adjust_max_value: Option<f64>,
 }
+
+/// The longest warm-up [`ControlId::WarmupTime`] can show, in seconds.
+pub(crate) const WARMUP_TIME_MAX: f64 = 255.;
 
 pub(crate) const HAS_AUTO_NOT_ADJUSTABLE: AutomaticValue = AutomaticValue {
     has_auto: true,
@@ -4740,6 +4871,112 @@ mod test {
         (controls, sk_rx)
     }
 
+    /// The `notifications.*` (path, state) pairs in `delta`, as a Signal K
+    /// client sees them.
+    fn notification_states(delta: &SignalKDelta) -> Vec<(String, String)> {
+        let json = serde_json::to_value(delta).unwrap();
+        let mut states = Vec::new();
+        for update in json["updates"].as_array().into_iter().flatten() {
+            for value in update["values"].as_array().into_iter().flatten() {
+                states.push((
+                    value["path"].as_str().unwrap().to_string(),
+                    value["value"]["state"].as_str().unwrap().to_string(),
+                ));
+            }
+        }
+        states
+    }
+
+    fn pair(path: &str, state: &str) -> (String, String) {
+        (path.to_string(), state.to_string())
+    }
+
+    /// An error was announced once, when it appeared, so a client that
+    /// connected later never saw it (#1006).
+    #[test]
+    fn a_client_that_connects_later_is_told_of_the_errors_that_stand() {
+        let (controls, _sk_rx) = test_controls_with_deltas();
+        controls.send_radar_error_notification(0x12, Some("Zero bearing fault"), true);
+        controls.send_radar_error_notification(0x34, None, true);
+        controls.send_radar_error_notification(0x56, None, true);
+        controls.send_radar_error_notification(0x34, None, false);
+
+        let mut delta = SignalKDelta::new();
+        controls.add_active_error_notifications(&mut delta);
+
+        assert_eq!(
+            notification_states(&delta),
+            vec![
+                pair("notifications.radar.test.error.0x12", "alarm"),
+                pair("notifications.radar.test.error.0x56", "alarm"),
+            ]
+        );
+        let json = serde_json::to_string(&delta).unwrap();
+        assert!(json.contains("Radar error: Zero bearing fault"), "{json}");
+    }
+
+    #[test]
+    fn a_client_is_told_nothing_when_no_error_stands() {
+        let (controls, _sk_rx) = test_controls_with_deltas();
+
+        let mut delta = SignalKDelta::new();
+        controls.add_active_error_notifications(&mut delta);
+
+        assert!(notification_states(&delta).is_empty());
+    }
+
+    /// The alarm of a radar that was forgotten while it reported an error
+    /// used to stay raised: nothing was left to clear it (#1006).
+    #[test]
+    fn only_the_alarm_of_a_radar_error_is_a_radar_error_path() {
+        assert!(is_radar_error_path(&radar_error_path("nav1034A", 0x12)));
+        assert!(!is_radar_error_path(
+            "notifications.radar.nav1034A.guardZone.1"
+        ));
+        assert!(!is_radar_error_path("notifications.radar.nav1034A.error"));
+        assert!(!is_radar_error_path("radars.nav1034A.error.0x12"));
+    }
+
+    #[test]
+    fn retiring_lowers_every_alarm_that_stands() {
+        let (controls, mut sk_rx) = test_controls_with_deltas();
+        controls.send_radar_error_notification(0x12, None, true);
+        controls.send_radar_error_notification(0x56, None, true);
+        while sk_rx.try_recv().is_ok() {}
+
+        controls.retire_radar_error_notifications();
+
+        let mut cleared = Vec::new();
+        while let Ok(delta) = sk_rx.try_recv() {
+            cleared.extend(notification_states(&delta));
+        }
+        assert_eq!(
+            cleared,
+            vec![
+                pair("notifications.radar.test.error.0x12", "normal"),
+                pair("notifications.radar.test.error.0x56", "normal"),
+            ]
+        );
+        let mut delta = SignalKDelta::new();
+        controls.add_active_error_notifications(&mut delta);
+        assert!(notification_states(&delta).is_empty());
+    }
+
+    /// The receiver of a forgotten radar may still be handling a report.
+    /// An error from it would raise an alarm that nothing clears.
+    #[test]
+    fn a_retired_radar_raises_no_alarm() {
+        let (controls, mut sk_rx) = test_controls_with_deltas();
+        controls.retire_radar_error_notifications();
+
+        controls.send_radar_error_notification(0x12, None, true);
+
+        assert!(sk_rx.try_recv().is_err());
+        let mut delta = SignalKDelta::new();
+        controls.add_active_error_notifications(&mut delta);
+        assert!(notification_states(&delta).is_empty());
+    }
+
     /// A client asking for a range the radar does not offer gets the
     /// nearest one it does. Nearly every control is forwarded to the radar
     /// rather than stored, so what matters is the value that leaves for
@@ -4768,6 +5005,64 @@ mod test {
             value, 11112.,
             "the radar is asked for the nearest settable range, not 9888"
         );
+    }
+
+    /// A radar set to kilometres, with ranges in both units.
+    fn metric_controls_with_both_units() -> SharedControls {
+        let mut controls = test_controls();
+        controls.add(new_list(ControlId::RangeUnits, &["Nautical", "Metric"]));
+        controls
+            .set_value(&ControlId::RangeUnits, RANGE_UNITS_METRIC.into())
+            .unwrap();
+        let ranges = [463, 500, 926, 1000, 1389, 1500];
+        controls.set_valid_ranges(&Ranges::new(
+            ranges.iter().map(|&m| Range::new(m, 0)).collect(),
+        ));
+        controls
+    }
+
+    fn range_sent(controls: &SharedControls, plotter: bool, meters: i32) -> f64 {
+        let mut sent = controls.control_update_subscribe();
+        let (reply_tx, _reply_rx) = tokio::sync::mpsc::channel(8);
+        let cv = ControlValue::new(ControlId::Range, meters.into());
+        if plotter {
+            controls.process_plotter_request(cv, reply_tx).unwrap();
+        } else {
+            controls.process_client_request(cv, reply_tx).unwrap();
+        }
+        let forwarded = sent.try_recv().expect("a request reaches the radar");
+        forwarded.control_value.value.unwrap().as_f64().unwrap()
+    }
+
+    /// A plotter that steps in nautical miles gets those from a radar set
+    /// to kilometres; held to 500 m its next step in would be 1/4 nm again.
+    #[test]
+    fn a_plotter_gets_the_range_it_asks_for_in_either_units() {
+        let controls = metric_controls_with_both_units();
+
+        assert_eq!(range_sent(&controls, true, 463), 463.);
+        assert_eq!(range_sent(&controls, true, 1389), 1389.);
+        assert_eq!(range_sent(&controls, true, 1000), 1000.);
+        assert_eq!(range_sent(&controls, true, 1420), 1389.);
+    }
+
+    /// Mayara's own clients choose from the radar's list in its units.
+    #[test]
+    fn a_client_stays_within_the_radars_own_units() {
+        let controls = metric_controls_with_both_units();
+
+        assert_eq!(range_sent(&controls, false, 463), 500.);
+    }
+
+    /// A radar without a choice of units has one list for everybody.
+    #[test]
+    fn a_plotter_gets_the_nearest_range_of_a_radar_without_units() {
+        let controls = test_controls();
+        for v in [7408, 11112, 14816] {
+            controls.add_valid_value(&ControlId::Range, v);
+        }
+
+        assert_eq!(range_sent(&controls, true, 9888), 11112.);
     }
 
     /// What a radar reports when its last revolution had no GPS position.

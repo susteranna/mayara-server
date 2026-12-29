@@ -14,7 +14,7 @@ use super::marks;
 use super::memory;
 use super::pick;
 use super::processing::{Processing, SIDE_LOBE_BEAMS, expansion_beams, halo_preset};
-use super::receiver::{PERCENT_TO_WIRE, Receiver, SeaTable};
+use super::receiver::{PERCENT_TO_WIRE, RangeTable, Receiver};
 use super::scene;
 use super::spin_up::SpinUp;
 use super::spoke_source::{Batch, Drawn, SpokeSource};
@@ -97,8 +97,9 @@ pub(crate) struct EmulatorReportReceiver {
     doppler_mode: DopplerMode,
     doppler_threshold: f64, // m/s
     receiver: Receiver,
-    /// Per pixel, what the sea asks at the present range
-    sea_table: SeaTable,
+    /// What the receiver's pixels need of their range, kept from batch to
+    /// batch for as long as the settings and the range scale stay.
+    range_table: Option<RangeTable>,
     rain_has_auto: bool,
     /// Whether the picture settings beyond gain, sea and rain act
     processes: bool,
@@ -206,7 +207,7 @@ impl EmulatorReportReceiver {
             doppler_mode: DopplerMode::None,
             doppler_threshold: DEFAULT_DOPPLER_THRESHOLD,
             receiver,
-            sea_table: SeaTable::default(),
+            range_table: None,
             rain_has_auto,
             processes,
             halo,
@@ -918,9 +919,30 @@ impl EmulatorReportReceiver {
             self.rotation_count,
         );
 
+        // the sea of a scene, in place of the emulator's own
+        self.receiver.world_sea = scene::current().and_then(|(s, _)| s.sea);
+        let range_table = self
+            .range_table
+            .take()
+            .filter(|table| {
+                table.is_for(
+                    &self.receiver,
+                    self.meters_per_pixel(),
+                    self.geometry.spoke_len,
+                )
+            })
+            .unwrap_or_else(|| {
+                RangeTable::new(
+                    &self.receiver,
+                    self.meters_per_pixel(),
+                    self.geometry.spoke_len,
+                )
+            });
+
         let mut rotation_ended = false;
         for _ in 0..SPOKES_PER_BATCH {
-            let spoke_data = self.generate_spoke(self.current_spoke, &doppler, &coast_echo);
+            let spoke_data =
+                self.generate_spoke(self.current_spoke, &doppler, &coast_echo, &range_table);
 
             self.common.add_spoke(
                 spoke_range(self.current_range),
@@ -931,6 +953,8 @@ impl EmulatorReportReceiver {
 
             rotation_ended |= self.turn_to_next_spoke();
         }
+
+        self.range_table = Some(range_table);
         rotation_ended
     }
 
@@ -939,6 +963,7 @@ impl EmulatorReportReceiver {
         spoke_angle: u16,
         doppler: &DopplerColors,
         coast_echo: &CoastEcho,
+        range_table: &RangeTable,
     ) -> GenericSpoke {
         // Convert spoke angle to world bearing
         // Spoke 0 = boat heading, increases clockwise
@@ -958,13 +983,13 @@ impl EmulatorReportReceiver {
             world: &self.world,
             coast: &self.coast,
             coast_echo,
-            receiver: &self.receiver,
+            receiver: range_table,
             doppler,
             meters_per_pixel: self.meters_per_pixel(),
             spoke_len: self.geometry.spoke_len,
             rotation: self.rotation_count,
         }
-        .spoke(&mut self.sea_table, spoke_angle, world_bearing_rad)
+        .spoke(spoke_angle, world_bearing_rad)
     }
 
     /// Report the settings the picture starts with, those that leave it clean
@@ -1095,7 +1120,7 @@ struct Sweep<'a> {
     world: &'a EmulatorWorld,
     coast: &'a CoastView,
     coast_echo: &'a CoastEcho,
-    receiver: &'a Receiver,
+    receiver: &'a RangeTable,
     doppler: &'a DopplerColors,
     meters_per_pixel: f64,
     spoke_len: usize,
@@ -1105,17 +1130,13 @@ struct Sweep<'a> {
 impl Sweep<'_> {
     /// The pixels of spoke `spoke`, at true bearing `bearing` in radians:
     /// boats, marks, land and the sea as the radar sees them, one byte each.
-    fn spoke(&self, sea_table: &mut SeaTable, spoke: u16, bearing: f64) -> GenericSpoke {
+    fn spoke(&self, spoke: u16, bearing: f64) -> GenericSpoke {
         let (sin_b, cos_b) = bearing.sin_cos();
         let mut processing = self.processing.unwrap_or_default();
         let given = scene::current().map(|(s, _)| s);
         if given.as_ref().is_some_and(|s| s.lobes) && processing.side_lobes_auto {
             processing.side_lobes = 0.6;
         }
-        // the sea of a scene, in place of the emulator's own
-        let mut receiver = *self.receiver;
-        receiver.world_sea = given.as_ref().and_then(|s| s.sea);
-        receiver.fill_sea_table(sea_table, self.meters_per_pixel, self.spoke_len);
         let beam = if processing.expansion > 0 {
             HALF_BEAM_WIDTH * expansion_beams(processing.expansion)
         } else {
@@ -1138,7 +1159,7 @@ impl Sweep<'_> {
                     self.world
                         .weather_at(sin_b, cos_b, distance, spoke, pixel, self.rotation);
                 let echo = with_land(echo, wet);
-                let shown = receiver.pixel_from(sea_table, echo, spoke, pixel, self.rotation);
+                let shown = self.receiver.pixel(echo, spoke, pixel, self.rotation);
                 let shown = self.doppler.pixel(shown);
                 match &beside {
                     Some(boats)
@@ -1571,7 +1592,7 @@ mod tests {
             world: &world,
             coast: &view,
             coast_echo: &echo,
-            receiver: &receiver,
+            receiver: &RangeTable::new(&receiver, mpp, SPOKE_LEN),
             doppler: &doppler,
             meters_per_pixel: mpp,
             spoke_len: SPOKE_LEN,
@@ -1579,7 +1600,7 @@ mod tests {
         };
         let spoke = |bearing: f64| {
             let spoke = (bearing / TAU * SPOKES as f64) as u16;
-            sweep.spoke(&mut SeaTable::default(), spoke, bearing)
+            sweep.spoke(spoke, bearing)
         };
 
         let north = spoke(0.0);

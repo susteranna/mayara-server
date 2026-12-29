@@ -1,15 +1,14 @@
 use axum::{
     Json, Router, debug_handler,
     extract::{Path, State},
-    http::{HeaderValue, header},
     response::{IntoResponse, Redirect, Response},
     routing::get,
 };
-use axum_embed::ServeEmbed;
 use http::Uri;
 use log::{debug, trace};
 use miette::Result;
 use rust_embed::RustEmbed;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem, pem::PemObject};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -24,11 +23,10 @@ use tokio::{
 };
 use tokio_graceful_shutdown::SubsystemHandle;
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
-use tower::ServiceBuilder;
-use tower_http::set_header::SetResponseHeaderLayer;
 use tower_http::trace::TraceLayer;
 use utoipa::ToSchema;
 
+mod assets;
 #[allow(dead_code)]
 mod axum_extract_ws; // Our own WebSocketUpgrade that supports compression and other features we need
 use axum_extract_ws::Message;
@@ -94,19 +92,26 @@ impl axum::serve::Listener for TlsListener {
     }
 }
 
+/// A failure to read the PEM file `path`, naming the file.
+fn pem_error(path: &std::path::Path, e: pem::Error) -> WebError {
+    let kind = match &e {
+        pem::Error::Io(io) => io.kind(),
+        _ => io::ErrorKind::InvalidData,
+    };
+    io::Error::new(kind, format!("{}: {}", path.display(), e)).into()
+}
+
 fn load_tls_config(
     cert_path: &std::path::Path,
     key_path: &std::path::Path,
 ) -> Result<rustls::ServerConfig, WebError> {
-    let cert_file = std::fs::File::open(cert_path)
-        .map_err(|e| io::Error::new(e.kind(), format!("{}: {}", cert_path.display(), e)))?;
-    let key_file = std::fs::File::open(key_path)
-        .map_err(|e| io::Error::new(e.kind(), format!("{}: {}", key_path.display(), e)))?;
-
-    let certs: Vec<_> =
-        rustls_pemfile::certs(&mut io::BufReader::new(cert_file)).collect::<Result<_, _>>()?;
-    let key = rustls_pemfile::private_key(&mut io::BufReader::new(key_file))?
-        .ok_or_else(|| WebError::NoPrivateKey(key_path.display().to_string()))?;
+    let certs: Vec<_> = CertificateDer::pem_file_iter(cert_path)
+        .and_then(Iterator::collect)
+        .map_err(|e| pem_error(cert_path, e))?;
+    let key = PrivateKeyDer::from_pem_file(key_path).map_err(|e| match e {
+        pem::Error::NoItemsFound => WebError::NoPrivateKey(key_path.display().to_string()),
+        e => pem_error(key_path, e),
+    })?;
 
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
@@ -226,18 +231,6 @@ impl Web {
             _ => None,
         };
 
-        // Wrap the embedded GUI in `Cache-Control: no-cache` so a fresh
-        // mayara image's `web/gui/*` is picked up on the next normal F5
-        // (browser revalidates via the ETags axum-embed already emits).
-        // Without this header, the browser's heuristic cache holds onto
-        // viewer.js/layout.css across mayara updates and the user has
-        // to hard-refresh (Ctrl+Shift+R) to see new GUI features.
-        let serve_assets = ServiceBuilder::new()
-            .layer(SetResponseHeaderLayer::overriding(
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("no-cache"),
-            ))
-            .service(ServeEmbed::<Assets>::new());
         let mut shutdown_rx = self.shutdown_tx.subscribe();
         let shutdown_tx = self.shutdown_tx.clone();
 
@@ -259,7 +252,7 @@ impl Web {
         );
 
         let router = router
-            .fallback_service(serve_assets)
+            .fallback(assets::serve::<Assets>)
             .layer(TraceLayer::new_for_http())
             .with_state(self);
 
@@ -373,7 +366,11 @@ async fn chart_handler(State(web): State<Web>) -> Response {
         return http::StatusCode::NOT_FOUND.into_response();
     };
     match tokio::fs::read(path).await {
-        Ok(read) => ([(header::CONTENT_TYPE, "application/json")], read).into_response(),
+        Ok(read) => (
+            [(axum::http::header::CONTENT_TYPE, "application/json")],
+            read,
+        )
+            .into_response(),
         Err(e) => {
             log::warn!("Cannot read the chart {}: {e}", path.display());
             http::StatusCode::NOT_FOUND.into_response()
@@ -576,6 +573,37 @@ async fn spokes_stream(
 mod tests {
     use super::*;
     use hyper::header::HeaderMap;
+    use std::path::Path;
+
+    const TEST_DATA: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/bin/mayara-server/web/testdata"
+    );
+
+    fn test_file(name: &str) -> std::path::PathBuf {
+        Path::new(TEST_DATA).join(name)
+    }
+
+    #[test]
+    fn a_certificate_and_its_key_make_a_tls_config() {
+        load_tls_config(&test_file("test-cert.pem"), &test_file("test-key.pem")).unwrap();
+    }
+
+    #[test]
+    fn a_key_file_without_a_key_is_reported_as_such() {
+        let error =
+            load_tls_config(&test_file("test-cert.pem"), &test_file("test-cert.pem")).unwrap_err();
+
+        assert!(matches!(error, WebError::NoPrivateKey(_)), "{error}");
+    }
+
+    #[test]
+    fn a_missing_certificate_file_is_named_in_the_error() {
+        let error =
+            load_tls_config(&test_file("absent.pem"), &test_file("test-key.pem")).unwrap_err();
+
+        assert!(error.to_string().contains("absent.pem"), "{error}");
+    }
 
     fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
         let mut map = HeaderMap::new();

@@ -25,7 +25,7 @@ use crate::brand::navico::info::{HaloHeadingPacket, HaloNavigationPacket, Inform
 use crate::brand::navico::{HALO_HEADING_INFO_ADDRESS, HaloMode};
 use crate::network;
 use crate::radar::MS_TO_KN;
-use crate::radar::settings::{ControlError, ControlId, SharedControls};
+use crate::radar::settings::{ControlError, ControlId, SharedControls, WARMUP_TIME_MAX};
 use crate::radar::spoke::GenericSpoke;
 use crate::radar::{
     BYTE_LOOKUP_LENGTH, CommonRadar, DopplerMode, Legend, Power, RadarError, RadarInfo,
@@ -227,12 +227,21 @@ const INFO_BY_US_INTERVAL: Duration = Duration::from_millis(100);
 #[derive(DekuRead, Debug)]
 #[deku(endian = "little", magic = b"\x01\xc4")]
 struct StateMode {
-    status: u8,     // 2
-    _u00: [u8; 3],  // 3..6
-    timed: u8,      // 6 = HALO timed transmit: 0 off, 1 running, 2 paused
-    _u01: [u8; 7],  // 7..14
-    countdown: u16, // 14..16 = scans left while transmitting, seconds left in standby
-    _u02: [u8; 2],  // 16..18
+    status: u8,          // 2
+    _u00: [u8; 3],       // 3..6
+    timed: u8,           // 6 = HALO timed transmit: 0 off, 1 running, 2 paused
+    _u01: [u8; 3],       // 7..10
+    warmup_seconds: u32, // 10..14, counted down while warming up
+    countdown: u16,      // 14..16 = scans left while transmitting, seconds left in standby
+    _u02: [u8; 2],       // 16..18
+}
+
+impl StateMode {
+    /// The seconds until the radar is ready, which it reports only while it
+    /// warms up.
+    fn warmup_left(&self) -> Option<u32> {
+        (self.status == STATUS_WARMING_UP).then_some(self.warmup_seconds)
+    }
 }
 
 /// 0xC402 StateSetup — fixed 99 bytes.
@@ -864,6 +873,12 @@ impl NavicoReportReceiver {
                 .set_value(&ControlId::TimedIdleCountdown, report.countdown as f64);
         }
 
+        let warmup = report.warmup_left();
+        self.common.set_value_enabled(
+            &ControlId::WarmupTime,
+            warmup.unwrap_or(0).min(WARMUP_TIME_MAX as u32),
+            warmup.is_some() as u8,
+        );
         self.set_status(report.status)
     }
 
@@ -1713,6 +1728,20 @@ mod tests {
         assert_eq!(report.blanking[2].start_angle, -900);
         assert_eq!(report.blanking[2].end_angle, 900);
         assert_eq!(report.blanking[1].enabled, 0);
+    }
+
+    /// The time is read where a Navico plotter reads it, and in that status
+    /// only: the bytes mean nothing to the plotter in any other.
+    #[test]
+    fn the_warm_up_time_is_read_while_the_radar_warms_up() {
+        let mut bytes = HALO24_STATE_MODE;
+        bytes[10..14].copy_from_slice(&25u32.to_le_bytes());
+        let standby: StateMode = decode_exact(&bytes).unwrap();
+        assert_eq!(standby.warmup_left(), None);
+
+        bytes[2] = STATUS_WARMING_UP;
+        let warming: StateMode = decode_exact(&bytes).unwrap();
+        assert_eq!(warming.warmup_left(), Some(25));
     }
 
     // State reports captured from a HALO24 (testdata/pcap/navico-halo24.pcap.gz).

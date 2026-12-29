@@ -144,25 +144,6 @@ const REPORT_REQUEST_MODEL: u8 = 0x14;
 /// and pinned by a test, as [`BEACON_REPORT_LENGTH_MIN`] is.
 const REPORT_REQUEST_LENGTH: u16 = 8;
 
-/// The trailer a DRS-4D NXT puts after the name in its beacon report. Its
-/// meaning is not known and it differs by model, so mayara announces itself
-/// with the one model it has been observed sending in full.
-const ANNOUNCE_TRAILER: [u8; 8] = [0x1, 0x1, 0x0, 0x2, 0x0, 0x1, 0x0, 0x12];
-
-/// Announces mayara to the radars on the link. It is a beacon report -- the
-/// one a DRS-4D NXT sends, under mayara's own name -- so it is built from the
-/// same declaration those reports are read back with.
-pub(crate) static ANNOUNCE_MAYARA_PACKET: LazyLock<Vec<u8>> = LazyLock::new(|| {
-    let mut packet = encode(&FurunoRadarReport {
-        _header: BEACON_REPORT_HEADER,
-        length: BEACON_REPORT_LENGTH_MIN as u8,
-        _filler2: BEACON_REPORT_FILLER,
-        name: *b"MAYARA\0\0",
-    });
-    packet.extend_from_slice(&ANNOUNCE_TRAILER);
-    packet
-});
-
 /// Asks every radar on the link to name itself.
 pub(crate) static REQUEST_BEACON_PACKET: LazyLock<Vec<u8>> =
     LazyLock::new(|| encode(&FurunoReportRequest::new(REPORT_REQUEST_BEACON)));
@@ -416,10 +397,11 @@ impl RadarModel {
         !matches!(self, RadarModel::DRS4W | RadarModel::Unknown)
     }
 
-    /// Whether this is a low-power radar (DRS4W 2.2 kW, DRS) that needs
-    /// an aggressive gamma curve for the echo palette mapping.
+    /// Whether this is the low-power DRS4W (2.2 kW), whose echoes use only
+    /// the bottom of the wire range. Furuno's own plotters boost this radar
+    /// alone; they show a classic DRS as they show an NXT.
     pub(crate) fn is_low_power(&self) -> bool {
-        matches!(self, RadarModel::DRS4W | RadarModel::DRS)
+        matches!(self, RadarModel::DRS4W)
     }
 
     /// Whether this model belongs to the DRS-NXT family and supports the
@@ -907,6 +889,14 @@ pub(crate) const SPOKE_ALIGNMENT_MASK: usize = !3;
 /// indices so weak returns are visually distinct from transparent black.
 pub(crate) const ECHO_FLOOR: u16 = 10;
 
+/// How Furuno's own DRS4W plotter (GP-1871F/1971F) ranks the weakest echo
+/// levels at its lowest contrast setting, out of `LOW_POWER_CONTRAST_TOP`.
+/// The index is the 6-bit echo level, the wire byte divided by
+/// `LOW_POWER_LEVEL_STEP`; every level past the table is the strongest.
+pub(crate) const LOW_POWER_CONTRAST: [u16; 10] = [0, 2, 4, 6, 8, 13, 18, 23, 28, 31];
+pub(crate) const LOW_POWER_CONTRAST_TOP: u16 = 31;
+pub(crate) const LOW_POWER_LEVEL_STEP: u16 = 4;
+
 // =============================================================================
 // Tile echo format (NXT only)
 // =============================================================================
@@ -1052,14 +1042,6 @@ mod tests {
             ]
         );
         assert_eq!(
-            ANNOUNCE_MAYARA_PACKET.as_slice(),
-            [
-                0x1, 0x0, 0x0, 0x1, 0x0, 0x0, 0x0, 0x0, 0x0, 0x1, 0x0, 0x18, 0x1, 0x0, 0x0, 0x0,
-                b'M', b'A', b'Y', b'A', b'R', b'A', 0x0, 0x0, 0x1, 0x1, 0x0, 0x2, 0x0, 0x1, 0x0,
-                0x12
-            ]
-        );
-        assert_eq!(
             LOGIN_MESSAGE.as_slice(),
             [
                 0x8, 0x1, 0x0, 0x38, 0x1, 0x0, 0x0, 0x0, 0x0, 0x1, 0x0, 0x0, 0x43, 0x4f, 0x50,
@@ -1080,23 +1062,14 @@ mod tests {
             REQUEST_BEACON_PACKET.len(),
             OUTER_HEADER.len() + REPORT_REQUEST_LENGTH as usize
         );
-        assert_eq!(
-            ANNOUNCE_MAYARA_PACKET.len(),
-            OUTER_HEADER.len() + BEACON_REPORT_LENGTH_MIN
-        );
         assert_eq!(LOGIN_MESSAGE.len(), LOGIN_MESSAGE_LENGTH as usize);
     }
 
     /// Every discovery packet opens the same way, which is what the locator
-    /// recognises them by -- including the one announcing mayara, since a
-    /// radar answers that with a report of its own.
+    /// recognises them by.
     #[test]
     fn the_discovery_packets_share_an_outer_header() {
-        for packet in [
-            &*REQUEST_BEACON_PACKET,
-            &*REQUEST_MODEL_PACKET,
-            &*ANNOUNCE_MAYARA_PACKET,
-        ] {
+        for packet in [&*REQUEST_BEACON_PACKET, &*REQUEST_MODEL_PACKET] {
             assert_eq!(packet[..OUTER_HEADER.len()], OUTER_HEADER);
         }
         assert_eq!(BEACON_REPORT_HEADER[..OUTER_HEADER.len()], OUTER_HEADER);

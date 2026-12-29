@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
@@ -15,7 +15,10 @@ use crate::{
     PACKAGE,
     config::SettingsStorage,
     navdata::get_own_ship_context,
-    radar::settings::{BareControlValue, Control, ControlDefinition, ControlId, RadarControlValue},
+    radar::settings::{
+        BareControlValue, Control, ControlDefinition, ControlId, RadarControlValue,
+        is_radar_error_path,
+    },
     radar::target::ArpaTargetApi,
     radar::{RadarError, SharedRadars},
 };
@@ -166,7 +169,7 @@ impl SignalKDelta {
         };
 
         let delta_update = DeltaUpdate {
-            timestamp: Some(Utc::now()),
+            timestamp: Some(Timestamp::now()),
             source: Some(PACKAGE.to_string()),
             meta: Vec::new(),
             values: vec![DeltaValue::Target { path, value }],
@@ -177,7 +180,7 @@ impl SignalKDelta {
     /// Add a navigation update to the delta message.
     pub fn add_navigation_update(&mut self, path: &str, value: f64, source: &str) {
         let delta_update = DeltaUpdate {
-            timestamp: Some(Utc::now()),
+            timestamp: Some(Timestamp::now()),
             source: Some(source.to_string()),
             meta: Vec::new(),
             values: vec![DeltaValue::Navigation {
@@ -191,7 +194,7 @@ impl SignalKDelta {
     /// Add a `navigation.position` update.
     pub fn add_position_update(&mut self, latitude: f64, longitude: f64, source: &str) {
         let delta_update = DeltaUpdate {
-            timestamp: Some(Utc::now()),
+            timestamp: Some(Timestamp::now()),
             source: Some(source.to_string()),
             meta: Vec::new(),
             values: vec![DeltaValue::NavigationPosition {
@@ -208,7 +211,7 @@ impl SignalKDelta {
     /// Add an own-ship Course API value (`navigation.course.*`).
     pub fn add_course_update(&mut self, path: &str, value: serde_json::Value, source: &str) {
         let delta_update = DeltaUpdate {
-            timestamp: Some(Utc::now()),
+            timestamp: Some(Timestamp::now()),
             source: Some(source.to_string()),
             meta: Vec::new(),
             values: vec![DeltaValue::Course {
@@ -259,7 +262,7 @@ impl SignalKDelta {
         source: &str,
     ) {
         let delta_update = DeltaUpdate {
-            timestamp: Some(Utc::now()),
+            timestamp: Some(Timestamp::now()),
             source: Some(source.to_string()),
             meta: Vec::new(),
             values: vec![DeltaValue::Notification {
@@ -306,9 +309,9 @@ impl SignalKDelta {
         if let Some(cog) = vessel.cog {
             push("navigation.courseOverGroundTrue", json!(cog));
         }
-        if let Some(sog) = vessel.sog {
-            push("navigation.speedOverGround", json!(sog));
-        }
+        // The speed is always said, also when it is not known: a client must
+        // not keep the speed of an earlier report.
+        push("navigation.speedOverGround", json!(vessel.sog));
         if let Some(heading) = vessel.heading {
             push("navigation.headingTrue", json!(heading));
         }
@@ -334,7 +337,7 @@ impl SignalKDelta {
             context: Some(ais_context(&vessel.mmsi)),
             is_ais: true,
             updates: vec![DeltaUpdate {
-                timestamp: Some(Utc::now()),
+                timestamp: Some(Timestamp::now()),
                 source: Some("signalk".to_string()),
                 meta: Vec::new(),
                 values,
@@ -349,7 +352,7 @@ impl SignalKDelta {
         meta.push(DeltaMeta { path, value });
 
         let delta_update = DeltaUpdate {
-            timestamp: Some(Utc::now()),
+            timestamp: Some(Timestamp::now()),
             source: Some(PACKAGE.to_string()),
             meta,
             values: Vec::new(),
@@ -373,6 +376,24 @@ impl SignalKDelta {
             update
                 .values
                 .retain(|dv| subscriptions.is_subscribed_path(dv.path(), false));
+        }
+    }
+
+    /// Keep `raised` in step with this delta: the radar error alarms a client
+    /// that receives it now knows to stand. A client that then misses updates
+    /// can be told the end of the ones it missed; see
+    /// [`SharedRadars::error_alarms_after_a_gap`].
+    pub fn note_radar_error_alarms(&self, raised: &mut HashSet<String>) {
+        for value in self.updates.iter().flat_map(|update| &update.values) {
+            if let DeltaValue::Notification { path, value } = value
+                && is_radar_error_path(path)
+            {
+                if value.state == NotificationState::Normal {
+                    raised.remove(path);
+                } else {
+                    raised.insert(path.clone());
+                }
+            }
         }
     }
 
@@ -408,7 +429,7 @@ struct DeltaUpdate {
     /// ISO 8601 timestamp when the update was generated
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     #[schema(value_type = String, example = "2024-01-15T10:30:00Z")]
-    timestamp: Option<DateTime<Utc>>,
+    timestamp: Option<Timestamp>,
     /// Control metadata (schema definitions, sent once per radar)
     #[serde(skip_serializing_if = "Vec::is_empty")]
     meta: Vec<DeltaMeta>,
@@ -583,7 +604,7 @@ fn get_meta_delta(radars: &SharedRadars, meta_sent: &mut HashSet<String>) -> Opt
         return None;
     }
     let delta_update = DeltaUpdate {
-        timestamp: Some(Utc::now()),
+        timestamp: Some(Timestamp::now()),
         source: Some(PACKAGE.to_string()),
         meta,
         values: Vec::new(),
@@ -1706,7 +1727,7 @@ mod build_tests {
     fn update(values: Vec<DeltaValue>) -> DeltaUpdate {
         DeltaUpdate {
             source: Some(PACKAGE.to_string()),
-            timestamp: Some(Utc::now()),
+            timestamp: Some(Timestamp::now()),
             meta: Vec::new(),
             values,
         }

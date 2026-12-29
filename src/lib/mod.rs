@@ -23,7 +23,8 @@ pub mod course;
 pub mod locator;
 pub mod navdata;
 pub mod network;
-// NND recordings are Furuno's, and decoding them needs its code
+mod nmea0183;
+// The NND reader turns a Furuno display's recording into Furuno packets.
 #[cfg(all(feature = "pcap-replay", feature = "furuno"))]
 pub(crate) mod nnd;
 pub(crate) mod output;

@@ -1,6 +1,5 @@
 use futures_util::{SinkExt, StreamExt, future::select_ok};
 use mdns_sd::{Error, IfKind, ServiceDaemon, ServiceEvent};
-use nmea_parser::*;
 use portable_atomic::AtomicF64;
 use serde_json::Value;
 use std::{
@@ -25,12 +24,17 @@ use crate::{
     Cli,
     ais::AisVesselStore,
     course,
+    nmea0183::{self, AisParticulars, AisPosition, Rmc, Sentence, Vtg},
     radar::{GeoPosition, RadarError},
     stream::SignalKDelta,
 };
 
 static HEADING_TRUE: AtomicF64 = AtomicF64::new(f64::NAN);
 static HEADING_MAGNETIC: AtomicF64 = AtomicF64::new(f64::NAN);
+/// When the magnetic heading last came in: a true heading derived from it
+/// is no newer than that, however often the variation is renewed.
+static HEADING_MAGNETIC_SEEN: std::sync::Mutex<Option<std::time::Instant>> =
+    std::sync::Mutex::new(None);
 static MAGNETIC_VARIATION: AtomicF64 = AtomicF64::new(f64::NAN);
 /// Set once a real true-heading source delivers a value, after which derived
 /// magnetic+variation headings are ignored so a real true heading always wins.
@@ -521,6 +525,11 @@ fn is_storable_angle(radians: f64) -> bool {
 /// Set the heading in radians [0..2*PI>
 ///
 pub(crate) fn set_heading_true(heading: Option<f64>, source: &str) {
+    set_heading_true_seen(heading, source, std::time::Instant::now());
+}
+
+/// As [`set_heading_true`], for a heading that came in at `seen`.
+fn set_heading_true_seen(heading: Option<f64>, source: &str, seen: std::time::Instant) {
     use std::f64::consts::TAU;
 
     if static_nav_refuses(static_nav_holds(), source) {
@@ -545,7 +554,7 @@ pub(crate) fn set_heading_true(heading: Option<f64>, source: &str) {
         mark_own_ship_nav_fresh();
         HEADING_FROM_EMULATOR.store(source == EMULATOR_SOURCE, Ordering::Release);
         if source != EMULATOR_SOURCE {
-            update_external_nav(|nav| nav.heading_true = Some((h, std::time::Instant::now())));
+            update_external_nav(|nav| nav.heading_true = Some((h, seen)));
         }
         let old = HEADING_TRUE.swap(h, Ordering::AcqRel);
         // Only broadcast if value changed significantly (> 0.001 rad ~ 0.06 deg)
@@ -579,6 +588,11 @@ fn should_derive(true_authoritative: bool) -> bool {
 /// Set the magnetic heading in radians. Broadcast to the GUI (for the readout
 /// toggle) and feed the magnetic→true derivation.
 pub(crate) fn set_heading_magnetic(heading: Option<f64>, source: &str) {
+    set_heading_magnetic_seen(heading, source, std::time::Instant::now());
+}
+
+/// As [`set_heading_magnetic`], for a heading that came in at `seen`.
+fn set_heading_magnetic_seen(heading: Option<f64>, source: &str, seen: std::time::Instant) {
     // A fixed installation that reports someone else's magnetic heading
     // contradicts the true heading it is reporting, so this is refused with
     // the rest of own-ship nav.
@@ -595,11 +609,13 @@ pub(crate) fn set_heading_magnetic(heading: Option<f64>, source: &str) {
             h.to_degrees()
         );
         let h = h.rem_euclid(TAU);
+        *HEADING_MAGNETIC_SEEN.lock().unwrap() = Some(seen);
         let old = HEADING_MAGNETIC.swap(h, Ordering::AcqRel);
         if (old - h).abs() > 0.001 || old.is_nan() {
             broadcast_nav_update("navigation.headingMagnetic", h, source);
         }
     } else {
+        *HEADING_MAGNETIC_SEEN.lock().unwrap() = None;
         HEADING_MAGNETIC.store(f64::NAN, Ordering::Release);
     }
     recompute_derived_true();
@@ -637,8 +653,9 @@ fn recompute_derived_true() {
         let v = MAGNETIC_VARIATION.load(Ordering::Acquire);
         (!v.is_nan()).then_some(v)
     };
-    if let Some(t) = derive_true_heading(magnetic, variation) {
-        set_heading_true(Some(t), DERIVED_SOURCE);
+    let seen = *HEADING_MAGNETIC_SEEN.lock().unwrap();
+    if let (Some(t), Some(seen)) = (derive_true_heading(magnetic, variation), seen) {
+        set_heading_true_seen(Some(t), DERIVED_SOURCE, seen);
         mark_signalk_own_ship_nav_seen();
     }
 }
@@ -693,6 +710,16 @@ fn external_course_and_speed_at(now: std::time::Instant) -> (Option<f64>, Option
         .lock()
         .map(|nav| (fresh_nav(nav.cog, now), fresh_nav(nav.sog, now)))
         .unwrap_or_default()
+}
+
+/// Own ship's true heading in radians, as a live source other than the
+/// emulator reports it, while it still comes in.
+pub(crate) fn external_heading_true() -> Option<f64> {
+    external_heading_true_at(std::time::Instant::now())
+}
+
+fn external_heading_true_at(now: std::time::Instant) -> Option<f64> {
+    fresh_nav(EXTERNAL_NAV.lock().ok()?.heading_true, now)
 }
 
 /// A value that arrived less than `NAV_STALE_AFTER_SECS` before `now`.
@@ -779,6 +806,8 @@ pub(crate) fn clear_own_ship_nav() {
         return;
     }
     set_heading_true(None, "disconnect");
+    // What a true heading may be derived from goes with it.
+    set_heading_magnetic(None, "disconnect");
     set_position(None, None, "disconnect");
     set_cog(None);
     set_sog(None);
@@ -942,34 +971,33 @@ fn carries_navigation(datagram: &[u8]) -> bool {
     let Ok(text) = std::str::from_utf8(datagram) else {
         return false;
     };
-    let mut parser = NmeaParser::new();
+    let mut parser = nmea0183::Parser::new();
     text.lines().map(str::trim).any(|line| {
-        line.rfind('*').is_some_and(|star| star + 3 <= line.len())
-            && match parse_nmea_sentence(&mut parser, line) {
-                Ok(ParsedMessage::Rmc(rmc)) => {
+        nmea0183::has_checksum(line)
+            && match parser.parse(line) {
+                Ok(Sentence::Rmc(rmc)) => {
                     check_rmc_motion(&rmc).is_ok()
-                        && rmc.status_active != Some(false)
+                        && rmc.active != Some(false)
                         && check_nmea_position(rmc.latitude, rmc.longitude).is_ok()
                         && ((rmc.latitude.is_some() && rmc.longitude.is_some())
-                            || (rmc.status_active == Some(true)
-                                && (rmc.bearing.is_some() || rmc.sog_knots.is_some())))
+                            || rmc_gives_motion(&rmc))
                 }
-                Ok(ParsedMessage::Gll(gll)) => {
-                    gll.data_valid != Some(false)
+                Ok(Sentence::Gll(gll)) => {
+                    gll.valid != Some(false)
                         && gll.latitude.is_some()
                         && gll.longitude.is_some()
                         && check_nmea_position(gll.latitude, gll.longitude).is_ok()
                 }
-                Ok(ParsedMessage::Gga(gga)) => {
-                    gga.quality != gnss::GgaQualityIndicator::Invalid
+                Ok(Sentence::Gga(gga)) => {
+                    gga.has_fix
                         && gga.latitude.is_some()
                         && gga.longitude.is_some()
                         && check_nmea_position(gga.latitude, gga.longitude).is_ok()
                 }
-                Ok(ParsedMessage::Hdt(hdt)) => {
+                Ok(Sentence::Hdt(hdt)) => {
                     matches!(nmea_angle(hdt.heading_true, "heading"), Ok(Some(_)))
                 }
-                Ok(ParsedMessage::Vtg(vtg)) => {
+                Ok(Sentence::Vtg(vtg)) => {
                     (vtg.cog_true.is_some() || vtg.sog_knots.is_some() || vtg.sog_kph.is_some())
                         && nmea_angle(vtg.cog_true, "course").is_ok()
                         && check_nmea_speed(vtg.sog_knots, "kn").is_ok()
@@ -1199,7 +1227,7 @@ pub(crate) struct NavigationData {
     args: Cli,
     nmea0183_mode: bool,
     what: &'static str,
-    nmea_parser: Option<NmeaParser>,
+    nmea_parser: Option<nmea0183::Parser>,
     /// When NMEA 0183 last gave a valid position, a heading, a course and a
     /// speed, so each can be withdrawn once its source stops giving it; see
     /// [`expire_stale_nav`](Self::expire_stale_nav).
@@ -1209,11 +1237,15 @@ pub(crate) struct NavigationData {
     last_sog: Option<std::time::Instant>,
     /// A parser for each device heard on UDP, so the parts of a multipart
     /// AIS message are never paired with another receiver's.
-    sender_parsers: HashMap<IpAddr, NmeaParser>,
+    sender_parsers: HashMap<IpAddr, nmea0183::Parser>,
     position_source: SourceLock,
     heading_source: SourceLock,
     motion_source: SourceLock,
 }
+
+/// How much of a line an error about it quotes: a whole sentence as the
+/// standard has it, and no more of a longer line.
+const MAX_QUOTED_SENTENCE: usize = 82;
 
 /// More devices than a boat has, so the parsers kept for them stay bounded
 /// however many addresses send.
@@ -1402,7 +1434,7 @@ impl NavigationData {
                 args,
                 nmea0183_mode: true,
                 what: "NMEA0183",
-                nmea_parser: Some(NmeaParser::new()),
+                nmea_parser: Some(nmea0183::Parser::new()),
                 last_fix: None,
                 last_heading: None,
                 last_cog: None,
@@ -1475,15 +1507,15 @@ impl NavigationData {
         subsys: &mut SubsystemHandle,
         rx_ip_change: Receiver<()>,
     ) -> Result<(), Error> {
-        // In NND replay mode, consume NMEA sentences from the replay channel
-        // instead of connecting to a live TCP/UDP source.
-        #[cfg(all(feature = "pcap-replay", feature = "furuno"))]
+        // During a replay, take NMEA sentences from the recording, if it
+        // holds any, and never from a live TCP/UDP source.
+        #[cfg(feature = "pcap-replay")]
         if crate::replay::is_active()
-            && let Some(mut rx) = crate::replay::create_listen(&crate::nnd::NMEA_REPLAY_ADDRESS)
+            && let Some(mut rx) = crate::replay::create_listen(&crate::replay::NMEA_REPLAY_ADDRESS)
         {
             // Ensure we have an NMEA parser even if --nmea0183 wasn't passed
             if self.nmea_parser.is_none() {
-                self.nmea_parser = Some(NmeaParser::new());
+                self.nmea_parser = Some(nmea0183::Parser::new());
             }
             log::info!("NavData: listening for NMEA replay packets");
             let mut buf = Vec::with_capacity(1024);
@@ -1924,6 +1956,7 @@ impl NavigationData {
         // OK on close.
         SIGNALK_DELIVERED_DATA.store(false, std::sync::atomic::Ordering::SeqCst);
         SIGNALK_OWN_SHIP_NAV_SEEN.store(false, std::sync::atomic::Ordering::SeqCst);
+        self.forget_unfinished_sentences();
         let (read_half, mut write_half) = stream.split();
         let mut lines = BufReader::new(read_half).lines();
 
@@ -2245,6 +2278,14 @@ impl NavigationData {
         self.last_sog = None;
     }
 
+    /// Drop the parts of AIS messages that wait for the rest: what a next
+    /// connection sends must not complete what the last one began.
+    fn forget_unfinished_sentences(&mut self) {
+        if let Some(parser) = &mut self.nmea_parser {
+            *parser = nmea0183::Parser::new();
+        }
+    }
+
     fn parse_nmea0183(&mut self, s: &str) -> Result<(), RadarError> {
         self.parse_nmea0183_at(s, None, std::time::Instant::now())
     }
@@ -2271,12 +2312,17 @@ impl NavigationData {
             }
             None => self.nmea_parser.as_mut().unwrap(),
         };
-        let sentence_error = |e: String| RadarError::ParseNmea0183(format!("{s}: {e}"));
+        // Only the start of a line is quoted: one that is refused for its
+        // length must not fill the log.
+        let sentence_error = |e: String| {
+            let quoted: String = s.chars().take(MAX_QUOTED_SENTENCE).collect();
+            RadarError::ParseNmea0183(format!("{quoted}: {e}"))
+        };
 
-        match parse_nmea_sentence(parser, s) {
-            Ok(ParsedMessage::Rmc(rmc)) => {
+        match parser.parse(s) {
+            Ok(Sentence::Rmc(rmc)) => {
                 check_rmc_motion(&rmc).map_err(sentence_error)?;
-                self.take_position(sender, rmc.status_active, rmc.latitude, rmc.longitude, now)
+                self.take_position(sender, rmc.active, rmc.latitude, rmc.longitude, now)
                     .map_err(sentence_error)?;
                 let gives = rmc_gives_motion(&rmc);
                 // A course and speed from two devices are never paired.
@@ -2287,26 +2333,20 @@ impl NavigationData {
                         set_sog(None);
                     }
                     set_rmc_motion(&rmc);
-                    if rmc.status_active == Some(true) {
-                        self.renew_motion(rmc.bearing, rmc.sog_knots, now);
+                    if rmc.active == Some(true) {
+                        self.renew_motion(rmc.cog_true, rmc.sog_knots, now);
                     }
                 }
             }
-            Ok(ParsedMessage::Gll(gll)) => {
-                self.take_position(sender, gll.data_valid, gll.latitude, gll.longitude, now)
+            Ok(Sentence::Gll(gll)) => {
+                self.take_position(sender, gll.valid, gll.latitude, gll.longitude, now)
                     .map_err(sentence_error)?;
             }
-            Ok(ParsedMessage::Gga(gga)) => {
-                self.take_position(
-                    sender,
-                    Some(gga.quality != gnss::GgaQualityIndicator::Invalid),
-                    gga.latitude,
-                    gga.longitude,
-                    now,
-                )
-                .map_err(sentence_error)?;
+            Ok(Sentence::Gga(gga)) => {
+                self.take_position(sender, Some(gga.has_fix), gga.latitude, gga.longitude, now)
+                    .map_err(sentence_error)?;
             }
-            Ok(ParsedMessage::Hdt(hdt)) => {
+            Ok(Sentence::Hdt(hdt)) => {
                 let heading = nmea_angle(hdt.heading_true, "heading").map_err(sentence_error)?;
                 if self.heading_source.takes(sender, now, heading.is_some()) {
                     set_heading_true(heading, "nmea0183");
@@ -2315,7 +2355,7 @@ impl NavigationData {
                     }
                 }
             }
-            Ok(ParsedMessage::Vtg(vtg)) => {
+            Ok(Sentence::Vtg(vtg)) => {
                 let cog = nmea_angle(vtg.cog_true, "course").map_err(sentence_error)?;
                 check_nmea_speed(vtg.sog_knots, "kn").map_err(sentence_error)?;
                 check_nmea_speed(vtg.sog_kph, "km/h").map_err(sentence_error)?;
@@ -2330,25 +2370,22 @@ impl NavigationData {
                 }
             }
             // Our own transponder's reports are VDO, not VDM: never a target.
-            Ok(ParsedMessage::VesselDynamicData(vdd))
-                if !vdd.own_vessel && !is_long_range_report(s) =>
-            {
+            Ok(Sentence::Ais(report)) if !report.own_vessel => {
+                let context = ais_context(report.mmsi);
                 // A report without a position must not keep a vessel alive at
                 // the last one it had, so it lets the vessel age out instead.
-                if let Some(updates) = ais_dynamic_updates(&vdd) {
-                    update_ais_vessel(&ais_context(vdd.mmsi), &updates);
+                if let Some(position) = &report.position {
+                    update_ais_vessel(&context, &ais_position_updates(position));
                 }
-            }
-            Ok(ParsedMessage::VesselStaticData(vsd)) if !vsd.own_vessel => {
-                update_ais_vessel(&ais_context(vsd.mmsi), &ais_static_updates(&vsd));
+                if let Some(updates) = report.particulars.as_ref().and_then(ais_static_updates) {
+                    update_ais_vessel(&context, &updates);
+                }
             }
 
-            Err(e) => match e {
-                ParseError::UnsupportedSentenceType(_) => {}
-                ParseError::CorruptedSentence(e2) | ParseError::InvalidSentence(e2) => {
-                    return Err(sentence_error(e2));
-                }
-            },
+            Err(nmea0183::Error::Unsupported) => {}
+            Err(nmea0183::Error::Corrupt(e) | nmea0183::Error::Invalid(e)) => {
+                return Err(sentence_error(e));
+            }
             _ => {}
         }
         Ok(())
@@ -2360,70 +2397,42 @@ fn ais_context(mmsi: u32) -> String {
     format!("vessels.urn:mrn:imo:mmsi:{mmsi:09}")
 }
 
-/// A Signal K update, in SI units, from the values an AIS position report
-/// carries, or `None` when it carries no position.
-fn ais_dynamic_updates(vdd: &ais::VesselDynamicData) -> Option<Value> {
-    let (Some(latitude), Some(longitude)) = (vdd.latitude, vdd.longitude) else {
-        return None;
-    };
+/// A Signal K update, in SI units, from an AIS position.
+fn ais_position_updates(position: &AisPosition) -> Value {
     let mut values = vec![serde_json::json!({ "path": "navigation.position",
-        "value": { "latitude": latitude, "longitude": longitude } })];
-    if let Some(cog) = vdd.cog {
+        "value": { "latitude": position.latitude, "longitude": position.longitude } })];
+    if let Some(cog) = position.cog_true {
         values.push(
             serde_json::json!({ "path": "navigation.courseOverGroundTrue",
             "value": cog.to_radians() }),
         );
     }
-    if let Some(sog) = vdd.sog_knots {
-        values.push(serde_json::json!({ "path": "navigation.speedOverGround",
-            "value": sog * METERS_PER_SECOND_PER_KNOT }));
-    }
-    if let Some(heading) = vdd.heading_true {
+    // A speed that is not known is said so: the vessel must not keep the
+    // speed of an earlier report, which decides how long it is kept.
+    values.push(serde_json::json!({ "path": "navigation.speedOverGround",
+        "value": position.sog_knots.map(|sog| sog * METERS_PER_SECOND_PER_KNOT) }));
+    if let Some(heading) = position.heading_true {
         values.push(serde_json::json!({ "path": "navigation.headingTrue",
             "value": heading.to_radians() }));
-    }
-    Some(serde_json::json!([{ "values": values }]))
-}
-
-/// Whether a sentence holds an AIS long-range report (message 27), the
-/// one-sentence message whose six-bit payload starts with type 27, `K`.
-/// nmea-parser takes its course, speed and missing-position values from the
-/// wrong bits, so these reports are not used.
-fn is_long_range_report(sentence: &str) -> bool {
-    const FRAGMENT_COUNT: usize = 1;
-    const PAYLOAD: usize = 5;
-    // A tag block may come first, with commas of its own; the parser starts
-    // at the sentence's `!` too.
-    let sentence = sentence
-        .find('!')
-        .map_or(sentence, |start| &sentence[start..]);
-    let fields: Vec<&str> = sentence.split(',').collect();
-    fields.get(FRAGMENT_COUNT) == Some(&"1")
-        && fields.get(PAYLOAD).is_some_and(|p| p.starts_with('K'))
-}
-
-/// A Signal K update from an AIS static report: the name, and the size the
-/// antenna's offsets from bow, stern and sides add up to.
-fn ais_static_updates(vsd: &ais::VesselStaticData) -> Value {
-    let mut values = Vec::new();
-    if let Some(name) = &vsd.name {
-        values.push(serde_json::json!({ "path": "", "value": { "name": name } }));
-    }
-    if let Some(length) = ais_size(vsd.dimension_to_bow, vsd.dimension_to_stern) {
-        values.push(serde_json::json!({ "path": "design.length",
-            "value": { "overall": length } }));
-    }
-    if let Some(beam) = ais_size(vsd.dimension_to_port, vsd.dimension_to_starboard) {
-        values.push(serde_json::json!({ "path": "design.beam", "value": beam }));
     }
     serde_json::json!([{ "values": values }])
 }
 
-/// The size two antenna offsets add up to, in metres. AIS sends offsets of
-/// 0 for "not available", so a size of 0 is none.
-fn ais_size(a: Option<u16>, b: Option<u16>) -> Option<f64> {
-    let size = f64::from(a?) + f64::from(b?);
-    (size > 0.0).then_some(size)
+/// A Signal K update from what an AIS report says a vessel is, or `None`
+/// when it says nothing mayara keeps.
+fn ais_static_updates(particulars: &AisParticulars) -> Option<Value> {
+    let mut values = Vec::new();
+    if let Some(name) = &particulars.name {
+        values.push(serde_json::json!({ "path": "", "value": { "name": name } }));
+    }
+    if let Some(length) = particulars.length {
+        values.push(serde_json::json!({ "path": "design.length",
+            "value": { "overall": length } }));
+    }
+    if let Some(beam) = particulars.beam {
+        values.push(serde_json::json!({ "path": "design.beam", "value": beam }));
+    }
+    (!values.is_empty()).then(|| serde_json::json!([{ "values": values }]))
 }
 
 const KPH_PER_KNOT: f64 = 1.852;
@@ -2439,14 +2448,14 @@ const MAX_LONGITUDE_DEGREES: f64 = 180.0;
 /// to be trusted, and one without a status changes neither. An active fix
 /// sets only the fields it carries, so one that leaves them empty does not
 /// erase what VTG reported.
-fn set_rmc_motion(rmc: &gnss::RmcData) {
-    match rmc.status_active {
+fn set_rmc_motion(rmc: &Rmc) {
+    match rmc.active {
         Some(false) => {
             set_cog(None);
             set_sog(None);
         }
         Some(true) => {
-            if let Some(cog) = rmc.bearing {
+            if let Some(cog) = rmc.cog_true {
                 set_cog(Some(cog.to_radians()));
             }
             if let Some(knots) = rmc.sog_knots {
@@ -2458,17 +2467,17 @@ fn set_rmc_motion(rmc: &gnss::RmcData) {
 }
 
 /// Whether an RMC gives a course or speed to use.
-fn rmc_gives_motion(rmc: &gnss::RmcData) -> bool {
-    rmc.status_active == Some(true) && (rmc.bearing.is_some() || rmc.sog_knots.is_some())
+fn rmc_gives_motion(rmc: &Rmc) -> bool {
+    rmc.active == Some(true) && (rmc.cog_true.is_some() || rmc.sog_knots.is_some())
 }
 
 /// An active fix with an impossible course or speed is a corrupt sentence, so
 /// none of it is used.
-fn check_rmc_motion(rmc: &gnss::RmcData) -> Result<(), String> {
-    if rmc.status_active != Some(true) {
+fn check_rmc_motion(rmc: &Rmc) -> Result<(), String> {
+    if rmc.active != Some(true) {
         return Ok(());
     }
-    nmea_angle(rmc.bearing, "course")?;
+    nmea_angle(rmc.cog_true, "course")?;
     check_nmea_speed(rmc.sog_knots, "kn")
 }
 
@@ -2514,46 +2523,6 @@ fn nmea_angle(degrees: Option<f64>, what: &str) -> Result<Option<f64>, String> {
     }
 }
 
-/// Parse an NMEA 0183 sentence, turning a proprietary `$PASHR` attitude report
-/// into `ParsedMessage::Hdt` once `nmea-parser` has verified its checksum.
-fn parse_nmea_sentence(
-    parser: &mut NmeaParser,
-    sentence: &str,
-) -> Result<ParsedMessage, ParseError> {
-    match parser.parse_sentence(sentence) {
-        Err(ParseError::UnsupportedSentenceType(e)) => {
-            pashr_hdt(sentence).unwrap_or(Err(ParseError::UnsupportedSentenceType(e)))
-        }
-        r => r,
-    }
-}
-
-fn pashr_hdt(sentence: &str) -> Option<Result<ParsedMessage, ParseError>> {
-    const HEADING: usize = 1;
-    let sentence = sentence
-        .find('$')
-        .map_or(sentence, |start| &sentence[start..]);
-    let (body, checksum) = sentence.rsplit_once('*')?;
-    if checksum.len() < 2 {
-        return None;
-    }
-    let body = body.strip_prefix("$PASHR,")?;
-    let mut fields = body.split(',');
-    let heading = fields.nth(HEADING)?;
-    if fields.next()? != "T" {
-        return None;
-    }
-    let heading_true = Some(heading)
-        .filter(|s| !s.is_empty())
-        .map(|s| {
-            s.parse::<f64>().map_err(|_| {
-                ParseError::InvalidSentence(format!("Failed to parse field {HEADING}: {s}"))
-            })
-        })
-        .transpose();
-    Some(heading_true.map(|heading_true| ParsedMessage::Hdt(gnss::HdtData { heading_true })))
-}
-
 /// A Signal K heading or course in radians: `Some(None)` for a null, which
 /// withdraws it, and `None` for a value that is not a number or too far out
 /// of range to be an angle, which is dropped with a warning.
@@ -2575,7 +2544,7 @@ fn signalk_angle(path: &str, value: &Value) -> Option<Option<f64>> {
 }
 
 /// Speed over ground in m/s, the unit Signal K and the rest of mayara use.
-fn vtg_sog(vtg: &gnss::VtgData) -> Option<f64> {
+fn vtg_sog(vtg: &Vtg) -> Option<f64> {
     vtg.sog_kph
         .map(|kph| kph / KPH_PER_METER_PER_SECOND)
         .or_else(|| vtg.sog_knots.map(|k| k * METERS_PER_SECOND_PER_KNOT))
@@ -2790,9 +2759,9 @@ mod tests {
         Cli::parse_from(full)
     }
 
-    fn parsed_vtg(sentence: &str) -> gnss::VtgData {
-        match NmeaParser::new().parse_sentence(sentence) {
-            Ok(ParsedMessage::Vtg(vtg)) => vtg,
+    fn parsed_vtg(sentence: &str) -> Vtg {
+        match nmea0183::Parser::new().parse(sentence) {
+            Ok(Sentence::Vtg(vtg)) => vtg,
             other => panic!("{sentence} is not a VTG: {other:?}"),
         }
     }
@@ -2830,6 +2799,8 @@ mod tests {
         let corrupt = NMEA_RMC.replace("*6A", "*00");
         assert!(!carries_navigation(corrupt.as_bytes()));
         assert!(!carries_navigation(b"\xff\xfe not text"));
+        let tagged_unchecked = format!("\\s:2573535*0B\\{unchecked}");
+        assert!(!carries_navigation(tagged_unchecked.as_bytes()));
     }
 
     /// A sender of only impossible or empty positions, headings, courses or
@@ -3697,20 +3668,79 @@ mod tests {
         assert_eq!(vessel("351759000").name.as_deref(), Some("EVER DIADEM"));
     }
 
-    #[test]
-    fn a_long_range_report_is_found_behind_a_tag_block() {
-        let tag = "\\s:2573535,c:1671533231*0B\\";
-        assert!(is_long_range_report(&format!(
-            "{tag}!AIVDM,1,1,,B,KC5E2b@U19PFdLbMuc5=ROv62<7m,0*16"
-        )));
-        assert!(!is_long_range_report(&format!("{tag}{NMEA_AIS}")));
+    /// The second half of a static report on a new connection does not
+    /// belong to the first half the connection before it left behind.
+    #[tokio::test]
+    async fn a_new_connection_does_not_complete_the_last_ones_ais_message() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+        use tokio_graceful_shutdown::Toplevel;
+
+        const PARTS: [&str; 2] = [
+            "!AIVDM,2,1,1,A,55?MbV02;H;s<HtKR20EHE:0@T4@Dn2222222216L961O5Gf0NSQEp6ClRp8,0*1C\n",
+            "!AIVDM,2,2,1,A,88888888880,2*25\n",
+        ];
+        let _globals = nav_globals();
+        init_ais_store(tokio::sync::broadcast::channel(16).0);
+        let store = get_ais_store().unwrap();
+        store.evict(&ais_context(351_759_000));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sender = tokio::spawn(async move {
+            for part in PARTS {
+                let (mut connection, _) = listener.accept().await.unwrap();
+                connection.write_all(part.as_bytes()).await.unwrap();
+            }
+        });
+
+        Toplevel::new(async move |subsys: &mut SubsystemHandle| {
+            let mut receiver = nmea0183_receiver();
+            for _ in PARTS {
+                let stream = TcpStream::connect(addr).await.unwrap();
+                receiver
+                    .receive_loop(stream, subsys, Duration::from_secs(1))
+                    .await
+                    .unwrap();
+            }
+        })
+        .handle_shutdown_requests(Duration::from_secs(1))
+        .await
+        .unwrap();
+        sender.await.unwrap();
+
+        let vessels = store.get_all_active();
+        assert!(vessels.iter().all(|v| v.mmsi != "351759000"), "{vessels:?}");
     }
 
     #[test]
-    fn an_ais_size_of_zero_is_not_available() {
-        assert_eq!(ais_size(Some(0), Some(0)), None);
-        assert_eq!(ais_size(Some(0), Some(12)), Some(12.0));
-        assert_eq!(ais_size(None, Some(12)), None);
+    fn an_ais_speed_that_is_not_known_is_passed_on_as_such() {
+        let position = AisPosition {
+            latitude: 52.0,
+            longitude: 4.0,
+            cog_true: None,
+            sog_knots: None,
+            heading_true: None,
+        };
+
+        let updates = ais_position_updates(&position);
+
+        let speed = updates[0]["values"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|value| value["path"] == "navigation.speedOverGround")
+            .unwrap();
+        assert!(speed["value"].is_null());
+    }
+
+    #[test]
+    fn a_refused_line_is_quoted_only_in_part() {
+        let _globals = nav_globals();
+        let line = format!("!AIVDM,1,1,,A,{},0", "5".repeat(10 * MAX_QUOTED_SENTENCE));
+
+        let error = nmea0183_receiver().parse_nmea0183(&line).unwrap_err();
+
+        assert!(error.to_string().len() < 3 * MAX_QUOTED_SENTENCE, "{error}");
     }
 
     #[test]
@@ -3722,6 +3752,36 @@ mod tests {
         );
     }
 
+    /// A class B transponder sends its name and its size in two messages,
+    /// minutes apart; each is kept as it comes.
+    #[test]
+    fn class_b_static_reports_name_and_size_a_vessel_one_by_one() {
+        let _globals = nav_globals();
+        init_ais_store(tokio::sync::broadcast::channel(16).0);
+        let mut receiver = nmea0183_receiver();
+        let stored = || {
+            get_ais_store()
+                .unwrap()
+                .get_all_active()
+                .into_iter()
+                .find(|v| v.mmsi == "271041815")
+        };
+
+        receiver
+            .parse_nmea0183("!AIVDM,1,1,,A,H42O55i18tMET00000000000000,2*6D")
+            .unwrap();
+        assert_eq!(stored().unwrap().name.as_deref(), Some("PROGUY"));
+
+        receiver
+            .parse_nmea0183("!AIVDM,1,1,,A,H42O55lti4hhhilD3nink000?050,0*40")
+            .unwrap();
+        let vessel = stored().unwrap();
+        assert_eq!(vessel.name.as_deref(), Some("PROGUY"));
+        let dimensions = vessel.dimensions.unwrap();
+        assert_eq!(dimensions.length, Some(15.0));
+        assert_eq!(dimensions.beam, Some(5.0));
+    }
+
     #[test]
     fn nmea_ais_reports_without_a_usable_position_are_not_stored() {
         let _globals = nav_globals();
@@ -3731,8 +3791,6 @@ mod tests {
         // Latitude 91 and longitude 181 mean "not available".
         let no_position = "!AIVDM,1,1,,A,1819@f@P0jdtSF0l4Q@3Q?v00000,0*2C";
         let long_range = "!AIVDM,1,1,,B,KC5E2b@U19PFdLbMuc5=ROv62<7m,0*16";
-        assert!(is_long_range_report(long_range));
-        assert!(!is_long_range_report(NMEA_AIS));
         for sentence in [no_position, long_range] {
             receiver.parse_nmea0183(sentence).unwrap();
         }
@@ -4294,6 +4352,55 @@ mod tests {
             external_course_and_speed(),
             (Some(STATIC_HEADING), Some(0.0))
         );
+    }
+
+    /// Positions that keep coming in must not keep an old heading alive.
+    #[test]
+    fn a_true_heading_ages_on_its_own() {
+        let _globals = nav_globals();
+        let now = std::time::Instant::now();
+        let stale = now
+            .checked_sub(Duration::from_secs(NAV_STALE_AFTER_SECS))
+            .expect("the machine has been up for longer than this");
+        set_heading_true(Some(1.5), "signalk");
+        assert_eq!(external_heading_true(), Some(1.5));
+
+        set_heading_true_seen(Some(1.5), "signalk", stale);
+        set_position(Some(32.95), Some(129.10), "signalk");
+        assert_eq!(external_heading_true_at(now), None);
+    }
+
+    /// A source that comes back with its variation first must not bring
+    /// back the heading of before it went away.
+    #[test]
+    fn a_disconnected_source_takes_its_magnetic_heading_along() {
+        let _globals = nav_globals();
+        set_heading_magnetic(Some(1.0), "signalk");
+        set_magnetic_variation(Some(0.5));
+        assert_eq!(external_heading_true(), Some(1.5));
+
+        clear_own_ship_nav();
+        set_magnetic_variation(Some(0.5));
+
+        assert_eq!(external_heading_true(), None);
+    }
+
+    /// A variation that keeps coming in must not keep alive the heading
+    /// derived from a magnetic heading that stopped.
+    #[test]
+    fn a_derived_heading_is_as_old_as_its_magnetic_heading() {
+        let _globals = nav_globals();
+        let now = std::time::Instant::now();
+        let stale = now
+            .checked_sub(Duration::from_secs(NAV_STALE_AFTER_SECS))
+            .expect("the machine has been up for longer than this");
+
+        set_heading_magnetic_seen(Some(1.0), "signalk", stale);
+        set_magnetic_variation(Some(0.5));
+        assert_eq!(external_heading_true_at(now), None);
+
+        set_heading_magnetic_seen(Some(1.0), "signalk", now);
+        assert_eq!(external_heading_true_at(now), Some(1.5));
     }
 
     /// An upstream dropping clears own-ship nav so a stale position stops

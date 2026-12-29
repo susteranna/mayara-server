@@ -856,6 +856,7 @@ mod tests {
     /// An NND file is told from a pcap by its first bytes and then read
     /// whole. Its `Time:` line runs past those first bytes, and the record
     /// after it keeps both its timestamp and its payload.
+    #[cfg(feature = "furuno")]
     #[test]
     fn an_nnd_file_is_read_whole_after_its_first_bytes() {
         let dir = tempfile::tempdir().expect("temp dir");
