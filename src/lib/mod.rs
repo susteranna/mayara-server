@@ -18,6 +18,8 @@ pub mod ais;
 pub mod brand;
 #[cfg(all(feature = "emulator", feature = "navico"))]
 pub use brand::emulator::pick as emulator_pick;
+#[cfg(feature = "emulator")]
+pub use brand::emulator::tracked as emulator_tracked;
 pub mod config;
 pub mod course;
 pub mod locator;

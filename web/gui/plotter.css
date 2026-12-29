@@ -320,6 +320,11 @@ body.light #layer-window .ais.selected { outline-color: #000; }
 .ais-details .scroll .box p { display: flex; padding: 2px 0; margin: 0; font-size: 18px; }
 .ais-details .scroll .box span { width: 190px; flex: none; color: #bbb; }
 .ais-details .scroll .box b { font-weight: 400; }
+.target-details .page { width: 744px; height: auto; margin: auto; border: 1px solid #555; }
+.ais-details .scroll .box.target { margin: 0; border: 0; padding: 8px 10px; }
+.ais-details .scroll .box.target p { font-size: 24px; padding: 4px 0; }
+.ais-details .scroll .box.target span { width: 365px; color: #fff; }
+.ais-details .scroll .box.target b { color: #fff; }
 .ais-details .foot { display: flex; align-items: center; background: #1a2127; }
 .ais-details .foot button { min-width: 180px; height: 56px; margin-right: 16px; }
 .ais-details .foot button:disabled { color: #777; }

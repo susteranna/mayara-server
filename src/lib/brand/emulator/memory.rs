@@ -56,6 +56,7 @@ pub(crate) fn factory_settings(kept: &mut Vec<ControlValue>) {
         set(ControlId::TargetSeparation, 1),
         set(ControlId::ScanSpeed, 1),
         set(ControlId::Doppler, 0),
+        set(ControlId::AutoTrack, 0),
         set(ControlId::DopplerSpeedThreshold, 2),
         automatic(ControlId::SideLobeSuppression),
         set(ControlId::TimedIdleScans, 30),

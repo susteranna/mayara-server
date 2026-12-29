@@ -1010,11 +1010,33 @@ async function poll(it) {
     if (reported || Date.now() > until) delete it.pending[id];
     else it.controls[id] = { ...it.controls[id], ...body };
   }
+  await pollTargets(it);
   show();
   // an open menu follows the radar, which another screen may also set; never under a held mouse button
   const seen = JSON.stringify(it.controls);
   if (!held && seen !== it.seen && it === panes[active]?.radar && !$("menu").hidden) menu();
   if (!held) it.seen = seen;
+}
+
+/* The ships a Halo follows by itself; the simulated radar tells them once a turn */
+const TRACKED = "/emulator/tracked/";
+const followsShips = (it) => Boolean(it.definitions?.autoTrack);
+
+async function pollTargets(it) {
+  if (!followsShips(it)) return;
+  let answer = null;
+  if (value(it, "power") === 2) answer = await fetch(TRACKED + it.id).then((r) => (r.ok ? r.json() : null)).catch(() => null);
+  plotterLayer.takeTargets(it.id, it.name, answer);
+}
+
+/* "Stop watching" a target, by the radar's running number for it. Its row goes with the target, so the menu closes: a second tap would
+   land on the row that slid up */
+async function stopWatching(radar, places) {
+  $("menu").hidden = true;
+  const headers = { "Content-Type": "application/json" };
+  for (const place of places) await fetch(TRACKED + radar, { method: "POST", headers, body: JSON.stringify({ stop: place }) }).catch(() => null);
+  const it = all.find((each) => each.id === radar);
+  if (it) await poll(it);
 }
 
 /* ---------- the menus, as a Zeus has them ---------- */
@@ -1887,13 +1909,18 @@ const PAGES = {
       setting(it, "rain"),
       it.halo ? to("Target tracking", "tracking") : to("Guard zones", "guardZones"),
       to("Advanced", "advanced"),
+      plotterLayer.layer.on && plotterLayer.targetPlaces(it.id).length
+        ? item("Stop watching all", "", () => stopWatching(it.id, plotterLayer.targetPlaces(it.id)))
+        : null,
       to("More", "more"),
       item("Standby", "", () => (saving(it) ? stopSaving(it) : set(it, "power", { value: 1 })), { className: "stop" }),
     ];
   },
   // the rows as the plotter lists them; the first depends on the plotter
   tracking: (it) => [
-    absent("AutoTrack"),
+    followsShips(it)
+      ? tick("AutoTrack", value(it, "autoTrack") > 0, () => set(it, "autoTrack", { value: value(it, "autoTrack") > 0 ? 0 : 1 }))
+      : absent("AutoTrack"),
     tick("ZoneTrack", view.zoneTrack, () => (view.zoneTrack = !view.zoneTrack)),
     ...ZONES.map((id, i) =>
       view.zoneTrack && it.definitions[id] ? to(`Zone ${i + 1}`, `zone:${id}`) : absent(`Zone ${i + 1}`, "", "ZoneTrack is off"),
@@ -2218,6 +2245,7 @@ function menu() {
   const items = PAGES[page](it, id).filter(Boolean);
   if (forCursor) {
     const last = items[items.length - 1];
+    const target = plotterLayer.chosenTarget();
     items.splice(
       0,
       items.length,
@@ -2226,13 +2254,18 @@ function menu() {
           $("menu").hidden = true;
           plotterLayer.clearCursor();
         }),
-        plotterLayer.layer.selected &&
+        plotterLayer.layer.selected && !target &&
           item("AIS details", "", () => {
             $("menu").hidden = true;
             plotterLayer.showDetails();
           }, { disabled: !plotterLayer.hasVessel() }),
         absent("New waypoint", "", "no charts or routes here"),
         absent("Goto cursor", "", "no charts or routes here"),
+        target &&
+          item("Target details", "", () => {
+            $("menu").hidden = true;
+            plotterLayer.showDetails();
+          }),
         absent("Watch target"),
         to("More", "radar"),
         last?.className === "stop" ? last : null,

@@ -9,6 +9,11 @@
 //! {"reach": 1592, "heading": 512, "count": 32, "samples": 1024, "approaching": 17, "receding": 18}
 //! ```
 //!
+//! A radar with AutoTrack gets the ships it follows as `targets` in the first
+//! answer of every turn; its question carries what was asked of them:
+//! `"stop": [3]` (running numbers) and `"watch": [450.0, 1.57]` (meters, and
+//! radians from the bow).
+//!
 //! `controls` is what the REST API answers for this radar. A program that does
 //! not draw this model answers `{"error": "..."}`. Whenever there is no
 //! answer the emulator draws the spokes itself.
@@ -23,6 +28,7 @@ use tokio::net::TcpStream;
 use tokio::time::{Instant, timeout};
 
 use super::EMULATOR_SPOKE_LEN;
+use super::tracked::{self, Request};
 use crate::radar::settings::{BareControlValue, SharedControls};
 use crate::radar::spoke::GenericSpoke;
 
@@ -49,6 +55,8 @@ pub(super) struct Drawn {
     /// The heading they were drawn with, if it knows one
     pub(super) heading: Option<u16>,
     pub(super) spokes: std::vec::IntoIter<GenericSpoke>,
+    /// The ships the radar follows, once a turn
+    pub(super) targets: Option<Vec<Value>>,
 }
 
 #[derive(Deserialize)]
@@ -59,6 +67,7 @@ struct Answer {
     samples: usize,
     approaching: u8,
     receding: u8,
+    targets: Option<Vec<Value>>,
 }
 
 enum Failure {
@@ -151,7 +160,7 @@ impl SpokeSource {
                 Some((id, serde_json::to_value(BareControlValue::from(rcv)).ok()?))
             })
             .collect();
-        let mut line = json!({
+        let mut question = json!({
             "model": self.model,
             "range": batch.range,
             "first": batch.first,
@@ -159,8 +168,18 @@ impl SpokeSource {
             "step": batch.step,
             "turn": batch.turn,
             "controls": controls,
-        })
-        .to_string();
+        });
+        let mut stop = Vec::new();
+        for asked in tracked::take_asked(&self.key) {
+            match asked {
+                Request::Stop(place) => stop.push(place),
+                Request::Watch(distance, angle) => question["watch"] = json!([distance, angle]),
+            }
+        }
+        if !stop.is_empty() {
+            question["stop"] = json!(stop);
+        }
+        let mut line = question.to_string();
         line.push('\n');
         line
     }
@@ -233,6 +252,7 @@ async fn read_answer(
         reach: answer.reach,
         heading: answer.heading,
         spokes: spokes.into_iter(),
+        targets: answer.targets,
     })
 }
 
@@ -310,6 +330,28 @@ mod tests {
             (&json!(926), &json!(64))
         );
         assert!(asked["controls"]["gain"].is_object());
+    }
+
+    #[tokio::test]
+    async fn the_ships_it_follows_come_with_the_first_spokes_of_a_turn() {
+        let radar = "emu-source-1";
+        tracked::offer(radar);
+        tracked::set(radar, Vec::new());
+        tracked::ask(radar, Request::Stop(3));
+        tracked::ask(radar, Request::Watch(450., 1.5));
+        let mut with_ships = br#"{"reach": 1592, "heading": 512, "count": 2, "samples": 1024, "approaching": 17, "receding": 18, "targets": [{"place": 4}]}"#.to_vec();
+        with_ships.push(b'\n');
+        with_ships.extend(vec![0; 2 * EMULATOR_SPOKE_LEN]);
+        let (addr, task) = program(vec![with_ships, answer(&[1])]).await;
+        let mut source = SpokeSource::new(addr, radar.into(), "HALO20+".into());
+        let drawn = source.ask(BATCH, &controls(), (None, None)).await.unwrap();
+        assert_eq!(drawn.targets, Some(vec![json!({"place": 4})]));
+        let drawn = source.ask(BATCH, &controls(), (None, None)).await.unwrap();
+        assert_eq!(drawn.targets, None);
+        let asked = task.await.unwrap();
+        assert_eq!(asked[0]["stop"], json!([3]));
+        assert_eq!(asked[0]["watch"], json!([450., 1.5]));
+        assert!(asked[1]["stop"].is_null(), "asked once");
     }
 
     #[tokio::test]

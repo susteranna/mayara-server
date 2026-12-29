@@ -19,6 +19,7 @@ use super::scene;
 use super::spin_up::SpinUp;
 use super::spoke_source::{Batch, Drawn, SpokeSource};
 use super::stay_on::StayOn;
+use super::tracked;
 use super::world::{Echo, EmulatorWorld, TURN_RADIUS, TurnProgress};
 use super::{EMULATOR_RANGES, EMULATOR_SPOKES, Geometry, get_initial_position, spoke_step};
 use crate::Cli;
@@ -230,6 +231,16 @@ impl EmulatorReportReceiver {
             .set_value(&ControlId::Power, Power::Standby as i32 as f64);
         if self.transmit_at_start {
             self.start_transmission();
+        }
+
+        tracked::clear(&self.common.key);
+        if self
+            .common
+            .info
+            .controls
+            .contains_key(&ControlId::AutoTrack)
+        {
+            self.common.set_value(&ControlId::AutoTrack, 0.);
         }
 
         // Set initial range value in controls
@@ -457,6 +468,7 @@ impl EmulatorReportReceiver {
 
     fn stop_transmission(&mut self, power: Power) {
         self.spin_up.stop();
+        tracked::clear(&self.common.key);
         self.common
             .set_value(&ControlId::Power, power as i32 as f64);
     }
@@ -621,6 +633,7 @@ impl EmulatorReportReceiver {
                     (ControlId::SeaState, Some(state)) => {
                         self.receiver.set_sea_state(state as usize)
                     }
+                    (ControlId::AutoTrack, Some(0.)) => tracked::switched_off(&self.common.key),
                     _ => {}
                 }
             }
@@ -839,7 +852,11 @@ impl EmulatorReportReceiver {
         let drawn = self.ask_for_spokes().await;
         let rotation_ended = match drawn {
             Some(drawn) => self.pass_on(drawn),
-            None => self.draw_spokes(),
+            None => {
+                // whoever followed the ships is gone
+                tracked::clear(&self.common.key);
+                self.draw_spokes()
+            }
         };
         self.common.send_spoke_message();
         rotation_ended
@@ -866,6 +883,9 @@ impl EmulatorReportReceiver {
 
     /// Returns whether the spokes finished a rotation.
     fn pass_on(&mut self, drawn: Drawn) -> bool {
+        if let Some(targets) = drawn.targets {
+            tracked::set(&self.common.key, targets);
+        }
         let mut rotation_ended = false;
         let heading = drawn.heading.unwrap_or(self.heading_spoke());
         for spoke in drawn.spokes {

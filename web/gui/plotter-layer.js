@@ -196,6 +196,63 @@ function remember(boat) {
   boat.trail.push([now, boat.lat, boat.lon]);
 }
 
+/* ---------- the targets a Halo follows by itself (AutoTrack) ---------- */
+
+// by radar, and there by the radar's running number: a target's own number is used again for another one
+const followedBy = new Map();
+// under this a Halo reports a target as lying still, without a course
+const STILL = 0.5;
+// an echo this near an AIS vessel is hers when it moves as she does: the target keeps her symbol, as on a Zeus3. Both limits are ours: an AIS
+// position lags behind the echo, and a boat that creeps past a moored one is another
+const SAME_SHIP = 250;
+const SAME_SPEED = (sog) => Math.max(0.5, (sog ?? 0) * 0.25);
+// a Halo tells a plotter speeds in steps of this
+const SPEED_STEP = 0.1;
+
+/* The radar's list of this turn, or null when it follows nothing. `name` is the radar's, for the bubble */
+export function takeTargets(radar, name, answer) {
+  const before = followedBy.get(radar) || new Map();
+  const now = new Map();
+  for (const target of answer?.targets || []) {
+    // one that was chosen by hand is not on a Zeus3's screen either
+    if (target.phase === "lost" || target.byHand) continue;
+    const id = `target:${radar}:${target.place}`;
+    const still = target.speed < STILL;
+    const boat = before.get(id) || { id, radar, place: target.place, name: String(target.number), radarName: name, target: true, turn: null };
+    const [sog, cog] = still ? [0, 0] : [Math.round(target.speed / SPEED_STEP) * SPEED_STEP, wrap360(degrees(target.course))];
+    const waiting = still && (own.sog ?? 0) < STILL;
+    Object.assign(boat, { sog, cog, heading: null, seen: Date.now(), range: target.distance, bearing: wrap360(degrees(target.bearing)), phase: target.phase });
+    Object.assign(boat, { cpa: Math.floor(waiting ? target.distance : target.cpa), tcpa: waiting || target.tcpa <= 0 ? null : target.tcpa, past: !waiting && target.tcpa <= 0 });
+    if (boat.turn !== answer.turn && own.lat !== null) {
+      boat.turn = answer.turn;
+      const at = radians(boat.bearing);
+      boat.lat = own.lat + (boat.range * Math.cos(at)) / DEGREE;
+      boat.lon = own.lon + (boat.range * Math.sin(at)) / (DEGREE * Math.cos(radians(own.lat)));
+      remember(boat);
+    }
+    now.set(id, boat);
+  }
+  if (!now.size && !before.size) return;
+  followedBy.set(radar, now);
+  if (layer.selected?.startsWith(`target:${radar}:`) && !now.has(layer.selected)) layer.selected = null;
+  layer.version++;
+}
+
+/* Every followed target; a plotter shows them on each picture and on the chart */
+function targets() {
+  return [...followedBy.values()].flatMap((list) => [...list.values()]).map((boat) => {
+    const { range, bearing, cpa, tcpa, past } = boat;
+    // one that was just found is not judged yet
+    const danger = boat.phase === "followed" && tcpa !== null && cpa < layer.cpa && tcpa < layer.tcpa;
+    return { boat, range, bearing, cpa, tcpa, past, danger };
+  });
+}
+
+/* The running numbers of a radar's targets, for "Stop watching all" */
+export const targetPlaces = (radar) => [...(followedBy.get(radar)?.values() || [])].map((boat) => boat.place);
+/* Whether what is under the cursor is a followed target */
+export const chosenTarget = () => Boolean(chosen()?.boat.target);
+
 /* A vessel's speed and course as they are shown: over the ground, or seen from our own moving boat */
 function shownMotion(boat) {
   if (layer.motion !== "Relative" || boat.sog === null || boat.cog === null || own.sog === null) return { sog: boat.sog, cog: boat.cog };
@@ -216,6 +273,7 @@ export function showAis(on) {
 export function forget(othersToo) {
   // made-up vessels have an MMSI of 9999...; those of the water underneath may not report again for minutes
   for (const id of [...vessels.keys()]) if (othersToo || id.startsWith("9999")) vessels.delete(id);
+  followedBy.clear();
   layer.selected = null;
   socket?.close();
 }
@@ -352,12 +410,12 @@ function relative(boat) {
 /* The vessels on show, the dangerous first, then the nearest. The data window lists all of them; the picture leaves out
    those slower than the limit, unless they are dangerous (as a Zeus3) */
 function listed(onPicture) {
-  if (!aisShown || layer.shown === 2) return [];
+  if (layer.shown === 2) return [];
   const limit = layer.hideSlow * KNOT;
   const now = Date.now();
   const out = [];
   for (const [id, boat] of vessels) {
-    if (id === layer.mmsi) continue;
+    if (!aisShown || id === layer.mmsi) continue;
     if (now - boat.seen > STALE) {
       vessels.delete(id);
       continue;
@@ -370,8 +428,38 @@ function listed(onPicture) {
     if (layer.shown === 1 && !sees?.danger) continue;
     if (sees && (!layer.range || sees.range <= layer.range)) out.push({ boat, ...sees });
   }
-  out.sort((a, b) => Number(b.danger) - Number(a.danger) || a.range - b.range);
-  return layer.most ? out.slice(0, layer.most) : out;
+  const order = (a, b) => Number(b.danger) - Number(a.danger) || a.range - b.range;
+  out.sort(order);
+  const most = layer.most ? out.slice(0, layer.most) : out;
+  for (const target of targets()) {
+    if (onPicture && layer.hideSlow && target.boat.sog < limit && !target.danger) continue;
+    if (layer.shown === 1 && !target.danger) continue;
+    if (!layer.range || target.range <= layer.range) most.push(target);
+  }
+  return most.sort(order);
+}
+
+/* The number of the target that is an AIS vessel's echo, by her id; those targets have no circle of their own */
+function numbersOf(shownNow) {
+  const numbers = new Map();
+  const place = ({ range, bearing }) => [range * Math.sin(radians(bearing)), range * Math.cos(radians(bearing))];
+  const motion = ({ sog, cog }) => [(sog ?? 0) * Math.sin(radians(cog ?? 0)), (sog ?? 0) * Math.cos(radians(cog ?? 0))];
+  const ships = shownNow.filter(({ boat }) => !boat.target).map((ship) => [ship.boat, place(ship)]);
+  for (const target of shownNow.filter(({ boat }) => boat.target)) {
+    const [x, y] = place(target);
+    const alike = (boat) => {
+      const [[east, north], [toEast, toNorth]] = [motion(boat), motion(target.boat)];
+      // the first turns tell nothing of her speed yet
+      return target.boat.phase === "new" || Math.hypot(east - toEast, north - toNorth) <= SAME_SPEED(boat.sog);
+    };
+    const near = ships
+      .filter(([boat]) => !numbers.has(boat.id) && alike(boat))
+      .map(([boat, [east, north]]) => [boat.id, Math.hypot(east - x, north - y)])
+      .filter(([, apart]) => apart <= SAME_SHIP)
+      .sort((a, b) => a[1] - b[1])[0];
+    if (near) numbers.set(near[0], target.boat);
+  }
+  return numbers;
 }
 
 /* ---------- drawing on the picture ---------- */
@@ -521,6 +609,21 @@ function brackets(c, px, py) {
   c.restore();
 }
 
+/* A followed target as on a Zeus3 (measured on its screen): a circle round the echo with its number to the lower right, white also when
+   the target is dangerous */
+const CIRCLE = 7;
+const NUMBER_FONT = 12;
+
+function drawNumber(c, px, py, number, danger, size) {
+  c.save();
+  c.globalAlpha = 1;
+  c.fillStyle = context.ink();
+  c.font = `${Math.round(NUMBER_FONT * size)}px sans-serif`;
+  c.textBaseline = "middle";
+  c.fillText(number, px + 10 * size, py + (danger ? 19 : 9) * size);
+  c.restore();
+}
+
 function drawVessels(c, pane, x, y, perMetre) {
   const stale = Date.now();
   const [plain, alarm] = [context.ink(), context.danger()];
@@ -529,12 +632,17 @@ function drawVessels(c, pane, x, y, perMetre) {
   c.lineWidth = line;
   c.font = "14px sans-serif";
   c.textAlign = "left";
-  for (const { boat, range, bearing, danger } of listed(true)) {
+  const shownNow = listed(true);
+  const numbers = numbersOf(shownNow);
+  const hers = new Set([...numbers.values()].map((target) => target.id));
+  const size = pageHeight(c) / SYMBOL_HEIGHT;
+  for (const { boat, range, bearing, danger } of shownNow) {
+    if (hers.has(boat.id)) continue;
     const at = rad(pane, bearing);
     const [px, py] = [x + range * perMetre * Math.sin(at), y - range * perMetre * Math.cos(at)];
     drawHistory(c, pane, x, y, perMetre, boat);
     const colour = danger ? alarm : plain;
-    const [length, width, disc] = symbol(c, boat);
+    const [length, width, disc] = boat.target ? [0, 0, 18.7 * size] : symbol(c, boat);
     c.strokeStyle = c.fillStyle = colour;
     c.globalAlpha = stale - boat.seen > 60 * 1000 ? 0.5 : 1;
     if (danger) {
@@ -558,11 +666,28 @@ function drawVessels(c, pane, x, y, perMetre) {
       c.setLineDash([]);
       c.lineWidth = line;
     }
+    if (boat.target) {
+      c.beginPath();
+      c.arc(px, py, CIRCLE * size, 0, 2 * Math.PI);
+      c.stroke();
+      drawNumber(c, px, py, boat.name, danger, size);
+      if (layer.selected === boat.id) brackets(c, px, py);
+      continue;
+    }
     // without a heading the symbol points the way she goes, or north
     hull(c, px, py, rad(pane, (layer.orientation === "COG" ? (boat.cog ?? boat.heading) : (boat.heading ?? boat.cog)) ?? 0), length, width);
     c.stroke();
-    if (layer.selected === boat.id) brackets(c, px, py);
+    const echo = numbers.get(boat.id);
+    if (layer.selected && [boat.id, echo?.id].includes(layer.selected)) brackets(c, px, py);
+    if (echo) {
+      c.fillStyle = colour;
+      c.beginPath();
+      c.arc(px, py, 2 * size, 0, 2 * Math.PI);
+      c.fill();
+      drawNumber(c, px, py, echo.name, danger, size);
+    }
     // a Zeus3 writes no name or number beside a target; the made-up boats of a training scenario keep theirs
+    if (echo) continue; // her number stands there
     if (boat.id.startsWith("9999") || /^sim\b/i.test(boat.name || "")) {
       c.fillStyle = colour;
       c.fillText(boat.name || boat.id, px + 14, py - 8);
@@ -631,34 +756,40 @@ function drawCursor(c, pane, x, y, perMetre) {
   c.fill();
   c.stroke();
   const boat = chosen();
-  if (boat && Date.now() - layer.selectedAt < BUBBLE) bubble(c, pane, px, py, boat.boat.name || boat.boat.id);
+  if (boat && Date.now() - layer.selectedAt < BUBBLE) bubble(c, pane, px, py, ...bubbleText(boat));
   c.restore();
 }
 
 // where the name bubble is on each radar's picture: a tap on it opens the vessel's details
 const bubbles = new WeakMap();
 
-function bubble(c, pane, px, py, name) {
+/* An AIS vessel's name; of a followed target its number and radar, and whether it is dangerous */
+function bubbleText({ boat, danger }) {
+  return boat.target ? [`${boat.name} (${boat.radarName})`, say(danger ? "dangerous" : "safe")] : [boat.name || boat.id];
+}
+
+function bubble(c, pane, px, py, ...lines) {
+  const height = 12 + 28 * lines.length;
   c.font = "24px sans-serif";
   c.textAlign = "left";
   c.textBaseline = "middle";
-  const width = c.measureText(name).width + 28;
+  const width = Math.max(...lines.map((line) => c.measureText(line).width)) + 28;
   const left = px + 80 + width < c.canvas.width ? px + 80 : Math.max(4, px - 80 - width);
-  const top = Math.max(4, py - 110);
-  bubbles.set(pane, { left, top, width, height: 40 });
+  const top = Math.max(4, py - 70 - height);
+  bubbles.set(pane, { left, top, width, height });
   c.fillStyle = "rgba(60, 64, 68, 0.9)";
   c.strokeStyle = "#999";
   c.beginPath();
   c.moveTo(px, py);
-  c.lineTo(left + width * 0.3, top + 40);
-  c.lineTo(left + width * 0.55, top + 40);
+  c.lineTo(left + width * 0.3, top + height);
+  c.lineTo(left + width * 0.55, top + height);
   c.closePath();
   c.fill();
   c.stroke();
-  c.fillRect(left, top, width, 40);
-  c.strokeRect(left, top, width, 40);
+  c.fillRect(left, top, width, height);
+  c.strokeRect(left, top, width, height);
   c.fillStyle = "#fff";
-  c.fillText(name, left + 14, top + 21);
+  lines.forEach((line, i) => c.fillText(line, left + 14, top + 21 + 28 * i));
 }
 
 /* Everything of the layer that goes on the picture; the page calls it where it draws its own symbols */
@@ -716,7 +847,7 @@ function vesselBox({ boat, range, bearing, cpa, tcpa, danger, past }) {
   const [cpaFigure, cpaUnit] = distance(cpa);
   const ownRelative = unit();
   return (
-    `<div class="ais${layer.selected === boat.id ? " selected" : ""}" data-boat="${escape(boat.id)}"><h4${danger ? ' class="danger"' : ""}>${say("AIS VESSEL")}</h4>` +
+    `<div class="ais${layer.selected === boat.id ? " selected" : ""}" data-boat="${escape(boat.id)}"><h4${danger ? ' class="danger"' : ""}>${say(boat.target ? "TRACKED TARGET" : "AIS VESSEL")}</h4>` +
     `<p class="who"><span>${escape(boat.name || boat.id)}</span><span>${say(boat.lost ? "lost" : danger ? "danger" : "safe")}</span></p>` +
     `<div class="grid">` +
     `${pair("SOG", shownMotion(boat).sog === null ? none : knots(shownMotion(boat).sog), "kn")}` +
@@ -830,6 +961,29 @@ const SHIP_TYPES = {
 };
 const TENS = { 2: "Wing in ground", 4: "High speed craft", 6: "Passenger", 7: "Cargo", 8: "Tanker", 9: "Other" };
 
+/* A Zeus3's Tracked Target Details */
+function targetHtml({ boat, range, bearing, cpa, tcpa, past, danger }) {
+  const miles = (metres) => (metres > 100 * NM ? ">100.0" : (metres / NM).toFixed(2));
+  const [cpaFigure, cpaUnit] = length(cpa);
+  const row = (label, text, unitName = "") => `<p><span>${escape(say(label))}${unitName}:</span><b>${escape(text)}</b></p>`;
+  const angle = ` (${unit()})`;
+  return (
+    `<div class="box target">` +
+    row("ID", boat.name) +
+    row("Status", say(danger ? "dangerous" : "safe")) +
+    row("Distance (NM)", miles(range)) +
+    row("Bearing|target", bearingText(bearing).padStart(3, "0"), angle) +
+    row("SOG (kn)", knots(boat.sog)) +
+    // a Zeus3 repeats her speed and course over the ground here, also while we move (seen 2026-12-29)
+    row("Relative speed (kn)", knots(boat.sog)) +
+    row("COG", courseText(boat.cog), angle) +
+    row("Relative course", courseText(boat.cog), angle) +
+    row("CPA", cpa > 100 * NM ? ">100.0" : cpaFigure, ` (${cpaUnit})`) +
+    row("TCPA (hrs)", past ? say("PAST") : tcpa === null ? "-" : clock(tcpa)) +
+    `</div>`
+  );
+}
+
 /* A Zeus3's AIS Vessel Details; what the vessel has not said reads "no data" */
 function detailsHtml({ boat, range, bearing, cpa, tcpa, danger }) {
   const said = boat.details || {};
@@ -889,10 +1043,11 @@ export function showDetails() {
   if (!found) return;
   details?.element.remove();
   const element = document.createElement("div");
-  element.className = "window ais-details";
+  const target = found.boat.target;
+  element.className = `window ais-details${target ? " target-details" : ""}`;
   element.innerHTML =
-    '<div class="page"><div class="head"><h2>' + say("AIS vessel details") + '</h2><button type="button" title="Close">×</button></div>' +
-    '<div class="scroll"></div><div class="foot"><button type="button" disabled>' + say("Call") + '</button><span>DSC function is disabled: there is no VHF</span></div></div>';
+    '<div class="page"><div class="head"><h2>' + say(target ? "Tracked target details" : "AIS vessel details") + '</h2><button type="button" title="Close">×</button></div>' +
+    '<div class="scroll"></div>' + (target ? "</div>" : '<div class="foot"><button type="button" disabled>' + say("Call") + '</button><span>DSC function is disabled: there is no VHF</span></div></div>');
   element.querySelector(".head button").onclick = () => {
     element.remove();
     details = null;
@@ -907,7 +1062,7 @@ function updateDetails() {
   if (!details) return;
   const found = listed().find((v) => v.boat.id === details.id);
   // a vessel that is gone keeps her last figures, and says so
-  const html = found ? detailsHtml(found) : details.html.replace(/^(<p class="lost">.*?<\/p>)?/, '<p class="lost">No longer received: the last figures.</p>');
+  const html = found ? (found.boat.target ? targetHtml(found) : detailsHtml(found)) : details.html.replace(/^(<p class="lost">.*?<\/p>)?/, '<p class="lost">No longer received: the last figures.</p>');
   if (html !== details.html) details.element.querySelector(".scroll").innerHTML = details.html = html;
 }
 
@@ -988,6 +1143,9 @@ function tap(pane, event) {
     const d = Math.hypot(at.px - range * pane.geom.perMetre * Math.sin(a), at.py + range * pane.geom.perMetre * Math.cos(a));
     if (d < best) [near, best] = [{ boat, range, bearing }, d];
   }
+  // of a ship with both, a Zeus3 takes the tracked target
+  const target = near && numbersOf(listed(true)).get(near.boat.id);
+  if (target) near = { boat: target, range: target.range, bearing: target.bearing };
   layer.selected = near ? near.boat.id : null;
   layer.selectedAt = Date.now();
   layer.cursor = near ? { range: near.range, bearing: near.bearing } : { range: at.range, bearing: at.bearing };

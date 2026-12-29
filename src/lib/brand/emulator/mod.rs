@@ -41,6 +41,7 @@ mod settings;
 mod spin_up;
 mod spoke_source;
 mod stay_on;
+pub mod tracked;
 pub mod truth;
 
 #[cfg(test)]

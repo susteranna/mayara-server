@@ -38,6 +38,8 @@ mod pick;
 mod recordings;
 mod scenes;
 mod signalk;
+#[cfg(feature = "emulator")]
+mod tracked;
 
 pub use signalk::v2::generate_openapi_json;
 
@@ -243,6 +245,8 @@ impl Web {
         let router = scenes::routes(router);
         #[cfg(all(feature = "emulator", feature = "navico"))]
         let router = pick::routes(router);
+        #[cfg(feature = "emulator")]
+        let router = tracked::routes(router);
         let router = recordings::routes(router).route(
             "/signalk/{*rest}",
             get(api_fallback)

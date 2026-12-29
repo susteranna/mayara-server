@@ -41,6 +41,11 @@
       "description": "Let the radar stand down when nobody has watched it for this long"
     },
     {
+      "id": "autoTrack",
+      "name": "AutoTrack",
+      "description": "The radar finds and follows moving targets by itself"
+    },
+    {
       "id": "bearingAlignment",
       "name": "Bearing alignment",
       "description": "Alignment of the antenna relative to the vessel's bow"

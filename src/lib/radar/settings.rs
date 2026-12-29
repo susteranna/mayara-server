@@ -185,6 +185,7 @@ pub enum ControlId {
     Supply12Voltage,
     Supply5Voltage,
     ImageResolution,
+    AutoTrack,
     TimedIdleScans,
     TimedIdleStandby,
     TimedIdleCountdown,
@@ -306,6 +307,7 @@ impl ControlId {
             | ControlId::DopplerSensitivity
             | ControlId::TimedIdle
             | ControlId::TimedRun
+            | ControlId::AutoTrack
             | ControlId::TimedIdleScans
             | ControlId::TimedIdleStandby
             | ControlId::TimedIdleCountdown
@@ -407,6 +409,7 @@ impl ControlId {
             ControlId::SpokeProcessing => "How to process spoke data for display",
             ControlId::TimedIdle => "Periodically switch between transmit and standby",
             ControlId::TimedRun => "How long the radar transmits during timed idle",
+            ControlId::AutoTrack => "The radar finds and follows moving targets by itself",
             ControlId::TimedIdleScans => "How many scans the radar transmits during timed idle",
             ControlId::TimedIdleStandby => "How long the radar stands by during timed idle",
             ControlId::TimedIdleCountdown => {
@@ -512,6 +515,7 @@ impl ControlId {
             ControlId::TargetTrails => "Target trails",
             ControlId::TimedIdle => "Timed idle",
             ControlId::TimedRun => "Timed idle transmit",
+            ControlId::AutoTrack => "AutoTrack",
             ControlId::TimedIdleScans => "Timed idle scans",
             ControlId::TimedIdleStandby => "Timed idle standby",
             ControlId::TimedIdleCountdown => "Timed idle count-down",
@@ -620,6 +624,7 @@ impl ControlId {
             ControlId::PulseWidth => ControlDestination::Command,
             ControlId::TimedIdle => ControlDestination::Command,
             ControlId::TimedRun => ControlDestination::Command,
+            ControlId::AutoTrack => ControlDestination::Command,
             ControlId::TimedIdleScans => ControlDestination::Command,
             ControlId::TimedIdleStandby => ControlDestination::Command,
             ControlId::TimedIdleCountdown => ControlDestination::Command,

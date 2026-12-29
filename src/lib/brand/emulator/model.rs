@@ -166,6 +166,12 @@ impl EmulatedModel {
         if !info.controls.contains_key(&ControlId::RestoreDefaults) {
             info.controls.add(new_button(ControlId::RestoreDefaults));
         }
+        // Range B of a HALO was never seen to follow ships by itself
+        if self.0.is_halo() && !info.key().ends_with('B') {
+            info.controls
+                .add(new_list(ControlId::AutoTrack, &["Off", "On"]));
+            super::tracked::offer(&info.key());
+        }
         // The emulator has no wire: its range stays in metres
         info.controls
             .set_wire_range(&ControlId::Range, 0., 1.)
