@@ -1089,9 +1089,11 @@ function pausedByTrainer(paused) {
     there.remove();
     return;
   }
-  const cover = make("div", "", { id: "paused" });
+  // a popover, as only that lies over the page's other popovers
+  const cover = make("div", "", { id: "paused", popover: "manual" });
   cover.append(make("b", "Paused by your trainer"), make("p", "Your radar goes on as it was when the trainer continues."));
   document.body.append(cover);
+  cover.showPopover?.();
 }
 
 /* A training programme's step in the header: its name, the time left, and a bar that shrinks */

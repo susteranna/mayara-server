@@ -394,6 +394,6 @@ body.light .nearest i { color: #555; }
 .editor .keys button:disabled { color: #8a949b; }
 
 /* The trainer paused this radar: over everything, windows too */
-#paused { position: fixed; left: 0; top: 0; right: 0; bottom: 0; z-index: 20; display: flex; flex-direction: column; justify-content: center; align-items: center; padding: 24px; text-align: center; background: rgba(0, 0, 0, 0.92); color: #fff; }
+#paused { position: fixed; inset: 0; box-sizing: border-box; width: auto; height: auto; max-width: none; max-height: none; margin: 0; border: 0; display: flex; flex-direction: column; justify-content: center; align-items: center; padding: 24px; text-align: center; background: rgba(0, 0, 0, 0.92); color: #fff; }
 #paused b { font-size: 44px; }
 #paused p { margin: 16px 0 0; font-size: 22px; }
