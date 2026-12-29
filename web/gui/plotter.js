@@ -80,7 +80,7 @@ let active = 0;
 const view = {
   rings: true, markers: true, compass: true, headingLine: true, lookAhead: false, palette: 0, plotter: "Zeus3", zoneTrack: true,
   // the Chart page and its radar overlay
-  chart: false, overlay: false, transparency: 9, overlayPalette: "Red",
+  chart: false, overlay: false, transparency: 4, overlayPalette: "Red",
   // 0 heading up, 1 north up, 2 course up
   orientation: 0, thresholdForAll: true, symbology: true, northIndicator: true, relativeBearings: false,
   // the AIS layer: symbols and vessel figures; the radar's echoes stay without it
@@ -95,7 +95,7 @@ try {
 } catch (error) {
   // nothing kept, or no storage: as from the start
 }
-// the window has no chart for now: a Chart page kept from before opens as the radar
+// a new start opens on a radar page, whatever page was on show
 view.chart = false;
 let forgotten = false; // this page starts again as new: what it has now is not kept
 addEventListener("pagehide", () => {
@@ -375,15 +375,18 @@ function scale(pane, width, height, x, y, pixels, range) {
       c.fillStyle = "#000";
       c.textAlign = "left";
       c.fillText("No heading", 6, height - 28);
+      chart.marks(c, width, height, x, y, pixels / range, null);
       return;
     }
     const a = turned(pane) * 2 * Math.PI;
-    c.strokeStyle = "#063";
+    // red as on a Zeus3 (seen 2026-12-29)
+    c.strokeStyle = "#e00000";
     c.lineWidth = 2;
     c.beginPath();
     c.moveTo(x, y);
-    c.lineTo(x + height * Math.sin(a), y - height * Math.cos(a));
+    c.lineTo(x + (width + height) * Math.sin(a), y - (width + height) * Math.cos(a));
     c.stroke();
+    chart.marks(c, width, height, x, y, pixels / range, a);
     return;
   }
   // Symbology off leaves the echoes only
@@ -450,17 +453,15 @@ function scale(pane, width, height, x, y, pixels, range) {
     const [sin, cos] = [Math.sin(a), Math.cos(a)];
     const r = toScale(a);
     const long = degrees % 45 === 0;
+    // the North indicator of a Zeus3: a thicker mark at 000 (seen 2026-12-29), no letter
+    c.lineWidth = degrees === 0 && view.northIndicator && pane.heading !== null && !view.relativeBearings ? 3 : 1;
     c.beginPath();
     c.moveTo(x + r * sin, y - r * cos);
     c.lineTo(x + (r + (long ? BAND + 3 : BAND - 3)) * sin, y - (r + (long ? BAND + 3 : BAND - 3)) * cos);
     c.stroke();
     if (long) c.fillText(String(degrees).padStart(3, "0"), x + (r + BAND + 17) * sin, y - (r + BAND + 13) * cos);
   }
-  if (view.northIndicator && pane.heading !== null) {
-    const a = (north * Math.PI) / 180;
-    const r = radius - 34;
-    c.fillText("N", x + r * Math.sin(a), y - r * Math.cos(a));
-  }
+  c.lineWidth = 1;
   drawZones(c, pane, x, y, pixels / range);
   // the plotter layer draws the vessels itself, from the Signal K stream; without it only the training scenario's
   if (plotterLayer.layer.on) plotterLayer.draw(c, pane, x, y, pixels / range);
@@ -532,7 +533,14 @@ function radar(id, name, type) {
     // true heading in degrees as the spokes give it
     heading: null,
     // the plotter's own, per radar source
-    threshold: 30,
+    // the plotter's threshold: the chart's overlay has its own, as on a Zeus3 (30 and 50 % after Restore defaults)
+    thresholds: { radar: 30, chart: 50 },
+    get threshold() {
+      return this.thresholds[view.chart ? "chart" : "radar"];
+    },
+    set threshold(percent) {
+      this.thresholds[view.chart ? "chart" : "radar"] = percent;
+    },
     // switched off from the Standby menu (a 4G)
     switchedOff: false,
     // its Power Save waits for a menu
@@ -628,12 +636,15 @@ function pane() {
 
 const transparencyText = (v) => (Number(v) === 0 ? "Min" : Number(v) === TRANSPARENCY ? "Max" : String(v));
 
-/* The Chart page or the Radar page, from Home */
-function openPage(onChart) {
-  view.chart = onChart;
-  path = [];
-  $("menu").hidden = true;
-  for (const it of panes) it.picture?.paint(echoColours(it));
+/* The chart or a radar page on the screen: the echoes have other colours on each */
+function onChart(on) {
+  if (view.chart === on) return;
+  view.chart = on;
+  for (const it of slots) it.picture?.paint(echoColours(it));
+  paper();
+  // the chart has no data window: its room is the chart's
+  plotterLayer.render(true);
+  size();
 }
 
 function value(it, id) {
@@ -858,7 +869,7 @@ function size() {
   const bar = Math.round(BAR_WIDTH * stretch);
   const boxes = Math.round(WINDOW_WIDTH * stretch);
   // the data window lies three pixels over the picture's edge
-  const beside = layer ? bar + (dual || !plotterLayer.layer.dataBar ? 0 : boxes - 3) : 0;
+  const beside = layer ? bar + (dual || view.chart || !plotterLayer.layer.dataBar ? 0 : boxes - 3) : 0;
   const across = Math.floor((room.parentElement.clientWidth - beside) / count);
   const height = dual ? Math.floor(room.clientHeight / (above ? panes.length : 1)) : Math.floor(Math.min(room.clientHeight, across));
   const width = layer || dual ? across : height;
@@ -1248,7 +1259,7 @@ function choosePlotter(name) {
   const none = name === NO_PLOTTER;
   $("plotter-button").textContent = none ? "Plotter" : name;
   $("home-button").style.visibility = none ? "hidden" : "";
-  if (none) view.chart = false;
+  if (none) onChart(false);
   for (const it of panes) it.picture?.paint(echoColours(it));
   if (none && layerWas === null) {
     layerWas = plotterLayer.layer.on;
@@ -1790,7 +1801,8 @@ function gearItem() {
 
 const PAGES = {
   home: () => [
-    // the Chart page is left out of the window for now
+    // the simple chart is for simulated radars: a real one is shown on a plotter with its own charts (owner 2026-12-24)
+    offer ? item("Chart", "", chartPage, { className: view.chart ? "chosen" : "" }) : null,
     item("Radar", "", fullPage, { className: view.chart || panes.length > 1 ? "" : "chosen" }),
     gearItem(),
   ],
@@ -2323,6 +2335,7 @@ function openSaved(index) {
   path = [];
   pauseWithMenu();
   saved.current = index;
+  onChart(false);
   showPage();
   keepPages();
 }
@@ -2331,6 +2344,12 @@ function openSaved(index) {
 function fullPage() {
   if (!saved.list.includes("one")) saved.list.push("one");
   openSaved(saved.list.indexOf("one"));
+}
+
+/* Home > Chart: the chart over the whole page, with the radar of the first side as its overlay */
+function chartPage() {
+  fullPage();
+  onChart(true);
 }
 
 function showPage() {

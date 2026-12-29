@@ -928,7 +928,8 @@ function render(force) {
   document.body.classList.toggle("layer", layer.on);
   clearButton.hidden = !layer.on || !layer.cursor;
   updateDetails();
-  document.body.classList.toggle("layer-window", layer.on && layer.dataBar);
+  // the chart has no data window of the radar, as on a Zeus3
+  document.body.classList.toggle("layer-window", layer.on && layer.dataBar && !context.onChart());
   if (!layer.on) return;
   const pane = context.pane();
   if (!pane) return;

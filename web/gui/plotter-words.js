@@ -204,6 +204,7 @@ WORDS.nl = {
   valid: "geldig",
   none: "geen",
   // the chart's radar overlay
+  Chart: "Kaart",
   "Radar options": "Radar opties",
   "Adjust|overlay": "Afstellen",
   Transparency: "Doorzichtigheid",
@@ -434,6 +435,7 @@ WORDS.de = {
   valid: "Gültig",
   none: "Keine",
   // the chart's radar overlay
+  Chart: "Karte",
   "Radar options": "Radar Optionen",
   Transparency: "Transparenz",
   "Full colour": "Alle Farben",

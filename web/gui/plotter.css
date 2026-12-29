@@ -111,8 +111,8 @@ body.above #panes { flex-direction: column-reverse; }
   background-image: linear-gradient(rgba(255, 255, 255, 0.035), rgba(0, 0, 0, 0.12)); background-color: #1a2127;
   box-shadow: 0 6px 14px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.06); }
 .pane.on-chart .dials, .pane.on-chart .title .range, .pane.on-chart .title .mode { display: none; }
-.pane.on-chart .title, .pane.on-chart .standby { color: #000; }
-.pane.no-overlay .standby { display: none; }
+.pane.on-chart .title, .pane.on-chart.active .title .name, .pane.on-chart .title .name, .pane.on-chart .standby { color: #000; }
+.pane.no-overlay .standby, .pane.no-overlay .title { display: none; }
 #menu .slider.vertical { display: flex; flex-direction: column; align-items: center; }
 #menu .slider.vertical input { writing-mode: vertical-lr; direction: rtl; width: 56px; height: 240px; margin: 8px 0; }
 #menu .slider.vertical button.nudge { width: 56px; height: 56px; min-height: 56px; border-radius: 28px; font-size: 30px;

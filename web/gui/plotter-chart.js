@@ -111,3 +111,88 @@ export function draw(c, width, height, x, y, perMetre, boat) {
     note("Stripes: no chart here", 3);
   }
 }
+
+const NM = 1852;
+const LONGEST = 150; // of the scale bar, on a picture 1092 wide: five read on a Zeus3 were 63 to 100
+
+/* The longest of 1, 2, 5, 10, ... that fits in `room` */
+function step(room) {
+  const ten = 10 ** Math.floor(Math.log10(room));
+  return [5, 2, 1].find((n) => n * ten <= room) * ten;
+}
+
+/* What a Zeus3 draws over its chart, measured on the screen of 2026-12-29 (the chart 1092 pixels wide): our own boat as a black
+ * shape of a fixed size, a north arrow at the top right and a scale bar at the bottom right. `bow` in radians clockwise from
+ * north, null without a heading */
+export function marks(c, width, height, x, y, perMetre, bow) {
+  const k = width / 1092;
+  const shape = (points) => {
+    c.beginPath();
+    points.forEach(([px, py], i) => c[i ? "lineTo" : "moveTo"](px * k, py * k));
+  };
+  c.save();
+  c.lineJoin = "miter";
+  if (bow !== null) {
+    c.save();
+    c.translate(x, y);
+    c.rotate(bow);
+    shape([[0, -17], [5.5, -4], [5.5, 10], [-5.5, 10], [-5.5, -4]]);
+    c.closePath();
+    c.fillStyle = "#000";
+    c.fill();
+    c.restore();
+  }
+  // each part twice: white and wider below, black on top
+  const both = (paint) => {
+    for (const [colour, more] of [["#fff", 2], ["#000", 0]]) {
+      c.strokeStyle = c.fillStyle = colour;
+      paint(more * k);
+    }
+  };
+  c.save();
+  c.translate(width - 41 * k, 58 * k);
+  both((more) => {
+    c.lineWidth = 2 * k + more;
+    shape([[0, 10], [0, 19]]);
+    c.stroke();
+    shape([[0, -10], [0, -15]]);
+    c.stroke();
+    shape([[0, -25], [5.5, -13], [-5.5, -13]]);
+    c.closePath();
+    if (more) c.stroke();
+    c.fill();
+    c.lineWidth = 1.2 * k + more;
+    c.beginPath();
+    c.arc(0, 0, 9 * k, 0, 2 * Math.PI);
+    c.stroke();
+  });
+  c.font = `bold ${13 * k}px Open Sans, Segoe UI, sans-serif`;
+  c.textAlign = "center";
+  c.textBaseline = "middle";
+  c.fillText("N", 0, k);
+  c.restore();
+  const mile = NM * perMetre;
+  const miles = (LONGEST * k) / mile;
+  // under a tenth of a mile in metres, as its rings are
+  const metres = miles < 0.1 ? step((LONGEST * k) / perMetre) : 0;
+  const text = metres ? `${metres} m` : `${Number(step(miles).toPrecision(1))} NM`;
+  const long = metres ? metres * perMetre : step(miles) * mile;
+  const right = width - 11 * k;
+  const foot = height - 10 * k;
+  c.font = `${14 * k}px Open Sans, Segoe UI, sans-serif`;
+  c.textAlign = "center";
+  c.textBaseline = "alphabetic";
+  both((more) => {
+    c.lineWidth = 2 * k + more;
+    c.beginPath();
+    c.moveTo(right - long, foot - 5 * k);
+    c.lineTo(right - long, foot);
+    c.lineTo(right, foot);
+    c.lineTo(right, foot - 5 * k);
+    c.stroke();
+    c.lineWidth = 3 * k;
+    if (more) c.strokeText(text, right - long / 2, foot - 7 * k);
+    c.fillText(text, right - long / 2, foot - 7 * k);
+  });
+  c.restore();
+}
