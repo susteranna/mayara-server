@@ -1177,7 +1177,7 @@ function scenarioMenu(it) {
       items.push(row);
       return;
     }
-    items.push(item(name, i ? "" : "the harbour's own boats", () => chooseScene({ own: i, on }), { className: own === i ? "chosen" : "" }));
+    items.push(item(name, i ? "" : scenes.single ? "only our own boat" : "the harbour's own boats", () => chooseScene({ own: i, on }), { className: own === i ? "chosen" : "" }));
   });
   let group = "";
   for (const s of radar) {
