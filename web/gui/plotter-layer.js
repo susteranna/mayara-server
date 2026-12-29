@@ -18,8 +18,8 @@ const STORE = "plotter.layer";
 // a vessel not heard from for this long is forgotten, whatever "hide lost" says
 const STALE = 60 * 60 * 1000;
 // the choices of "Vessels and tracked targets", as a Zeus3 has them; the first of each is where it starts there
-const CPA_STEPS = [2000, 200, 500, 1000, 3000, 5000];
-const TCPA_STEPS = [10 * 60, 5 * 60, 15 * 60, 30 * 60, 60 * 60];
+const CPA_STEPS = [300, 200, 500, 1000, 2000, 3000, 5000];
+const TCPA_STEPS = [3 * 60, 5 * 60, 10 * 60, 15 * 60, 30 * 60, 60 * 60];
 const RANGE_STEPS = [0, NM, 2 * NM, 5 * NM, 10 * NM];
 // as on a Zeus3 it starts at 10 s, which also keeps moored vessels out: they report only now and then
 const LOST_STEPS = [10, 60, 2 * 60, 5 * 60, 10 * 60, 15 * 60, 20 * 60, 25 * 60, 30 * 60];
@@ -34,7 +34,7 @@ const LENGTHS = ["1 nm", "10 nm", "100 nm", "1 min", "2 min", "10 min", "30 min"
 const EXTENSION_TICKS = ["ownCog", "ownHeading", "otherCog"];
 // Settings > Vessels > History length, as on a Zeus3: the way a vessel has come, in seconds back
 const HISTORY = { off: 0, "30 secs": 30, "1 min": 60, "3 min": 180, "6 min": 360, "15 min": 900, "30 min": 1800 };
-const HIDE_STEPS = [1, 0, 2, 5, 10, 15, 20, 25];
+const HIDE_STEPS = [0, 1, 2, 5, 10, 15, 20, 25];
 const MARKER_COLOURS = ["#1bc4c4", "#3a6fe0"];
 // where a marker starts when it is first put on: the ring at this share of the range, so that it is in view, and EBL in degrees magnetic
 const MARKER_START = [{ share: 0.6, bearing: 99 }, { share: 0.4, bearing: 57 }];
@@ -51,7 +51,7 @@ const layer = {
   // a plotter always shows the vessels and the data; off only where this browser was told so
   on: true,
   // vessels slower than this many knots are not shown; 0 shows them all
-  hideSlow: 1,
+  hideSlow: HIDE_STEPS[0],
   // a vessel is dangerous when it comes closer than `cpa` metres within `tcpa` seconds
   cpa: CPA_STEPS[0],
   tcpa: TCPA_STEPS[0],
@@ -66,18 +66,18 @@ const layer = {
   safeRing: false,
   // how bearings are shown: "auto" (°T/°M: magnetic when the variation is known), "T", "M" or "R" (from the bow)
   bearings: "auto",
-  // the extension lines, starting as on the desk Zeus3 (2026-12-23)
-  ownCog: true,
+  // the extension lines, off with these lengths on a Zeus3 after Restore defaults
+  ownCog: false,
   ownHeading: false,
-  ownLength: "10 min",
-  otherCog: true,
-  otherLength: "10 min",
+  ownLength: "1 nm",
+  otherCog: false,
+  otherLength: "2 min",
   history: "3 min",
   // our own MMSI, typed in this browser: her AIS report is not a target ("" is none)
   mmsi: "",
   // "Absolute" or "Relative" (to our own movement), and which way an AIS symbol points: "COG" or "Heading"
   motion: "Absolute",
-  orientation: "COG",
+  orientation: "Heading",
   markers: [{ on: false, range: 0, bearing: 0 }, { on: false, range: 0, bearing: 0 }],
   // which marker the pointer is moving, or -1
   adjusting: -1,
@@ -126,7 +126,7 @@ function load() {
     if (["COG", "Heading"].includes(saved.orientation)) layer.orientation = saved.orientation;
     for (const name of Object.keys(layer.hull)) if (Number.isFinite(saved.hull?.[name])) layer.hull[name] = saved.hull[name];
   } catch (error) {
-    // not remembered: the layer starts on, hiding vessels under 1 kn
+    // not remembered: the layer starts on, as a new plotter
   }
   const given = (new URLSearchParams(location.search).get("hull") || "").split(",").map(Number);
   if (given.length === 4 && given.every(Number.isFinite) && given[0] > 0 && given[1] > 0) {
@@ -143,6 +143,11 @@ function save() {
   } catch (error) {
     // storage may be absent or refuse
   }
+}
+
+/* As a new plotter at the next start; the hull stays, it is no setting of a plotter */
+function startNew() {
+  localStorage.setItem(STORE, JSON.stringify({ v: 3, hull: layer.hull }));
 }
 
 /* ---------- own ship and the vessels, from the Signal K stream ---------- */
@@ -1117,4 +1122,4 @@ function setBearings(mode) {
 /* What the picture's drawing depends on, so that the page draws it again when it changes */
 const key = () => `${layer.on} ${layer.version}`;
 
-export { layer, STEPS, BEARINGS, LENGTHS, HISTORY, extension, apply, setBearings, flip, labelOf, start, attach, geometry, draw, setOn, toggle, adjust, key, render, unit, bearingText, length };
+export { layer, STEPS, BEARINGS, LENGTHS, HISTORY, extension, apply, startNew, setBearings, flip, labelOf, start, attach, geometry, draw, setOn, toggle, adjust, key, render, unit, bearingText, length };

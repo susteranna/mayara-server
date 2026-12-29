@@ -76,13 +76,13 @@ const all = [];
 let slots = [];
 let panes = [];
 let active = 0;
-// what the plotter itself remembers, for every radar
+// what the plotter itself remembers, for every radar; it starts as a Zeus3 does after Restore defaults (read 2026-12-29)
 const view = {
-  rings: true, markers: true, compass: true, headingLine: true, lookAhead: false, palette: 0, plotter: "Zeus3", zoneTrack: false,
+  rings: true, markers: true, compass: true, headingLine: true, lookAhead: false, palette: 0, plotter: "Zeus3", zoneTrack: true,
   // the Chart page and its radar overlay
   chart: false, overlay: false, transparency: 9, overlayPalette: "Red",
   // 0 heading up, 1 north up, 2 course up
-  orientation: 0, thresholdForAll: true, symbology: true, northIndicator: false, relativeBearings: false,
+  orientation: 0, thresholdForAll: true, symbology: true, northIndicator: true, relativeBearings: false,
   // the AIS layer: symbols and vessel figures; the radar's echoes stay without it
   ais: true,
 };
@@ -91,15 +91,15 @@ const view = {
 const VIEW = "plotter.view";
 try {
   const kept = JSON.parse(localStorage.getItem(VIEW)) || {};
-  // kept by a page from before 2026-12-25: its North indicator was on from the start, where a Zeus3 has it off
-  if (kept.v !== 2) delete kept.northIndicator;
   for (const key of Object.keys(view)) if (typeof kept[key] === typeof view[key]) view[key] = kept[key];
 } catch (error) {
   // nothing kept, or no storage: as from the start
 }
 // the window has no chart for now: a Chart page kept from before opens as the radar
 view.chart = false;
+let forgotten = false; // this page starts again as new: what it has now is not kept
 addEventListener("pagehide", () => {
+  if (forgotten) return;
   try {
     localStorage.setItem(VIEW, JSON.stringify({ ...view, v: 2 }));
   } catch (error) {
@@ -799,7 +799,7 @@ function popup(it) {
 function level(it, id) {
   const control = it.controls[id] || {};
   if (id === "mode") return MODE_SHORT[control.value] ?? "";
-  if (id === "sea" && control.auto && it.type === "4G") return control.autoValue >= 1 ? "Ofsh" : say("Hrbr");
+  if (id === "sea" && control.auto && it.type === "4G") return control.autoValue >= 1 ? "OfSh" : say("Hrbr");
   return control.auto ? (id === "sea" ? "Auto" : "AUTO") : String(Math.round(control.value ?? 0));
 }
 
@@ -1237,7 +1237,7 @@ function drawAis(c, pane, x, y, perMetre) {
   }
   c.restore();
 }
-// whose menus the page shows. A Zeus3 lists VelocityTrack where a Zeus3S or Zeus S has AutoTrack
+// whose menus the page shows
 /* "No plotter" is the radar on its own: no Home with its Settings, and nothing of the plotter layer */
 const NO_PLOTTER = "No plotter";
 const PLOTTERS = [NO_PLOTTER, "Zeus3", "Zeus3S", "Zeus S"];
@@ -1952,7 +1952,8 @@ const PAGES = {
     ];
   },
   more: (it) => [
-    ["Zeus3", NO_PLOTTER].includes(view.plotter) && it.definitions.doppler ? setting(it, "doppler") : null,
+    // a Zeus3 has VelocityTrack on the chart's radar overlay only; the radar on its own has no overlay
+    view.plotter === NO_PLOTTER && it.definitions.doppler ? setting(it, "doppler") : null,
     to("Palette", "palette", PALETTES[view.palette].name),
     it.heading === null ? absent("Orientation", "Heading up", "no heading") : to("Orientation", "orientation", ORIENTATIONS[view.orientation]),
     to("Position", "position", view.lookAhead ? "Look ahead" : "Centre"),
@@ -2364,6 +2365,24 @@ function place() {
 let editor = null;
 function restart() {
   if (!editor) location.reload();
+}
+
+/* The radars were made new, for a new training: this plotter starts as new too, once for each time, without what this browser
+   kept. The language stays, and the hull, which is no setting of a plotter. True when the page has to start again for it */
+const MADE_NEW = "plotter.madeNew";
+function asNew(when) {
+  if (!when || kept(MADE_NEW) === String(when)) return false;
+  try {
+    localStorage.setItem(MADE_NEW, String(when));
+    for (const key of [VIEW, SAVED, LAST_RADAR]) localStorage.removeItem(key);
+    plotterLayer.startNew();
+    sessionStorage.removeItem(PICKED);
+  } catch (error) {
+    // no storage: nothing was kept either
+    return false;
+  }
+  forgotten = true;
+  return true;
 }
 
 /* Small drawings: a page with one or two radars, and the marks and keys beside it */
@@ -2899,6 +2918,7 @@ async function start() {
   fit();
   addEventListener("resize", fit);
   offer = await askOffer();
+  if (asNew(offer?.madeNew)) return location.reload();
   for (const id of await radarsThere()) {
     const capabilities = await api(`/${id}/capabilities`);
     const controls = await api(`/${id}/controls`);
@@ -2944,7 +2964,7 @@ async function start() {
   if (offer) {
     setInterval(async () => {
       const is = await askOffer();
-      if (is && (String(pickedModels(is).sort()) !== String(pickedModels(offer).sort()) || is.resets !== offer.resets)) restart();
+      if (is && (String(pickedModels(is).sort()) !== String(pickedModels(offer).sort()) || is.resets !== offer.resets || is.madeNew !== offer.madeNew)) restart();
     }, 1000);
   }
   for (const it of all) {

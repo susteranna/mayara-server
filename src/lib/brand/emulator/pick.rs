@@ -24,6 +24,8 @@ pub(super) struct Choice {
     /// How often radars were made new, and which the last time
     pub renewals: u32,
     pub renewed: Vec<EmulatedModel>,
+    /// When that was, in milliseconds since 1970; 0 for not since the start
+    pub made_new: u64,
 }
 
 impl Choice {
@@ -66,6 +68,8 @@ impl Choice {
             return false;
         };
         self.renewals += 1;
+        // later than the last one, also within a millisecond or after a clock set back
+        self.made_new = now_ms().max(self.made_new + 1);
         self.renewed = models;
         true
     }
@@ -80,6 +84,12 @@ impl Choice {
         }
         true
     }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as u64)
 }
 
 static CHOICE: OnceLock<watch::Sender<Choice>> = OnceLock::new();
@@ -97,6 +107,7 @@ pub(super) fn start(offered: Vec<EmulatedModel>) -> Option<watch::Receiver<Choic
             reset: None,
             renewals: 0,
             renewed: Vec::new(),
+            made_new: 0,
         })
     });
     Some(sender.subscribe())
@@ -117,6 +128,10 @@ pub struct State {
     pub beside: Option<String>,
     pub held: Option<String>,
     pub resets: u32,
+    /// When the radars were last made new: a page that kept settings from before
+    /// that starts again without them
+    #[serde(rename = "madeNew")]
+    pub made_new: u64,
     pub models: Vec<Offer>,
 }
 
@@ -134,6 +149,7 @@ pub fn state() -> Option<State> {
         beside: choice.beside.map(EmulatedModel::name),
         held: choice.held.map(EmulatedModel::name),
         resets: choice.resets,
+        made_new: choice.made_new,
         models: choice
             .offered
             .iter()
@@ -215,6 +231,7 @@ mod tests {
             reset: None,
             renewals: 0,
             renewed: Vec::new(),
+            made_new: 0,
         }
     }
 
@@ -255,9 +272,15 @@ mod tests {
         let mut c = choice();
         assert!(!c.renew(&["HALO20+", "5G"]), "no such radar");
         assert!(!c.renew(&[]));
-        assert_eq!((c.renewals, c.renewed.len()), (0, 0));
+        assert_eq!((c.renewals, c.renewed.len(), c.made_new), (0, 0, 0));
         assert!(c.renew(&["HALO20+", "4G"]), "4G is not even offered");
         assert_eq!((c.renewals, c.renewed.len()), (1, 2));
+        let first = c.made_new;
+        assert!(first > 0);
+        assert!(
+            c.renew(&["4G"]) && c.made_new > first,
+            "a page sees each one"
+        );
         assert_eq!(names(&c), ["HALO20+"]);
     }
 
