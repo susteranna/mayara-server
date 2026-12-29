@@ -1922,7 +1922,7 @@ const PAGES = {
   seaMode: seaModes,
   sea(it, id, onPicture) {
     // the panel on the picture has no further pages
-    const kind = () => (onPicture ? seaModes(it) : [to(NAMES.sea, "seaMode", seaModeNow(it))]);
+    const kind = () => (onPicture ? seaModes(it) : [to(NAMES.sea, "seaMode", seaModeNow(it) === "Offshore" ? "Offshore|sea" : seaModeNow(it))]);
     return [
       seaSlider(it),
       ...(it.type === "4G" ? kind() : [auto(it, "sea", "Auto sea clutter")]),
@@ -2193,6 +2193,8 @@ function menu() {
   const it = panes[active];
   const [page, id] = (path[path.length - 1] || "main").split(":");
   if (page !== "adjust") it.draft = null;
+  // left with Back: the next time Cancel puts back what is there then
+  for (const pane of panes) if (pane !== it || !["aligning", "sidelobe", "localIr"].includes(page)) pane.before = null;
   if (page !== "markerAdjust") plotterLayer.adjust(-1);
   // with a cursor on the picture a Zeus3 shows the cursor's own menu; the radar's is under More
   const forCursor = !path.length && plotterLayer.layer.on && plotterLayer.layer.cursor;
