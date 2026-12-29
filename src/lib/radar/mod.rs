@@ -1230,6 +1230,12 @@ impl SharedRadars {
         radars.persistent_data.restore_emulated_defaults(key);
     }
 
+    #[cfg(all(feature = "emulator", feature = "navico"))]
+    pub(crate) fn forget_emulated(&self, start: &str) {
+        let mut radars = self.radars.write().unwrap();
+        radars.persistent_data.forget_emulated(start);
+    }
+
     /// Radars this install has seen before, for the discovery page to name
     /// while it waits for them to turn up again.
     pub fn known_radars(&self) -> Vec<KnownRadar> {

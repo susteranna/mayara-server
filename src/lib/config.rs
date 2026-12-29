@@ -487,6 +487,16 @@ impl Persistence {
         }
     }
 
+    /// Nothing is kept of an emulated radar, whose ranges' keys begin with
+    /// `start`: not even how it is mounted
+    #[cfg(all(feature = "emulator", feature = "navico"))]
+    pub(crate) fn forget_emulated(&mut self, start: &str) {
+        self.config.radars.retain(|key, _| !key.starts_with(start));
+        if !self.path.as_os_str().is_empty() {
+            let _ = self.save();
+        }
+    }
+
     /// Whether this run can remember anything at all.
     fn is_storing(&self) -> bool {
         matches!(self.storage(), SettingsStorage::Stored(_))

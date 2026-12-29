@@ -1072,11 +1072,26 @@ async function askScenes(choice) {
     refresh();
   }
   naturalShown = scenes?.natural;
+  pausedByTrainer(Boolean(scenes?.paused));
   programme(scenes?.programme);
   for (const it of panes) {
     it.element.querySelector(".scene").textContent = scenes?.status || "";
     it.element.querySelector(".standby").textContent = message(it);
   }
+}
+
+/* A trainer who wants everybody's attention pauses the radars: nothing on the page takes a tap until they go on */
+function pausedByTrainer(paused) {
+  const there = document.getElementById("paused");
+  if (paused === Boolean(there)) return;
+  for (const part of document.body.children) part.inert = paused;
+  if (!paused) {
+    there.remove();
+    return;
+  }
+  const cover = make("div", "", { id: "paused" });
+  cover.append(make("b", "Paused by your trainer"), make("p", "Your radar goes on as it was when the trainer continues."));
+  document.body.append(cover);
 }
 
 /* A training programme's step in the header: its name, the time left, and a bar that shrinks */

@@ -392,3 +392,8 @@ body.light .nearest i { color: #555; }
 .editor .keys { flex: none; margin: 0; background: #3d4850; padding-left: 40%; }
 .editor .keys button { height: 80px; font-size: 26px; background: none; border-right: 0; border-left: 2px solid #7c878f; }
 .editor .keys button:disabled { color: #8a949b; }
+
+/* The trainer paused this radar: over everything, windows too */
+#paused { position: fixed; left: 0; top: 0; right: 0; bottom: 0; z-index: 20; display: flex; flex-direction: column; justify-content: center; align-items: center; padding: 24px; text-align: center; background: rgba(0, 0, 0, 0.92); color: #fff; }
+#paused b { font-size: 44px; }
+#paused p { margin: 16px 0 0; font-size: 22px; }

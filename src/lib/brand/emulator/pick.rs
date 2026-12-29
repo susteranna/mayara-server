@@ -21,6 +21,9 @@ pub(super) struct Choice {
     /// How often a factory reset was asked, and of which radar the last time
     pub resets: u32,
     pub reset: Option<EmulatedModel>,
+    /// How often radars were made new, and which the last time
+    pub renewals: u32,
+    pub renewed: Vec<EmulatedModel>,
 }
 
 impl Choice {
@@ -55,6 +58,17 @@ impl Choice {
         true
     }
 
+    /// Radars there or not; nothing changes when one of them is not offered
+    fn renew(&mut self, names: &[&str]) -> bool {
+        let models: Option<Vec<_>> = names.iter().map(|name| self.offered(name)).collect();
+        let Some(models) = models.filter(|models| !models.is_empty()) else {
+            return false;
+        };
+        self.renewals += 1;
+        self.renewed = models;
+        true
+    }
+
     fn hold(&mut self, name: Option<&str>) -> bool {
         match name {
             None => self.held = None,
@@ -80,6 +94,8 @@ pub(super) fn start(offered: Vec<EmulatedModel>) -> Option<watch::Receiver<Choic
             held: None,
             resets: 0,
             reset: None,
+            renewals: 0,
+            renewed: Vec::new(),
         })
     });
     Some(sender.subscribe())
@@ -103,6 +119,12 @@ pub struct State {
     pub models: Vec<Offer>,
 }
 
+/// The last figures of a radar's serial number, which its key has too
+pub(super) fn serial_end(model: EmulatedModel) -> &'static str {
+    let serial = model.serial_no();
+    &serial[serial.len() - 4..]
+}
+
 /// None unless the emulator runs one model at a time
 pub fn state() -> Option<State> {
     let choice = CHOICE.get()?.borrow().clone();
@@ -116,7 +138,7 @@ pub fn state() -> Option<State> {
             .iter()
             .map(|m| Offer {
                 model: m.name(),
-                serial: &m.serial_no()[m.serial_no().len() - 4..],
+                serial: serial_end(*m),
                 ranges: m.dual_ranges(),
             })
             .collect(),
@@ -131,11 +153,11 @@ fn change(act: impl FnOnce(&mut Choice) -> bool) -> bool {
     sender.send_if_modified(|choice| {
         let before = choice.active();
         let was = (choice.selected, choice.beside);
-        let resets = choice.resets;
+        let made = (choice.resets, choice.renewals);
         known = act(choice);
         was != (choice.selected, choice.beside)
             || before != choice.active()
-            || resets != choice.resets
+            || made != (choice.resets, choice.renewals)
     });
     known
 }
@@ -155,6 +177,12 @@ pub(super) fn reset(name: &str) {
         }
         None => false,
     });
+}
+
+/// Make radars as new, how they are mounted included, which a factory reset
+/// leaves; false when one is not offered
+pub fn renew(names: &[&str]) -> bool {
+    change(|choice| choice.renew(names))
 }
 
 /// Keep a model there whatever is picked, or with `None` no longer
@@ -184,6 +212,8 @@ mod tests {
             held: None,
             resets: 0,
             reset: None,
+            renewals: 0,
+            renewed: Vec::new(),
         }
     }
 
@@ -217,6 +247,17 @@ mod tests {
         assert_eq!(names(&c), ["3G", "BR24"], "twice the same is one radar");
         assert!(c.pick("BR24", Some("HALO20+")) && c.pick("BR24", None));
         assert_eq!(names(&c), ["3G", "BR24"], "one picked ends the second");
+    }
+
+    #[test]
+    fn radars_are_made_new_together_or_not_at_all() {
+        let mut c = choice();
+        assert!(!c.renew(&["HALO20+", "4G"]), "4G is not offered");
+        assert!(!c.renew(&[]));
+        assert_eq!((c.renewals, c.renewed.len()), (0, 0));
+        assert!(c.renew(&["HALO20+", "3G"]), "3G is not there, but offered");
+        assert_eq!((c.renewals, c.renewed.len()), (1, 2));
+        assert_eq!(names(&c), ["HALO20+"]);
     }
 
     #[test]

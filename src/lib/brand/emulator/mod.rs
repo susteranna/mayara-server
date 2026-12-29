@@ -215,13 +215,19 @@ pub(crate) async fn run_one_model(args: &Cli, radars: &SharedRadars, subsys: &Su
     };
     let own_ship = Arc::new(Mutex::new(None));
     let mut there: Vec<(Model, Vec<String>, Arc<AtomicBool>)> = Vec::new();
-    let mut resets = 0;
+    let (mut resets, mut renewals) = (0, 0);
     loop {
-        let (wanted, reset) = {
+        let (wanted, reset, renewed) = {
             let choice = choice.borrow_and_update();
             let reset = choice.reset.filter(|_| choice.resets != resets);
             resets = choice.resets;
-            (choice.active(), reset)
+            let renewed = if choice.renewals == renewals {
+                Vec::new()
+            } else {
+                choice.renewed.clone()
+            };
+            renewals = choice.renewals;
+            (choice.active(), reset, renewed)
         };
         // back to factory settings: taken away, forgotten, and made anew below
         if let Some(model) = reset
@@ -238,6 +244,24 @@ pub(crate) async fn run_one_model(args: &Cli, radars: &SharedRadars, subsys: &Su
                 radars.restore_emulated_defaults(key);
             }
             log::info!("Emulator: {} reset to factory settings", model.name());
+        }
+        // as new: also what is kept of a radar that is not there now
+        if !renewed.is_empty() {
+            there.retain(|(model, keys, first)| {
+                let stays = !renewed.contains(model);
+                if !stays {
+                    first.store(false, Ordering::Relaxed);
+                    for key in keys {
+                        radars.remove(key);
+                    }
+                }
+                stays
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            for model in &renewed {
+                radars.forget_emulated(&format!("emu{}", pick::serial_end(*model)));
+                log::info!("Emulator: {} made new", model.name());
+            }
         }
         there.retain(|(model, keys, first)| {
             let stays = wanted.contains(model);

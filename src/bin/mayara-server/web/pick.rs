@@ -23,7 +23,9 @@ async fn read() -> Response {
 }
 
 /// `{"model": "BR24"}` picks, with `"beside": "HALO20+"` another radar for a
-/// second picture; `{"hold": "HALO20+"}` keeps one there, `{"hold": null}` lets it go
+/// second picture; `{"hold": "HALO20+"}` keeps one there, `{"hold": null}` lets it go;
+/// `{"asNew": ["HALO20+", "4G"]}` forgets every setting of these radars, how they
+/// are mounted included
 async fn write(headers: HeaderMap, body: Bytes) -> Response {
     if !own_page(&headers) {
         return StatusCode::FORBIDDEN.into_response();
@@ -31,6 +33,16 @@ async fn write(headers: HeaderMap, body: Bytes) -> Response {
     let Ok(asked) = serde_json::from_slice::<serde_json::Value>(&body) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
+    if let Some(renew) = asked.get("asNew") {
+        let names: Option<Vec<_>> = renew
+            .as_array()
+            .and_then(|names| names.iter().map(serde_json::Value::as_str).collect());
+        return if names.is_some_and(|names| pick::renew(&names)) {
+            read().await
+        } else {
+            StatusCode::BAD_REQUEST.into_response()
+        };
+    }
     let done = match (asked.get("model"), asked.get("hold")) {
         (Some(model), None) => {
             let beside = asked.get("beside").filter(|name| !name.is_null());
