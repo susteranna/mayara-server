@@ -67,10 +67,8 @@ pub(super) fn is_kept(id: ControlId) -> bool {
     !NEVER.contains(&id)
 }
 
-/// Add a request to what is kept. `preset` names the controls it overrides, a
-/// HALO mode's, whose earlier requests no longer count.
-pub(crate) fn merge(kept: &mut Vec<ControlValue>, mut asked: ControlValue, preset: &[ControlId]) {
-    kept.retain(|old| !preset.contains(&old.id));
+/// Add a request to what is kept
+pub(crate) fn merge(kept: &mut Vec<ControlValue>, mut asked: ControlValue) {
     if let Some(at) = kept.iter().position(|old| old.id == asked.id) {
         let old = kept.remove(at);
         // a request for auto alone keeps the value set by hand, and the like
@@ -97,39 +95,15 @@ mod tests {
     #[test]
     fn the_last_change_comes_last_and_keeps_what_it_did_not_say() {
         let mut kept = Vec::new();
-        merge(
-            &mut kept,
-            ControlValue::new(ControlId::Gain, 40.into()),
-            &[],
-        );
-        merge(
-            &mut kept,
-            ControlValue::new(ControlId::Range, 926.into()),
-            &[],
-        );
+        merge(&mut kept, ControlValue::new(ControlId::Gain, 40.into()));
+        merge(&mut kept, ControlValue::new(ControlId::Range, 926.into()));
         let mut auto = ControlValue::new(ControlId::Gain, 40.into());
         auto.value = None;
         auto.auto = Some(true);
-        merge(&mut kept, auto, &[]);
+        merge(&mut kept, auto);
         assert_eq!(ids(&kept), [ControlId::Range, ControlId::Gain]);
         assert_eq!(kept[1].value, Some(40.into()));
         assert_eq!(kept[1].auto, Some(true));
-    }
-
-    #[test]
-    fn a_preset_forgets_what_it_overrides() {
-        let mut kept = Vec::new();
-        merge(
-            &mut kept,
-            ControlValue::new(ControlId::NoiseRejection, 2.into()),
-            &[],
-        );
-        merge(
-            &mut kept,
-            ControlValue::new(ControlId::Mode, 1.into()),
-            &[ControlId::NoiseRejection],
-        );
-        assert_eq!(ids(&kept), [ControlId::Mode]);
     }
 
     #[test]
@@ -152,7 +126,7 @@ mod tests {
         let mut by_hand = ControlValue::new(ControlId::Sea, 30.into());
         by_hand.auto = Some(false);
         let mut kept = vec![automatic];
-        merge(&mut kept, by_hand, &[]);
+        merge(&mut kept, by_hand);
         assert_eq!(kept[0].auto_value, None);
         assert_eq!(kept[0].value, Some(30.into()));
     }

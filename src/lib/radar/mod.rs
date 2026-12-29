@@ -1204,18 +1204,13 @@ impl SharedRadars {
     }
 
     #[cfg(all(feature = "emulator", feature = "navico"))]
-    pub(crate) fn remember_setting(
-        &self,
-        key: &str,
-        asked: settings::ControlValue,
-        preset: &[settings::ControlId],
-    ) {
+    pub(crate) fn remember_setting(&self, key: &str, asked: settings::ControlValue) {
         let mut radars = self.radars.write().unwrap();
         // the radar's own entry first, so that one made here lacks nothing
         if let Some(info) = radars.info.get(key).cloned() {
             radars.persistent_data.store(&info);
         }
-        radars.persistent_data.remember_setting(key, asked, preset);
+        radars.persistent_data.remember_setting(key, asked);
     }
 
     #[cfg(all(feature = "emulator", feature = "navico"))]

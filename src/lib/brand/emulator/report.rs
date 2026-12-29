@@ -13,7 +13,7 @@ use super::land::{Coast, LAND_DEPTH};
 use super::marks;
 use super::memory;
 use super::pick;
-use super::processing::{Processing, SIDE_LOBE_BEAMS, expansion_beams, halo_preset};
+use super::processing::{CustomSettings, Processing, SIDE_LOBE_BEAMS, expansion_beams};
 use super::receiver::{PERCENT_TO_WIRE, RangeTable, Receiver};
 use super::scene;
 use super::spin_up::SpinUp;
@@ -45,6 +45,8 @@ const CM_PER_M: f64 = 100.0;
 // Conversion constants
 const DEG_TO_RAD: f64 = PI / 180.0;
 
+/// The mode that leaves every setting to the user
+const HALO_CUSTOM: i32 = 0;
 /// The mode a HALO20+ starts in
 const HALO_HARBOR: i32 = 1;
 
@@ -105,6 +107,7 @@ pub(crate) struct EmulatorReportReceiver {
     processes: bool,
     /// A HALO, with its modes and no-transmit sectors
     halo: bool,
+    custom: CustomSettings,
     last_update: Instant,
     rotation_count: u32,
     /// Timed transmit runs or is paused
@@ -211,6 +214,7 @@ impl EmulatorReportReceiver {
             rain_has_auto,
             processes,
             halo,
+            custom: CustomSettings::default(),
             last_update: Instant::now(),
             rotation_count: 0,
             saving: false,
@@ -458,6 +462,10 @@ impl EmulatorReportReceiver {
             return;
         }
         let kept = self.radars.remembered_settings(&self.common.key);
+        // what a mode decides was asked in Custom, and is given there again
+        if self.halo && kept.iter().any(|cv| cv.id == ControlId::Mode) {
+            self.set_mode(HALO_CUSTOM);
+        }
         // nobody waits for an answer: with the receiver gone at once, a refused
         // setting does not wait for room to say so
         let (reply_tx, _) = tokio::sync::mpsc::channel(1);
@@ -479,21 +487,12 @@ impl EmulatorReportReceiver {
         if !self.remembers
             || !memory::is_kept(asked.id)
             || asked.id.get_destination() != ControlDestination::Command
+            || self.custom.decided_by_mode(asked.id)
         {
             return;
         }
-        let preset: Vec<ControlId> = if self.halo && asked.id == ControlId::Mode {
-            let mode = asked.as_f64().map_or(0, |mode| mode as i32);
-            halo_preset(mode)
-                .into_iter()
-                .flatten()
-                .map(|(id, _)| id)
-                .collect()
-        } else {
-            Vec::new()
-        };
         let key = &self.common.key;
-        self.radars.remember_setting(key, asked.clone(), &preset);
+        self.radars.remember_setting(key, asked.clone());
         // what both ranges share is kept for both, or the other one's older
         // setting would win
         if self.channel.twin.is_some() && shared_by_both(asked.id, &self.common.info.controls) {
@@ -501,7 +500,7 @@ impl EmulatorReportReceiver {
                 Some(antenna) => format!("{antenna}B"),
                 None => format!("{}A", &key[..key.len() - 1]),
             };
-            self.radars.remember_setting(&other, asked.clone(), &preset);
+            self.radars.remember_setting(&other, asked.clone());
         }
     }
 
@@ -1018,11 +1017,18 @@ impl EmulatorReportReceiver {
             .set_value(&ControlId::SeaState, f64::from(state));
     }
 
-    /// Put a HALO in `mode`: what the mode presets is set and locked
+    /// Put a HALO in `mode`: what the mode presets is set and locked, and
+    /// Custom has its own values back
     fn set_mode(&mut self, mode: i32) {
         self.common.set_value(&ControlId::Mode, f64::from(mode));
-        let preset = halo_preset(mode);
-        for (id, value) in preset.into_iter().flatten() {
+        let controls = &self.common.info.controls;
+        let settings = self.custom.enter(mode, |id| {
+            controls
+                .get(&id)
+                .and_then(|control| control.as_f64())
+                .unwrap_or_default() as u8
+        });
+        for (id, value) in settings.into_iter().flatten() {
             self.common.set_value(&id, f64::from(value));
         }
         for id in [
@@ -1031,7 +1037,10 @@ impl EmulatorReportReceiver {
             ControlId::TargetSeparation,
             ControlId::ScanSpeed,
         ] {
-            self.common.info.controls.set_allowed(&id, preset.is_none());
+            self.common
+                .info
+                .controls
+                .set_allowed(&id, !self.custom.decided_by_mode(id));
         }
     }
 

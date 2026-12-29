@@ -442,10 +442,9 @@ impl Persistence {
         &mut self,
         key: &str,
         asked: crate::radar::settings::ControlValue,
-        preset: &[ControlId],
     ) {
         let radar = self.config.radars.entry(key.to_string()).or_default();
-        crate::brand::emulator::merge(&mut radar.emulator_settings, asked, preset);
+        crate::brand::emulator::merge(&mut radar.emulator_settings, asked);
         if !self.path.as_os_str().is_empty() {
             let _ = self.save();
         }

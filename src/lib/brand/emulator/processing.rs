@@ -53,7 +53,7 @@ const NOISE_SEED: u64 = 0xc1a7_0011;
 /// What a HALO's mode sets: noise rejection, target expansion, target
 /// separation and scan speed, as a HALO20+ reports them. Custom (0) sets
 /// nothing. No mode sets or locks interference rejection.
-pub(super) fn halo_preset(mode: i32) -> Option<[(ControlId, u8); 4]> {
+pub(super) fn halo_preset(mode: i32) -> Option<ModeSettings> {
     let [noise, expansion, separation, scan] = match mode {
         1 => [2, 1, 2, 3], // Harbor
         2 => [3, 2, 1, 1], // Offshore
@@ -67,6 +67,38 @@ pub(super) fn halo_preset(mode: i32) -> Option<[(ControlId, u8); 4]> {
         (ControlId::TargetSeparation, separation),
         (ControlId::ScanSpeed, scan),
     ])
+}
+
+/// The settings a HALO's mode decides, each with its value
+pub(super) type ModeSettings = [(ControlId, u8); 4];
+
+/// What Custom had for the settings a mode decides, kept while another mode
+/// is on: a real HALO20+ has its own values back on return to Custom (read
+/// 2026-12-12 and 2026-12-15).
+#[derive(Debug, Default)]
+pub(super) struct CustomSettings(Option<ModeSettings>);
+
+impl CustomSettings {
+    /// Go to `mode`: what its settings become, `None` where they stay.
+    /// `now` reads a setting as it is.
+    pub(super) fn enter(
+        &mut self,
+        mode: i32,
+        now: impl Fn(ControlId) -> u8,
+    ) -> Option<ModeSettings> {
+        let Some(preset) = halo_preset(mode) else {
+            return self.0.take();
+        };
+        self.0
+            .get_or_insert_with(|| preset.map(|(id, _)| (id, now(id))));
+        Some(preset)
+    }
+
+    /// Whether the mode that is on decides this setting
+    pub(super) fn decided_by_mode(&self, id: ControlId) -> bool {
+        self.0
+            .is_some_and(|kept| kept.iter().any(|(k, _)| *k == id))
+    }
 }
 
 /// The settings of one range, in the steps its controls offer
@@ -237,6 +269,27 @@ fn trim(pixels: &mut [u8], reach: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// As read from a HALO20+: Custom has its own values again after any
+    /// mode, also when one mode follows another
+    #[test]
+    fn custom_has_its_own_settings_again_after_a_mode() {
+        let own = halo_preset(1).unwrap().map(|(id, _)| match id {
+            ControlId::ScanSpeed => (id, 3),
+            _ => (id, 1),
+        });
+        let mut custom = CustomSettings::default();
+        let mut now = own;
+        for mode in [1, 2, 4, 5, 0] {
+            let read = now;
+            let of = |id| read.iter().find(|(k, _)| *k == id).unwrap().1;
+            now = custom.enter(mode, of).unwrap();
+            assert_eq!(now, halo_preset(mode).unwrap_or(own), "mode {mode}");
+            assert_eq!(custom.decided_by_mode(ControlId::ScanSpeed), mode != 0);
+        }
+        assert!(!custom.decided_by_mode(ControlId::SeaState));
+        assert_eq!(custom.enter(0, |_| 9), None, "Custom to Custom");
+    }
 
     /// An empty spoke with one echo of strength 8 at pixels 400 to 409
     fn spoke() -> Vec<u8> {
