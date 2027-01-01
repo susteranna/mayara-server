@@ -461,7 +461,10 @@ function scale(pane, width, height, x, y, pixels, range) {
   else drawAis(c, pane, x, y, pixels / range);
   drawSectors(c, pane, x, y, pixels / rangeShare(), "#d485cf");
   // up to 100 m; at longer ranges a Zeus3 leaves her out
-  if (plotterLayer.layer.on && range < NM / 8 - 1) plotterLayer.drawOwnShip(c, x, y, pixels / range, (bow * Math.PI) / 180);
+  if (plotterLayer.layer.on && range < NM / 8 - 1) {
+    const antenna = { forward: value(pane, "antennaForward") ?? 0, starboard: value(pane, "antennaStarboard") ?? 0 };
+    plotterLayer.drawOwnShip(c, x, y, pixels / range, (bow * Math.PI) / 180, antenna);
+  }
   if (!view.headingLine) return;
   c.strokeStyle = ink;
   c.lineWidth = 1;
@@ -1169,7 +1172,7 @@ function scenarioMenu(it) {
   const { own, list } = scenes;
   if (scenes.blocked) {
     // the holder refuses a choice from here; what runs is told by its name
-    const names = list.filter((s) => scenes.on.includes(s.n)).map((s) => s.name);
+    const names = list.filter((s) => scenes.on.includes(s.n)).map((s) => `S${s.n} ${s.name}`);
     return [...layerRows(), aisRow(), absent("Scenario", names.join(", ") || "none"), absent("Chosen by your trainer", "", "")];
   }
   // radar scenarios only: the anchor watch's own are not offered, and are not kept running
@@ -1226,7 +1229,7 @@ function scenarioMenu(it) {
     if (s.n === 1) {
       items.push(aisRow());
     }
-    const [name, why] = s.n === 1 ? ["S1 boats", "a coaster, a yacht and a pilot, with AIS"] : [`S${s.n} ${s.name}`, s.why];
+    const [name, why] = s.n === 1 ? ["S1 boats", "a coaster, a yacht and a pilot, with AIS"] : [`S${s.n} ${s.name}`, (s.step ? `Step ${s.step}. ` : "") + s.why];
     const button = item(name, why + only, toggle, { className: ticked ? "tick on" : "tick" });
     button.disabled = Boolean(only);
     items.push(button);
@@ -1384,12 +1387,57 @@ const swatch = (button, palette) => {
 };
 
 function refresh() {
+  const keep = keepSlider();
   paper();
   pauseWithMenu();
   show();
   panes.forEach(popup);
   if (!$("menu").hidden) menu();
+  keep();
 }
+
+/* ---------- the sliders by keyboard, on a computer ---------- */
+
+const SLIDER_KEYS = { ArrowUp: 1, ArrowRight: 1, "+": 1, "=": 1, ArrowDown: -1, ArrowLeft: -1, "-": -1, _: -1 };
+const NUDGE = 150; // milliseconds: a key that is held down sends the radar no more than this often
+let nudging = 0;
+
+/* Every refresh makes the sliders anew. The one with the keyboard's focus gets it back, with the figure it stood at */
+function keepSlider() {
+  const old = document.activeElement;
+  const place = old?.type === "range" && old.closest("#menu, .quick");
+  if (!place) return () => {};
+  return () => {
+    const label = old.getAttribute("aria-label");
+    const slider = [...place.querySelectorAll("input[type=range]")].find((other) => other.getAttribute("aria-label") === label);
+    if (!slider || slider === old) return;
+    slider.focus({ preventScroll: true });
+    if (!nudging) return;
+    slider.value = old.value;
+    slider.dispatchEvent(new Event("input"));
+  };
+}
+
+/* The arrow keys and + and - work the slider that was touched last, or the only one that is open */
+function nudge(event) {
+  const by = SLIDER_KEYS[event.key];
+  if (!by || event.ctrlKey || event.altKey || event.metaKey || event.target.matches?.("select, input:not([type=range])")) return;
+  const open = [...document.querySelectorAll("#menu:not([hidden]) input[type=range], .quick:not([hidden]) input[type=range], .upright input[type=range]")]
+    .filter((other) => !other.closest(".held"));
+  const slider = open.includes(document.activeElement) ? document.activeElement : open.length === 1 ? open[0] : null;
+  if (!slider) return;
+  event.preventDefault();
+  slider.focus({ preventScroll: true });
+  if (by > 0) slider.stepUp();
+  else slider.stepDown();
+  slider.dispatchEvent(new Event("input"));
+  if (nudging) return;
+  nudging = setTimeout(() => {
+    nudging = 0;
+    document.activeElement?.dispatchEvent(new Event("change"));
+  }, NUDGE);
+}
+addEventListener("keydown", nudge);
 
 function item(text, under, act, properties) {
   const button = make("button", text, { type: "button", ...properties });
@@ -1477,6 +1525,7 @@ function upright(box, act) {
       type: "button",
       className: "nudge",
       onclick: async () => {
+        slider.focus({ preventScroll: true });
         await act(Math.min(Number(slider.max), Math.max(Number(slider.min), Number(slider.value) + by)));
         refresh();
       },
@@ -2008,8 +2057,7 @@ const PAGES = {
   // Settings > Radar > Data bar, as on a Zeus3
   dataBar: () => [
     tick("Show data bar", plotterLayer.layer.dataBar, () => plotterLayer.flip("dataBar")),
-    // always on, and grey: as the Zeus3 shows it
-    item("Show tracked targets first", "", () => {}, { className: "tick on", disabled: true }),
+    tick("Show tracked targets first", plotterLayer.layer.trackedFirst, () => plotterLayer.flip("trackedFirst")),
   ],
   // the two markers: each on or off, and moved by dragging on the picture while Adjust is open
   ebl: () => {
@@ -2082,7 +2130,10 @@ const PAGES = {
   sources,
   // as on a Zeus3: Home, Settings, then the group
   settings: () => [to("System", "systemSettings"), to("Radar", "radarSettings"), to("Vessels", "vesselsSettings")],
-  systemSettings: () => [item("Language", LANGUAGES[language], () => languageDialog())],
+  systemSettings: () => [
+    item("Language", LANGUAGES[language], () => languageDialog()),
+    item("Boat settings...", "", () => boatDialog()),
+  ],
   // as on a Zeus3; what this page does not have is only named
   vesselsSettings: () => [
     item("MMSI...", plotterLayer.layer.mmsi || "none", () => mmsiDialog()),
@@ -2104,8 +2155,8 @@ const PAGES = {
       shows("Compass", "compass"),
       shows("Heading line", "headingLine"),
       absent("Active route"),
-      // °T/°M as a Zeus3 has it (magnetic once the variation is known), or °T, °M or from the bow
-      item("Bearings", BEARING_NAMES[plotterLayer.layer.bearings], () => {
+      // °T/°M (magnetic once the variation is known) or from the bow; without a heading only the last, as on a Zeus3
+      it.heading === null ? absent("Bearings", BEARING_NAMES.R, "no heading") : item("Bearings", BEARING_NAMES[plotterLayer.layer.bearings], () => {
         const modes = plotterLayer.BEARINGS;
         plotterLayer.setBearings(modes[(modes.indexOf(plotterLayer.layer.bearings) + 1) % modes.length]);
         view.relativeBearings = plotterLayer.layer.bearings === "R";
@@ -2121,7 +2172,7 @@ const PAGES = {
     return [
       to("Radar source", "sources", it.name),
       to("Radar status...", "status"),
-      to("Antenna setup...", "antenna"),
+      it.definitions.antennaHeight ? item("Antenna setup...", "", () => antennaDialog(it)) : absent("Antenna setup..."),
       it.definitions.bearingAlignment ? to("Adjust bearing alignment...", "aligning") : null,
       it.definitions.sideLobeSuppression ? to("Sidelobe suppression...", "sidelobe") : null,
       it.halo ? to("Sector blanking...", "sectors") : null,
@@ -2160,10 +2211,6 @@ const PAGES = {
       line("Error codes", "none"),
     ];
   },
-  antenna: (it) => [
-    make("p", "Set radar offset from the boat center. Make sure your Boat Settings are configured first.", { className: "note" }),
-    ...["antennaStarboard", "antennaForward", "antennaHeight"].map((id) => (it.definitions[id] ? slider(it, id) : null)),
-  ],
   aligning: (it) => installationPage(it, "bearingAlignment", [slider(it, "bearingAlignment")]),
   localIr: (it) => installationPage(it, "localInterferenceRejection", options(it, "localInterferenceRejection")),
   sidelobe: (it) => installationPage(it, "sideLobeSuppression", [slider(it, "sideLobeSuppression"), auto(it, "sideLobeSuppression", "Auto sidelobe su...")]),
@@ -2185,7 +2232,6 @@ const MENU_TITLES = {
   advanced: "Advanced",
   doppler: "VelocityTrack",
   dopplerSettings: "VelocityTrack settings",
-  antenna: "Antenna setup",
   gain: "Gain",
   guardZones: "Guard zones",
   installation: "Radar installation",
@@ -2649,7 +2695,7 @@ function showRadar(it, count) {
   showPage();
 }
 
-const BEARING_NAMES = { auto: "°T/°M", T: "°T", M: "°M", R: "°R" };
+const BEARING_NAMES = { auto: "°T/°M", R: "°R" };
 
 /* Settings > Radar > Vessels and Tracked Targets..., a dialog with Save and Cancel as on a Zeus3 */
 function vesselsDialog() {
@@ -2668,12 +2714,6 @@ function vesselsDialog() {
     select.onchange = () => (chosen[name] = Number(select.value));
     body.append(make("label", text), select);
   };
-  const fixed = (text, only) => {
-    const select = make("select", "", { disabled: true });
-    select.append(make("option", only));
-    select.setAttribute("aria-label", say(text));
-    body.append(make("label", text), select);
-  };
   group("Dangerous targets", "Vessels are considered dangerous when their closest point of approach is predicted to be less than the following distance, within the specified time.");
   choose("Time to closest point of approach", "tcpa");
   choose("Closest point of approach", "cpa");
@@ -2681,7 +2721,8 @@ function vesselsDialog() {
   choose("Range of interest", "range");
   group("Filtering", "Define here which AIS targets will be shown. If the amount of AIS targets exceeds the maximum number set, only the most dangerous and interesting targets will be shown.\nFor radars that support ZoneTrack, target filter settings will also apply to ZoneTrack targets.");
   choose("Show", "shown");
-  fixed("Max AutoTrack targets", "All");
+  // only with a radar that has AutoTrack
+  if (panes.some(followsShips)) choose("Max AutoTrack targets", "mostTracked");
   choose("Max AIS targets", "most");
   choose("Hide slower than", "hideSlow");
   choose("Hide lost targets after", "lost");
@@ -2816,6 +2857,163 @@ function askLanguage(name) {
   const box = make("div", "", { className: "box" });
   box.append(titled(title), make("p", text, { style: "white-space: pre-line" }), keys);
   window_.append(box);
+  app.append(window_);
+}
+
+/* A Zeus3's number pad for a figure in metres: a digit writes over the one under the cursor, which passes the point by itself. A figure
+   that can be negative has its sign in front, and the keys - and + */
+function figurePad(title, now, whole, decimals, signed, done) {
+  const window_ = make("div", "", { className: "window" });
+  const written = Math.min(Math.abs(now), 10 ** whole - 10 ** -decimals).toFixed(decimals).padStart(whole + 1 + decimals, "0");
+  const digits = [...((signed ? (now < 0 ? "-" : "+") : "") + written)];
+  const places = [...digits.keys()].filter((i) => /\d/.test(digits[i]));
+  let at = 0;
+  const shown = make("div", "", { className: "entry" });
+  const show = () => {
+    const cursor = places[at];
+    shown.replaceChildren(digits.slice(0, cursor).join(""), make("mark", digits[cursor]), digits.slice(cursor + 1).join(""));
+  };
+  const close = () => {
+    removeEventListener("keydown", typed, true);
+    window_.remove();
+  };
+  const move = (by) => {
+    at = Math.min(Math.max(at + by, 0), places.length - 1);
+    show();
+  };
+  const press = (digit) => {
+    digits[places[at]] = digit;
+    move(1);
+  };
+  const sign = (text) => {
+    if (signed) digits[0] = text;
+    show();
+  };
+  const keep = () => {
+    close();
+    done(Number(digits.join("")));
+  };
+  const typed = (event) => {
+    const acts = { Enter: keep, Escape: close, ArrowLeft: () => move(-1), ArrowRight: () => move(1), "-": () => sign("-"), "+": () => sign("+") };
+    if (/^\d$/.test(event.key)) press(event.key);
+    else if (acts[event.key]) acts[event.key]();
+    else return;
+    event.preventDefault();
+    event.stopPropagation();
+  };
+  const pad = make("div", "", { className: "pad four" });
+  const key = (text, act, label) => pad.append(make("button", text, { type: "button", onclick: act, title: label || text }));
+  const signKey = (text) => pad.append(make("button", text, { type: "button", onclick: () => sign(text === "+" ? "+" : "-"), disabled: !signed }));
+  const digitKeys = (row) => [...row].forEach((digit) => key(digit, () => press(digit)));
+  digitKeys("123");
+  signKey("\u2212");
+  digitKeys("456");
+  signKey("+");
+  digitKeys("789");
+  pad.append(make("span", ""));
+  key("\u25c0", () => move(-1), "Left");
+  digitKeys("0");
+  key("\u25b6", () => move(1), "Right");
+  const head = make("div", "", { className: "head" });
+  head.append(make("h2", title), make("button", "\u00d7", { type: "button", title: "Close", onclick: close }));
+  const keys = make("div", "", { className: "keys" });
+  keys.append(make("button", "OK", { type: "button", onclick: keep }), make("button", "Cancel", { type: "button", onclick: close }));
+  const box = make("div", "", { className: "box" });
+  box.append(head, shown, pad, keys);
+  window_.append(box);
+  show();
+  addEventListener("keydown", typed, true);
+  app.append(window_);
+}
+
+/* Settings > System > Boat settings..., as on a Zeus3: the figures with their zeros in front, Save and Cancel */
+const BOAT_FIGURES = [["Boat length (m)", "length", 3, 1], ["Boat draught (m)", "draught", 2, 2], ["Boat width (m)", "width", 3, 1], ["Boat height (m)", "height", 2, 1]];
+
+function boatDialog() {
+  const window_ = make("div", "", { className: "window" });
+  const close = () => window_.remove();
+  const boat = { ...plotterLayer.layer.boat };
+  const rows = make("div", "", { className: "figures" });
+  for (const [label, name, whole, decimals] of BOAT_FIGURES) {
+    const text = () => boat[name].toFixed(decimals).padStart(whole + 1 + decimals, "0");
+    const figure = make("button", text(), { type: "button" });
+    figure.setAttribute("aria-label", say(label));
+    figure.onclick = () => figurePad(label, boat[name], whole, decimals, false, (v) => {
+      boat[name] = v;
+      figure.textContent = text();
+    });
+    rows.append(make("span", label), figure);
+  }
+  const head = make("div", "", { className: "head" });
+  head.append(make("h2", "Boat settings"), make("button", "\u00d7", { type: "button", title: "Close", onclick: close }));
+  const keys = make("div", "", { className: "keys" });
+  keys.append(
+    // her size as it is typed takes the place of one from the page's address
+    make("button", "Save", { type: "button", onclick: () => (plotterLayer.apply({ boat, hull: null }), close(), refresh()) }),
+    make("button", "Cancel", { type: "button", onclick: close }),
+  );
+  const box = make("div", "", { className: "box" });
+  box.append(head, rows, keys);
+  window_.append(box);
+  app.append(window_);
+}
+
+/* Settings > Radar > Installation > Antenna setup..., as on a Zeus3: the boat from above with her bow to the right, the radar a dot on her */
+const ANTENNA_FIGURES = [["X-axis", "antennaStarboard", 2, true], ["Y-axis", "antennaForward", 2, true], ["Height", "antennaHeight", 2, false]];
+// the simulated radar and a real one tell both offsets in one message: the second is sent once the first is told back
+const OFFSET_PAUSE = 1500;
+
+function antennaDialog(it) {
+  const window_ = make("div", "", { className: "window" });
+  const close = () => window_.remove();
+  const at = Object.fromEntries(ANTENNA_FIGURES.map(([, id]) => [id, value(it, id) ?? 0]));
+  const plan = make("div", "", { className: "plan" });
+  const draw = () => {
+    const { length, width } = plotterLayer.layer.boat;
+    // she fills the drawing's length whatever her size
+    const m = 300 / Math.max(length, 0.1);
+    const half = Math.min((width / 2) * m, 45);
+    const within = (v, most) => Math.min(Math.max(v, -most), most);
+    const [x, y] = [220 + within(at.antennaForward * m, 200), 60 + within(at.antennaStarboard * m, 52)];
+    plan.innerHTML =
+      '<svg viewBox="0 0 440 120"><rect width="440" height="120" fill="#5a5a5a"/>' +
+      `<path d="M70 ${60 - half * 0.75}Q72 ${60 - half} 95 ${60 - half}H330Q355 ${60 - half} 370 60Q355 ${60 + half} 330 ${60 + half}H95Q72 ${60 + half} 70 ${60 + half * 0.75}Z" fill="#000"/>` +
+      '<path d="M50 60H390M220 6V114M56 56L50 60L56 64M384 56L390 60L384 64M216 12L220 6L224 12M216 108L220 114L224 108" fill="none" stroke="#999"/>' +
+      '<g fill="#000" font-size="12"><text x="48" y="80">-Y</text><text x="378" y="80">+Y</text><text x="230" y="14">-X</text><text x="230" y="116">+X</text></g>' +
+      `<circle cx="${x}" cy="${y}" r="5" fill="#fff"/></svg>`;
+  };
+  const rows = make("div", "", { className: "list" });
+  for (const [label, id, whole, signed] of ANTENNA_FIGURES) {
+    const under = make("small", "");
+    const row = make("button", label, { type: "button" });
+    const show = () => (under.textContent = `${at[id].toFixed(2)} m`);
+    row.append(under);
+    row.onclick = () => figurePad(`${say(label)} (m)`, at[id], whole, 2, signed, (v) => {
+      at[id] = v;
+      show();
+      draw();
+    });
+    show();
+    rows.append(row);
+  }
+  const save = async () => {
+    close();
+    const changed = ANTENNA_FIGURES.map(([, id]) => id).filter((id) => Math.abs(at[id] - (value(it, id) ?? 0)) > 0.004);
+    if (changed.length) plotterLayer.apply({ hull: null });
+    for (const [i, id] of changed.entries()) {
+      if (i) await new Promise((wait) => setTimeout(wait, OFFSET_PAUSE));
+      await set(it, id, { value: at[id] });
+    }
+    refresh();
+  };
+  const head = make("div", "", { className: "head" });
+  head.append(make("h2", "Antenna setup"), make("button", "\u00d7", { type: "button", title: "Close", onclick: close }));
+  const keys = make("div", "", { className: "keys" });
+  keys.append(make("button", "Save", { type: "button", onclick: save }), make("button", "Cancel", { type: "button", onclick: close }));
+  const box = make("div", "", { className: "box" });
+  box.append(head, plan, make("p", "Set radar offset from the boat center. Make sure your Boat Settings are configured first."), rows, keys);
+  window_.append(box);
+  draw();
   app.append(window_);
 }
 
@@ -3080,6 +3278,8 @@ async function start() {
   if (asked.get("dialog") === "extension") extensionDialog();
   if (asked.get("dialog") === "language") languageDialog();
   if (asked.get("dialog") === "mmsi") mmsiDialog();
+  if (asked.get("dialog") === "boat") boatDialog();
+  if (asked.get("dialog") === "antenna") antennaDialog(panes[active]);
   if (asked.get("dialog") === "powerSave") powerSaveSettings(panes[active]);
   // ?editor=1 opens the page editor on a new page, ?editor=0 on the first; ?edit=1 with ?menu=home the column with its marks
   if (asked.has("editor")) editPage(Number(asked.get("editor")));

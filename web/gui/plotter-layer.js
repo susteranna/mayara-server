@@ -28,13 +28,14 @@ const SHOWN_STEPS = [0, 1, 2];
 const MOST_STEPS = [0, 5, 10, 20, 30];
 // distances under this are shown in metres, above it in nautical miles
 const SHORT = NM / 10;
-const BEARINGS = ["auto", "T", "M", "R"];
+const BEARINGS = ["auto", "R"];
 // Settings > Vessels > Extension lines > Length, the choices of a Zeus3: a distance, or the way made in a time
 const LENGTHS = ["1 nm", "10 nm", "100 nm", "1 min", "2 min", "10 min", "30 min", "60 min", "120 min", "Infinite"];
 const EXTENSION_TICKS = ["ownCog", "ownHeading", "otherCog"];
 // Settings > Vessels > History length, as on a Zeus3: the way a vessel has come, in seconds back
 const HISTORY = { off: 0, "30 secs": 30, "1 min": 60, "3 min": 180, "6 min": 360, "15 min": 900, "30 min": 1800 };
 const HIDE_STEPS = [0, 1, 2, 5, 10, 15, 20, 25];
+const FACTORY_BOAT = { length: 7.5, draught: 1, width: 2.5, height: 2.5 };
 const MARKER_COLOURS = ["#1bc4c4", "#3a6fe0"];
 // where a marker starts when it is first put on: the ring at this share of the range, so that it is in view, and EBL in degrees magnetic
 const MARKER_START = [{ share: 0.6, bearing: 99 }, { share: 0.4, bearing: 57 }];
@@ -61,10 +62,13 @@ const layer = {
   lost: LOST_STEPS[0],
   shown: 0,
   most: 0,
+  mostTracked: 0,
   // the radar data window (a Zeus3 calls it "Show data bar") and the safe ring, a disc of the CPA limit while transmitting
   dataBar: true,
+  // tracked targets above the AIS vessels in the boxes
+  trackedFirst: false,
   safeRing: false,
-  // how bearings are shown: "auto" (°T/°M: magnetic when the variation is known), "T", "M" or "R" (from the bow)
+  // how bearings are shown: "auto" (°T/°M: magnetic when the variation is known) or "R" (from the bow)
   bearings: "auto",
   // the extension lines, off with these lengths on a Zeus3 after Restore defaults
   ownCog: false,
@@ -83,7 +87,9 @@ const layer = {
   adjusting: -1,
   // own ship to scale, drawn on the shortest ranges, metres: her length and beam, and the radar's place behind the bow and to
   // starboard of her middle. The page's address gives those of the real boat: ?hull=length,beam,fromBow,starboard
-  hull: { length: 12, beam: 4, fromBow: 4, starboard: 0 },
+  hull: null,
+  // Settings > System > Boat settings, in metres: these are a Zeus3's from the factory
+  boat: { ...FACTORY_BOAT },
   // where the cursor is, from own ship: metres and true bearing; and the vessel it is on
   cursor: null,
   selected: null,
@@ -113,10 +119,10 @@ function load() {
     if (!(saved.v >= 3)) delete saved.tcpa;
     if (typeof saved.on === "boolean") layer.on = saved.on;
     if (HIDE_STEPS.includes(saved.hideSlow)) layer.hideSlow = saved.hideSlow;
-    for (const [name, steps] of [["cpa", CPA_STEPS], ["tcpa", TCPA_STEPS], ["range", RANGE_STEPS], ["lost", LOST_STEPS], ["shown", SHOWN_STEPS], ["most", MOST_STEPS]]) {
+    for (const [name, steps] of [["cpa", CPA_STEPS], ["tcpa", TCPA_STEPS], ["range", RANGE_STEPS], ["lost", LOST_STEPS], ["shown", SHOWN_STEPS], ["most", MOST_STEPS], ["mostTracked", MOST_STEPS]]) {
       if (steps.includes(saved[name])) layer[name] = saved[name];
     }
-    for (const name of ["dataBar", "safeRing"]) if (typeof saved[name] === "boolean") layer[name] = saved[name];
+    for (const name of ["dataBar", "trackedFirst", "safeRing"]) if (typeof saved[name] === "boolean") layer[name] = saved[name];
     if (BEARINGS.includes(saved.bearings)) layer.bearings = saved.bearings;
     for (const name of EXTENSION_TICKS) if (typeof saved[name] === "boolean") layer[name] = saved[name];
     for (const name of ["ownLength", "otherLength"]) if (LENGTHS.includes(saved[name])) layer[name] = saved[name];
@@ -124,30 +130,33 @@ function load() {
     if (/^\d{9}$/.test(saved.mmsi)) layer.mmsi = saved.mmsi;
     if (["Absolute", "Relative"].includes(saved.motion)) layer.motion = saved.motion;
     if (["COG", "Heading"].includes(saved.orientation)) layer.orientation = saved.orientation;
-    for (const name of Object.keys(layer.hull)) if (Number.isFinite(saved.hull?.[name])) layer.hull[name] = saved.hull[name];
+    // before 2026-12-30 a hull that was made up here was kept
+    if (saved.v >= 4 && saved.hull) layer.hull = saved.hull;
+    for (const name of Object.keys(FACTORY_BOAT)) if (saved.boat?.[name] >= 0) layer.boat[name] = saved.boat[name];
   } catch (error) {
     // not remembered: the layer starts on, as a new plotter
   }
   const given = (new URLSearchParams(location.search).get("hull") || "").split(",").map(Number);
   if (given.length === 4 && given.every(Number.isFinite) && given[0] > 0 && given[1] > 0) {
-    [layer.hull.length, layer.hull.beam, layer.hull.fromBow, layer.hull.starboard] = given;
+    const [length, beam, fromBow, starboard] = given;
+    layer.hull = { length, beam, fromBow, starboard };
     save();
   }
 }
 
 function save() {
   try {
-    const { on, hideSlow, cpa, tcpa, range, lost, shown, most, dataBar, safeRing, bearings, ownCog, ownHeading, ownLength, otherCog, otherLength, history, mmsi, motion, orientation, hull } = layer;
-    const kept = { v: 3, on, hideSlow, cpa, tcpa, range, lost, shown, most, dataBar, safeRing, bearings, ownCog, ownHeading, ownLength, otherCog, otherLength, history, mmsi, motion, orientation, hull };
+    const { on, hideSlow, cpa, tcpa, range, lost, shown, most, mostTracked, dataBar, trackedFirst, safeRing, bearings, ownCog, ownHeading, ownLength, otherCog, otherLength, history, mmsi, motion, orientation, hull, boat } = layer;
+    const kept = { v: 4, on, hideSlow, cpa, tcpa, range, lost, shown, most, mostTracked, dataBar, trackedFirst, safeRing, bearings, ownCog, ownHeading, ownLength, otherCog, otherLength, history, mmsi, motion, orientation, hull, boat };
     localStorage.setItem(STORE, JSON.stringify(kept));
   } catch (error) {
     // storage may be absent or refuse
   }
 }
 
-/* As a new plotter at the next start; the hull stays, it is no setting of a plotter */
+/* As a new plotter at the next start, the size of the boat too */
 function startNew() {
-  localStorage.setItem(STORE, JSON.stringify({ v: 3, hull: layer.hull }));
+  localStorage.setItem(STORE, JSON.stringify({ v: 4 }));
 }
 
 /* ---------- own ship and the vessels, from the Signal K stream ---------- */
@@ -326,10 +335,9 @@ function variation() {
   return own.heading !== null && own.magnetic !== null ? own.heading - own.magnetic : null;
 }
 
-/* The reference bearings are shown against: true, magnetic (when the variation is known) or from the bow */
+/* The reference bearings are shown against: magnetic, or true while the variation is not known; or from the bow */
 function reference() {
   if (layer.bearings === "R" && own.heading !== null) return "R";
-  if (layer.bearings === "T") return "T";
   return variation() === null ? "T" : "M";
 }
 
@@ -431,12 +439,14 @@ function listed(onPicture) {
   const order = (a, b) => Number(b.danger) - Number(a.danger) || a.range - b.range;
   out.sort(order);
   const most = layer.most ? out.slice(0, layer.most) : out;
+  const tracked = [];
   for (const target of targets()) {
     if (onPicture && layer.hideSlow && target.boat.sog < limit && !target.danger) continue;
     if (layer.shown === 1 && !target.danger) continue;
-    if (!layer.range || target.range <= layer.range) most.push(target);
+    if (!layer.range || target.range <= layer.range) tracked.push(target);
   }
-  return most.sort(order);
+  tracked.sort(order);
+  return [...most, ...(layer.mostTracked ? tracked.slice(0, layer.mostTracked) : tracked)].sort(order);
 }
 
 /* The number of the target that is an AIS vessel's echo, by her id; those targets have no circle of their own */
@@ -505,10 +515,17 @@ function hull(c, px, py, nose, length, width) {
   c.closePath();
 }
 
+/* Her size from Boat settings and the radar's place on her from Antenna setup, which counts from her middle; or what the page's
+   address gave */
+function hullOf({ forward, starboard }) {
+  const { length, width } = layer.boat;
+  return layer.hull ?? { length, beam: width, fromBow: length / 2 - forward, starboard };
+}
+
 /* Own ship to scale round the radar, as a Zeus3 shows her on the shortest ranges; the disc over the blind middle is in the radar's
    own picture */
-export function drawOwnShip(c, x, y, perMetre, bow) {
-  const { length, beam, fromBow, starboard } = layer.hull;
+export function drawOwnShip(c, x, y, perMetre, bow, antenna) {
+  const { length, beam, fromBow, starboard } = hullOf(antenna);
   c.save();
   const [sin, cos] = [Math.sin(bow) * perMetre, Math.cos(bow) * perMetre];
   const at = (ahead, side) => [x + ahead * sin + (side - starboard) * cos, y - ahead * cos + (side - starboard) * sin];
@@ -835,7 +852,9 @@ function emptyBox() {
 }
 
 function vesselBoxes() {
-  const boxes = listed().slice(0, BOXES).map(vesselBox);
+  const all = listed();
+  if (layer.trackedFirst) all.sort((a, b) => Number(Boolean(b.boat.target)) - Number(Boolean(a.boat.target)));
+  const boxes = all.slice(0, BOXES).map(vesselBox);
   while (boxes.length < BOXES) boxes.push(emptyBox());
   return `<div class="vessels">${boxes.join("")}</div>`;
 }
@@ -1250,7 +1269,7 @@ const flip = (name) => {
   render(true);
 };
 
-const STEPS = { cpa: CPA_STEPS, tcpa: TCPA_STEPS, range: RANGE_STEPS, lost: LOST_STEPS, hideSlow: HIDE_STEPS, shown: SHOWN_STEPS, most: MOST_STEPS };
+const STEPS = { cpa: CPA_STEPS, tcpa: TCPA_STEPS, range: RANGE_STEPS, lost: LOST_STEPS, hideSlow: HIDE_STEPS, shown: SHOWN_STEPS, most: MOST_STEPS, mostTracked: MOST_STEPS };
 
 /* A choice in words, as the Zeus3's dialog words it */
 const labelOf = {
@@ -1261,6 +1280,7 @@ const labelOf = {
   hideSlow: (v) => (v ? `${v} kn` : "Off|slower"),
   shown: (v) => ["All targets", "Dangerous targets", "No targets"][v],
   most: (v) => (v ? String(v) : "All"),
+  mostTracked: (v) => (v ? String(v) : "All"),
 };
 
 /* Several settings at once, from the dialog's Save */

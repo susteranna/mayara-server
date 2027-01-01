@@ -171,6 +171,14 @@ header.alarm { background: #6a2e00; }
 .window .entry mark { background: #fff; color: #000; }
 .window .pad { display: grid; grid-template-columns: repeat(3, 1fr); gap: 2px; padding: 0 16px; }
 .window .pad button { height: 56px; font-size: 24px; }
+/* a window over another dims it, as on a Zeus3 */
+.window ~ .window { background: rgba(0, 0, 0, 0.7); }
+.window .pad.four { grid-template-columns: repeat(4, 1fr); }
+.window .pad button:disabled { opacity: 0.4; }
+.window .figures { display: grid; grid-template-columns: auto 1fr; gap: 6px 12px; align-items: center; padding: 12px 16px 0; }
+.window .figures button { height: 48px; text-align: right; padding: 0 12px; background: #000; border: 1px solid #666; }
+.window .plan svg { display: block; width: 100%; }
+.window .list small { display: block; font-size: 15px; color: #bbb; }
 .window .list button { display: block; width: 100%; min-height: 56px; padding: 0 16px; text-align: left; background: none; }
 .window .list button.chosen { background: #8ab000; color: #000; font-weight: 700; }
 .window .keys { display: flex; margin-top: 16px; }

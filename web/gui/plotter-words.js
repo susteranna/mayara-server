@@ -174,6 +174,7 @@ WORDS.nl = {
   "Radar installation": "Radar installatie",
   "Radar source": "Radar bron",
   "Antenna setup": "Antenne setup",
+  "Boat settings": "Boot instellingen",
   "Adjust bearing alignment": "Peilings-uitlijning afstellen",
   "Sidelobe suppression": "Zijlob onderdrukking",
   "Sidelobe suppres...": "Zijlob onderdruk...",
