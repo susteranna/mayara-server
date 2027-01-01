@@ -3154,10 +3154,10 @@ function facts(it) {
   // which values open their list: on a Halo only Custom mode leaves the last three free, as on a Zeus3 in Harbour mode
   const free = !it.halo || value(it, "mode") === 0;
   const opens = (id) => Boolean(it.definitions[id]) && it.controls[id]?.allowed !== false;
-  // without a radar a Zeus3 knows no model: all off, no fourth value, and guard zones
+  // without a radar a Zeus3 knows no model: all off, no fourth value, and guard zones; the threshold is its own and stays
   if (gone(it)) {
     const off = say("Off|zone");
-    return { open: {}, ir: off, th: "0%", trail: "", te: off, fourth: ["", "", ""], zoneName: say("GUARD ZONE"), zones: ZONES.map(() => "") };
+    return { open: {}, ir: off, th: `${threshold(it)}%`, trail: "", te: off, fourth: ["", "", ""], zoneName: say("GUARD ZONE"), zones: ZONES.map(() => "") };
   }
   return {
     open: {

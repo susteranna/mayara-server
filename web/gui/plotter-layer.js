@@ -342,6 +342,8 @@ function reference() {
 }
 
 const unit = () => `°${reference()}`;
+// without a heading a Zeus3 writes R behind the bearing of a vessel in its boxes, the figure unchanged
+const bearingUnit = () => (context.compass() ? unit() : "°R");
 /* A GPS fix: something of the GPS not older than ten seconds. A position that does not change is not sent again, the speed is */
 export const gpsFix = () => own.lat !== null && Date.now() - own.fixAt < 10000;
 // under the water line or under the sounder, whichever the boat has; gone when it is no longer sent, as on a Zeus3
@@ -838,7 +840,7 @@ const pair = (label, text, unitName = "") =>
 /* A place for a vessel that is not there: the names and units only, as on a Zeus3 */
 function emptyBox() {
   const cells = [pair("SOG", "", "kn"), pair("COG", "", unit()), pair("CPA", "", "NM"), pair("TCPA", "")];
-  cells.push(pair("RNG", "", "NM"), pair("BRG", "", unit()));
+  cells.push(pair("RNG", "", "NM"), pair("BRG", "", bearingUnit()));
   return `<div class="ais empty"><h4>&nbsp;</h4><div class="grid">${cells.join("")}</div></div>`;
 }
 
@@ -865,7 +867,7 @@ function vesselBox({ boat, range, bearing, cpa, tcpa, danger, past }) {
     `${pair("CPA", cpaFigure, cpaUnit)}` +
     `${pair("TCPA", past ? say("PAST") : tcpa === null ? none : clock(tcpa))}` +
     `${pair("RNG", rangeFigure, rangeUnit)}` +
-    `${pair("BRG", bearingText(bearing), ownRelative)}` +
+    `${pair("BRG", bearingText(bearing), bearingUnit())}` +
     `</div></div>`
   );
 }
@@ -886,7 +888,7 @@ function nearestHtml() {
     row("CPA", far(cpa)) +
     row("TCPA", [past ? say("PAST") : tcpa === null ? "-" : clock(tcpa), ""]) +
     row("RNG", far(range)) +
-    row("BRG", [bearingText(bearing), unit()])
+    row("BRG", [bearingText(bearing), bearingUnit()])
   );
 }
 
