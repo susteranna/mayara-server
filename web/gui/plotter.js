@@ -178,13 +178,31 @@ uniform vec2 boat;          // pixels from the bottom left
 uniform float reach;        // pixels to the last sample of a spoke
 uniform float turned;       // how far the picture is turned clockwise, in turns
 uniform float cut;          // strengths up to this are not shown (the plotter's threshold)
+uniform float trails;       // from this value on it is the trail of an echo, the newest first
+const float SAMPLES = ${SAMPLES}.0, SPOKES = ${SPOKES}.0;
+const int MOST = 12;        // samples looked at along and across, at most: enough from 27 pixels off the boat on
 void main() {
   vec2 d = gl_FragCoord.xy - boat;
   float r = length(d) / reach;
   if (r >= 1.0) discard;
   float turn = fract(atan(d.x, d.y) / 6.28318530718 - turned);
-  float strength = texture2D(picture, vec2(r, turn)).r * 255.0;
-  if (strength < cut + 0.5) discard;
+  // all samples that fall on this pixel, not one of them, as a Zeus3: a small echo is never lost between two pixels. The strongest counts;
+  // without an echo the newest trail
+  vec2 along = vec2(SAMPLES / reach, min(SPOKES / (6.28318530718 * max(length(d), 1.0)), float(MOST)));
+  vec2 steps = max(ceil(along), 1.0);
+  float echo = 0.0, trail = 255.0;
+  for (int i = 0; i < MOST; i++) {
+    if (float(i) >= steps.y) break;
+    for (int k = 0; k < MOST; k++) {
+      if (float(k) >= steps.x) break;
+      vec2 off = (vec2(float(k), float(i)) + 0.5) / steps - 0.5;
+      float one = texture2D(picture, vec2(r + off.x * along.x / SAMPLES, fract(turn + off.y * along.y / SPOKES))).r * 255.0;
+      if (one > trails - 0.5) trail = min(trail, one);
+      else echo = max(echo, one);
+    }
+  }
+  float strength = echo < cut + 0.5 ? trail : echo;
+  if (strength > 254.0) discard;
   gl_FragColor = texture2D(colours, vec2((strength + 0.5) / 64.0, 0.5));
 }`;
 
@@ -266,6 +284,7 @@ function renderer(canvas) {
   const reach = gl.getUniformLocation(program, "reach");
   const turned = gl.getUniformLocation(program, "turned");
   const cut = gl.getUniformLocation(program, "cut");
+  const trailsFrom = gl.getUniformLocation(program, "trails");
   gl.activeTexture(gl.TEXTURE0);
   return {
     paint(colours, from = trails, legend = marks) {
@@ -292,6 +311,7 @@ function renderer(canvas) {
       gl.uniform1f(reach, pixels);
       gl.uniform1f(turned, turns);
       gl.uniform1f(cut, weakest);
+      gl.uniform1f(trailsFrom, trails);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
     },
   };
@@ -3134,6 +3154,11 @@ function facts(it) {
   // which values open their list: on a Halo only Custom mode leaves the last three free, as on a Zeus3 in Harbour mode
   const free = !it.halo || value(it, "mode") === 0;
   const opens = (id) => Boolean(it.definitions[id]) && it.controls[id]?.allowed !== false;
+  // without a radar a Zeus3 knows no model: all off, no fourth value, and guard zones
+  if (gone(it)) {
+    const off = say("Off|zone");
+    return { open: {}, ir: off, th: "0%", trail: "", te: off, fourth: ["", "", ""], zoneName: say("GUARD ZONE"), zones: ZONES.map(() => "") };
+  }
   return {
     open: {
       interferenceRejection: opens("interferenceRejection"),
@@ -3155,6 +3180,7 @@ function facts(it) {
 
 async function start() {
   plotterLayer.start({
+    compass: () => !scenes?.noHeading,
     window: $("layer-window"),
     bar: $("layer-bar"),
     pane: () => panes[active],

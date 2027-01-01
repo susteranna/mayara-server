@@ -913,7 +913,7 @@ function barHtml() {
   const angle = (trueAngle) => String(Math.round(wrap360(trueAngle - (magnetic ? variation() : 0))) % 360).padStart(3, "0");
   const course = (label, trueAngle) => block(label, magnetic ? "°M" : "°T", trueAngle === null ? none : angle(trueAngle));
   const speed = (label, metresPerSecond) => block(label, "kn", metresPerSecond === null ? none : (metresPerSecond / KNOT).toFixed(1));
-  const heading = own.heading === null && own.magnetic !== null ? block("HDG", "°M", String(Math.round(wrap360(own.magnetic)) % 360).padStart(3, "0")) : course("HDG", own.heading);
+  const heading = !context.compass() ? block("HDG", "°M", none) : own.heading === null && own.magnetic !== null ? block("HDG", "°M", String(Math.round(wrap360(own.magnetic)) % 360).padStart(3, "0")) : course("HDG", own.heading);
   const wind = fresh(own.windAt);
   return (
     heading +
@@ -922,7 +922,7 @@ function barHtml() {
     speed("SOG", gpsFix() ? own.sog : null) +
     block(say("DEPTH"), "m", depth() ?? none) +
     speed("TWS", wind ? own.windSpeed : null) +
-    course("TWD", wind ? own.windFrom : null)
+    course("TWD", wind && context.compass() ? own.windFrom : null)
   );
 }
 
