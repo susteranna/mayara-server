@@ -11,7 +11,8 @@
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::net::UdpSocket;
@@ -19,8 +20,8 @@ use tokio_graceful_shutdown::{
     NestedSubsystem, SubsystemBuilder, SubsystemFinishedFuture, SubsystemHandle,
 };
 
-use crate::radar::settings::ControlValue;
-use crate::radar::{RadarError, RadarInfo, SharedRadars};
+use crate::radar::settings::{ControlId, ControlValue, SharedControls};
+use crate::radar::{Power, RadarError, RadarInfo, SharedRadars};
 use crate::{Brand, network};
 
 #[cfg(feature = "furuno")]
@@ -58,7 +59,67 @@ impl EmulateBrand {
             Self::Furuno => Brand::Furuno,
         }
     }
+
+    /// Whether the radar posed as has two ranges, so that both ranges of a
+    /// dual range radar are shown and count as one radar.
+    pub(crate) fn shows_both_ranges(self) -> bool {
+        matches!(self, Self::Furuno | Self::Garmin | Self::Navico)
+    }
 }
+
+/// What a radar with `key` is chosen by and what `named` asks for.
+///
+/// Where both ranges of a dual range radar are shown, they are one choice:
+/// the antenna, which is `key` without what tells the two ranges apart.
+/// Naming either range, or the antenna, asks for it.
+fn choice_keys<'a>(
+    both_ranges: bool,
+    key: &'a str,
+    antenna: &'a str,
+    named: Option<&'a str>,
+) -> (&'a str, Option<&'a str>) {
+    if !both_ranges || key == antenna {
+        return (key, named);
+    }
+    let named = named.map(|named| {
+        let names_a_range = named
+            .strip_prefix(antenna)
+            .is_some_and(|range| DUAL_RANGES.contains(&range));
+        if names_a_range { antenna } else { named }
+    });
+    (antenna, named)
+}
+
+/// What to do with a range of the radar to show.
+#[derive(Debug, PartialEq)]
+enum Step {
+    /// Start the emulation with it.
+    Launch,
+    /// Hand it to the emulation that runs.
+    Join,
+    /// Keep it until the emulation runs.
+    Wait,
+}
+
+/// What to do with a range that is `second_range` of its radar or not, as
+/// the radar is `chosen_now` or was chosen before, while its emulation is
+/// `running` or not and its `other_waits` or not.
+///
+/// The emulation is always started with the first range, so a brand's
+/// emulation can count on having that one: the second range waits for it
+/// when it is found first.
+fn step(second_range: bool, chosen_now: bool, running: bool, other_waits: bool) -> Step {
+    match (chosen_now, running) {
+        (true, _) if second_range => Step::Wait,
+        (true, _) => Step::Launch,
+        (false, true) => Step::Join,
+        (false, false) if !second_range && other_waits => Step::Launch,
+        (false, false) => Step::Wait,
+    }
+}
+
+/// What the two ranges of a dual range radar end their key with.
+const DUAL_RANGES: [&str; 2] = ["A", "B"];
 
 /// How long after its last packet a plotter still counts as listening.
 /// Plotters ask or announce something every few seconds; this spans several
@@ -96,6 +157,108 @@ impl PlotterWatch {
 /// reports. Long enough for a radar to act on the command and report back,
 /// short enough that a command the radar ignored does not stick.
 const RANGE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How often the first range is looked at while it is on its way to
+/// transmit or standby, and for how long.
+const FIRST_RANGE_POLL: Duration = Duration::from_millis(500);
+const FIRST_RANGE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a radar gets to take its second range to standby with its first.
+const SECOND_RANGE_FOLLOWS: Duration = Duration::from_secs(2);
+/// How long the ranges are watched once the first is seen to transmit. A
+/// standby just before may still have to show in what the radar reports.
+const TRANSMIT_SETTLES: Duration = Duration::from_secs(5);
+
+/// Has the second range of a radar follow its first into transmit or
+/// standby, after the first was asked to go there.
+///
+/// Radars differ. One ignores a transmit for its second range while it is
+/// still starting up for the first, so the second is asked once the first
+/// transmits. On one the first range takes the second to standby with it,
+/// and a standby of the second alone switches the first back on; on another
+/// each range has its own. So the second is stood down only if it is found
+/// still transmitting a moment after the first stopped.
+///
+/// Following takes a while, and the plotter may ask for the opposite
+/// meanwhile. Only the latest request is followed: the radar may not have
+/// reported yet that it acted on it, so its state alone does not tell.
+#[derive(Default)]
+pub(crate) struct SecondRangeFollows {
+    /// Counts the requests, so one that was overtaken knows.
+    latest: Arc<AtomicU64>,
+    /// Whether the latest request was to transmit.
+    to_transmit: AtomicBool,
+}
+
+impl SecondRangeFollows {
+    /// The second range is not to follow into transmit after all. A standby
+    /// it is to follow into stands.
+    fn forget_transmit(&self) {
+        if self.to_transmit.load(Ordering::Relaxed) {
+            self.latest.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Have `second` follow `first` to `power`, into transmit only while it
+    /// is `wanted`.
+    fn follow(
+        &self,
+        first: SharedControls,
+        second: SharedControls,
+        power: Power,
+        wanted: impl Fn() -> bool + Send + 'static,
+        reply_tx: tokio::sync::mpsc::Sender<ControlValue>,
+    ) {
+        self.to_transmit
+            .store(power == Power::Transmit, Ordering::Relaxed);
+        let latest = self.latest.clone();
+        let request = latest.fetch_add(1, Ordering::Relaxed) + 1;
+        let overtaken = move || latest.load(Ordering::Relaxed) != request;
+        tokio::spawn(async move {
+            let ask_second = || {
+                let control = ControlValue::new(ControlId::Power, (power as u32).into());
+                if let Err(e) = second.process_plotter_request(control, reply_tx.clone()) {
+                    log::warn!("{power:?} of the second range cannot be forwarded: {e}");
+                }
+            };
+            let deadline = tokio::time::Instant::now() + FIRST_RANGE_TIMEOUT;
+            // Since when the first range is seen to transmit, and whether the
+            // second was asked to in that time.
+            let mut transmits_since = None;
+            let mut asked = false;
+            loop {
+                let now = tokio::time::Instant::now();
+                if overtaken() {
+                    return;
+                }
+                if first.get_status() != Some(power) {
+                    if now >= deadline {
+                        return;
+                    }
+                    transmits_since = None;
+                    asked = false;
+                } else if power == Power::Transmit {
+                    if !asked && wanted() && second.get_status() != Some(Power::Transmit) {
+                        ask_second();
+                        asked = true;
+                    }
+                    if now - *transmits_since.get_or_insert(now) >= TRANSMIT_SETTLES {
+                        return;
+                    }
+                } else {
+                    break;
+                }
+                tokio::time::sleep(FIRST_RANGE_POLL).await;
+            }
+            tokio::time::sleep(SECOND_RANGE_FOLLOWS).await;
+            if !overtaken()
+                && first.get_status() == Some(Power::Standby)
+                && second.get_status() == Some(Power::Transmit)
+            {
+                ask_second();
+            }
+        });
+    }
+}
 
 /// The range the plotter last asked for, reported back to it until the radar
 /// acts on it.
@@ -294,10 +457,41 @@ impl Selection {
     }
 }
 
+/// How a running emulation is handed the second range of its radar.
+pub(crate) type MoreRanges = tokio::sync::mpsc::UnboundedSender<RadarInfo>;
+
 /// A running emulation: its tasks and the address it sends from.
 struct Running {
     tasks: NestedSubsystem,
     source: Ipv4Addr,
+    /// The ranges it shows, by their radar key.
+    ranges: Vec<String>,
+    /// Takes the other range of a dual range radar, where both are shown.
+    more_ranges: Option<MoreRanges>,
+}
+
+impl Running {
+    fn new(tasks: NestedSubsystem, source: Ipv4Addr) -> Self {
+        Self {
+            tasks,
+            source,
+            ranges: Vec::new(),
+            more_ranges: None,
+        }
+    }
+
+    /// Show `info` as well: the other range of the radar being shown.
+    fn join(&mut self, info: &RadarInfo) {
+        let key = info.key();
+        if self.ranges.contains(&key) {
+            return;
+        }
+        if let Some(more_ranges) = &self.more_ranges
+            && more_ranges.send(info.clone()).is_ok()
+        {
+            self.ranges.push(key);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -307,6 +501,9 @@ struct State {
     /// Emulations told to stop that may still hold their sockets. They stay
     /// here until they have ended, so every replacement finds them.
     retired: Vec<NestedSubsystem>,
+    /// The other range of the radar to show, found while its emulation was
+    /// not running yet.
+    waiting: Option<RadarInfo>,
 }
 
 impl State {
@@ -336,10 +533,38 @@ impl State {
         subsys: &SubsystemHandle,
     ) {
         self.running = spawn(brand, info, radars, subsys);
-        if self.running.is_none() {
+        let waiting = self.waiting.take();
+        match &mut self.running {
+            Some(running) => {
+                running.ranges.push(info.key());
+                if let Some(other) =
+                    waiting.filter(|other| other.antenna_key() == info.antenna_key())
+                {
+                    running.join(&other);
+                }
+            }
             // Not shown after all, so it is tried again when the radar
             // is next found rather than passed over as already shown.
-            self.selection.shown = None;
+            None => self.selection.shown = None,
+        }
+    }
+
+    /// A range that waits for its emulation is of a radar that is gone: a
+    /// radar found again comes with new controls.
+    fn forget_waiting(&mut self, antenna: &str) {
+        if self
+            .waiting
+            .as_ref()
+            .is_some_and(|waiting| waiting.antenna_key() == antenna)
+        {
+            self.waiting = None;
+        }
+    }
+
+    /// `info` is the other range of the radar being shown: show it too.
+    fn join(&mut self, info: &RadarInfo) {
+        if let Some(running) = &mut self.running {
+            running.join(info);
         }
     }
 }
@@ -371,14 +596,36 @@ pub(crate) fn start(info: &RadarInfo, radars: &SharedRadars, subsys: &SubsystemH
 
     let mut state = STATE.lock().unwrap();
     let state = state.get_or_insert_with(State::default);
-    match state.selection.offer(&key, info.emulate_radar.as_deref()) {
-        Verdict::Pass => {}
-        Verdict::Show => {
-            if state.winding_down().is_empty() {
-                state.launch(brand, info, radars, subsys);
-            } else {
-                let choice = state.selection.choice;
-                restart(brand, info.clone(), radars.clone(), choice, subsys);
+    let (chosen_by, named) = choice_keys(
+        brand.shows_both_ranges(),
+        &key,
+        info.antenna_key(),
+        info.emulate_radar.as_deref(),
+    );
+    let verdict = state.selection.offer(chosen_by, named);
+    let chosen_now = verdict == Verdict::Show;
+    let is_range_of_shown = chosen_by != key && state.selection.shown.as_deref() == Some(chosen_by);
+    match verdict {
+        Verdict::Pass if !is_range_of_shown => {}
+        Verdict::Pass | Verdict::Show => {
+            let second_range =
+                brand.shows_both_ranges() && info.dual.as_deref() == Some(DUAL_RANGES[1]);
+            let step = step(
+                second_range,
+                chosen_now,
+                state.running.is_some(),
+                state.waiting.is_some(),
+            );
+            match step {
+                Step::Join => state.join(info),
+                Step::Wait => state.waiting = Some(info.clone()),
+                Step::Launch if state.winding_down().is_empty() => {
+                    state.launch(brand, info, radars, subsys);
+                }
+                Step::Launch => {
+                    let choice = state.selection.choice;
+                    restart(brand, info.clone(), radars.clone(), choice, subsys);
+                }
             }
         }
         Verdict::Ambiguous(found) => {
@@ -435,12 +682,17 @@ fn restart(
 
 /// `key` is no longer a radar mayara knows. Its emulation stops with it, so
 /// the radar starts a fresh one, on its new controls, when it is found again.
-pub(crate) fn forget(key: &str) {
+///
+/// `antenna` is what its ranges share of their key: where both ranges of a
+/// dual range radar are shown, the two are chosen as one by that.
+pub(crate) fn forget(key: &str, antenna: &str) {
     let mut state = STATE.lock().unwrap();
     let Some(state) = state.as_mut() else {
         return;
     };
-    if state.selection.forget(key) && state.retire() {
+    let was_shown = state.selection.forget(key) | state.selection.forget(antenna);
+    state.forget_waiting(antenna);
+    if was_shown && state.retire() {
         log::info!("{key}: gone, no longer shown to chartplotters");
     }
 }
@@ -453,7 +705,12 @@ fn spawn(
 ) -> Option<Running> {
     match brand {
         #[cfg(feature = "garmin")]
-        EmulateBrand::Garmin => garmin_xhd::spawn(info, radars, subsys),
+        EmulateBrand::Garmin => {
+            garmin_xhd::spawn(info, radars, subsys).map(|(running, more_ranges)| Running {
+                more_ranges,
+                ..running
+            })
+        }
         #[cfg(not(feature = "garmin"))]
         EmulateBrand::Garmin => {
             let _ = (info, radars, subsys);
@@ -461,7 +718,12 @@ fn spawn(
             None
         }
         #[cfg(feature = "navico")]
-        EmulateBrand::Navico => navico::spawn(info, radars, subsys),
+        EmulateBrand::Navico => {
+            navico::spawn(info, radars, subsys).map(|(running, more_ranges)| Running {
+                more_ranges,
+                ..running
+            })
+        }
         #[cfg(not(feature = "navico"))]
         EmulateBrand::Navico => {
             let _ = (info, radars, subsys);
@@ -477,7 +739,12 @@ fn spawn(
             None
         }
         #[cfg(feature = "furuno")]
-        EmulateBrand::Furuno => furuno::spawn(info, radars, subsys),
+        EmulateBrand::Furuno => {
+            furuno::spawn(info, radars, subsys).map(|(running, more_ranges)| Running {
+                more_ranges,
+                ..running
+            })
+        }
         #[cfg(not(feature = "furuno"))]
         EmulateBrand::Furuno => {
             let _ = (info, radars, subsys);
@@ -514,10 +781,7 @@ mod tests {
                 },
             ));
             let mut state = State {
-                running: Some(Running {
-                    tasks,
-                    source: Ipv4Addr::LOCALHOST,
-                }),
+                running: Some(Running::new(tasks, Ipv4Addr::LOCALHOST)),
                 ..State::default()
             };
 
@@ -537,6 +801,29 @@ mod tests {
         .handle_shutdown_requests(Duration::from_secs(1))
         .await
         .unwrap();
+    }
+
+    /// A range found before its emulation runs is kept for it. Once its
+    /// radar is gone, an emulation started for that radar found again must
+    /// not take it: its controls are the old radar's.
+    #[test]
+    fn a_waiting_range_goes_with_its_radar() {
+        use crate::radar::SharedRadars;
+        use crate::radar::tests::test_helpers::radar_info;
+
+        let radars = SharedRadars::new();
+        let range_b = radar_info(&radars, "0001", Some("B"));
+        let antenna = range_b.antenna_key().to_string();
+        let mut state = State {
+            waiting: Some(range_b),
+            ..State::default()
+        };
+
+        state.forget_waiting("another");
+        assert!(state.waiting.is_some());
+
+        state.forget_waiting(&antenna);
+        assert!(state.waiting.is_none());
     }
 
     /// A restart waiting for the old emulation holds the radar as it was
@@ -560,6 +847,82 @@ mod tests {
     fn a_single_radar_is_shown_without_being_named() {
         let mut selection = Selection::default();
         assert_eq!(selection.offer("nav1", None), Verdict::Show);
+    }
+
+    #[test]
+    fn the_two_ranges_of_a_radar_are_one_choice_where_both_are_shown() {
+        let mut selection = Selection::default();
+        let (range_a, _) = choice_keys(true, "fur1A", "fur1", None);
+        let (range_b, _) = choice_keys(true, "fur1B", "fur1", None);
+        assert_eq!((range_a, range_b), ("fur1", "fur1"));
+
+        assert_eq!(selection.offer(range_a, None), Verdict::Show);
+        assert_eq!(selection.offer(range_b, None), Verdict::Pass);
+        assert_eq!(selection.shown.as_deref(), Some("fur1"));
+    }
+
+    /// A brand's emulation is built around the first range, whichever of
+    /// the two the radar's own brand reports first.
+    #[test]
+    fn the_first_range_starts_the_emulation_and_the_second_joins_it() {
+        let (first, second) = (false, true);
+        let (chosen_now, chosen_before) = (true, false);
+        let (running, not_running) = (true, false);
+        let (other_waits, none_waits) = (true, false);
+
+        // Found in order.
+        assert_eq!(
+            step(first, chosen_now, not_running, none_waits),
+            Step::Launch
+        );
+        assert_eq!(step(second, chosen_before, running, none_waits), Step::Join);
+
+        // The second range found first waits for the first.
+        assert_eq!(
+            step(second, chosen_now, not_running, none_waits),
+            Step::Wait
+        );
+        assert_eq!(
+            step(first, chosen_before, not_running, other_waits),
+            Step::Launch
+        );
+
+        // While an earlier emulation winds down the first range is not
+        // running yet, and the second waits for it.
+        assert_eq!(
+            step(second, chosen_before, not_running, none_waits),
+            Step::Wait
+        );
+    }
+
+    #[test]
+    fn the_two_ranges_of_a_radar_are_two_radars_where_one_is_shown() {
+        assert_eq!(choice_keys(false, "fur1A", "fur1", None), ("fur1A", None));
+        assert_eq!(
+            choice_keys(false, "fur1B", "fur1", Some("fur1B")),
+            ("fur1B", Some("fur1B"))
+        );
+    }
+
+    #[test]
+    fn naming_either_range_or_the_antenna_asks_for_the_radar() {
+        for named in ["fur1A", "fur1B", "fur1"] {
+            assert_eq!(
+                choice_keys(true, "fur1A", "fur1", Some(named)),
+                ("fur1", Some("fur1")),
+                "{named}"
+            );
+        }
+        // Another radar's name stays what it is.
+        assert_eq!(
+            choice_keys(true, "fur1A", "fur1", Some("fur12A")),
+            ("fur1", Some("fur12A"))
+        );
+        // A radar with one range is its own antenna.
+        assert_eq!(
+            choice_keys(true, "ray2", "ray2", Some("ray2")),
+            ("ray2", Some("ray2"))
+        );
     }
 
     #[test]

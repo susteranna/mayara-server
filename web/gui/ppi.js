@@ -1,6 +1,8 @@
 export { PPI };
 
 import { SpokeProcessorFactory } from "./spoke_processor.js";
+import { staticBackground } from "./local-view.js";
+import { GroundCursor } from "./ground-cursor.js";
 import { isDangerous, bearingDistance, cpaTcpa, motion } from "./target-summary.js";
 
 // Fraction of the shorter canvas axis used as the outer radar range ring radius.
@@ -65,6 +67,20 @@ const NORTH_UP_MAX_FILL_FRACTION = 1 / 32;
 // K heading takes over so overlays keep tracking the boat's yaw.
 const RADAR_HEADING_FRESH_MS = 5000;
 
+// The least a guard zone reaches from its inner to its outer edge, in metres
+const MIN_ZONE_DEPTH_M = 50;
+
+// The keyboard cursor: a cross with an open middle, so the echo under it stays
+// visible. Pixels from its centre.
+const CURSOR_GAP = 4;
+const CURSOR_ARM = 13;
+
+// How near the cursor a target counts as being at it, in pixels
+const CURSOR_REACH = 12;
+
+// How far one pixel's worth of an arrow key turns an EBL or the side of a zone
+const KEY_RADIANS_PER_PIXEL = (0.5 / 3) * (Math.PI / 180);
+
 // Consecutive spokes without any usable heading before north-up gives up
 // and auto-reverts to head-up. In north-up a heading-less spoke cannot be
 // placed (writing it at its relative angle would corrupt the geographic
@@ -93,6 +109,12 @@ function displayUnits(rangeUnits, range) {
   if (rangeUnits === RANGE_UNITS_STATUTE) return "mi";
   if (rangeUnits === RANGE_UNITS_KILOYARDS) return "kyd";
   return is_metric(range) ? "km" : "nm";
+}
+
+// An angle in radians as [0, 2π)
+function positiveAngle(angle) {
+  const turn = 2 * Math.PI;
+  return ((angle % turn) + turn) % turn;
 }
 
 // Format a distance for a VRM/EBL readout. Unlike `formatRangeValue` (which
@@ -313,6 +335,23 @@ class PPI {
     this.onVrmEblChange = null; // Callback: (markers) => void (for persistence)
     this._vrmEblDrag = null;    // { index, mode: 'ring'|'line'|'point', startBearing, startDistance }
 
+    // Corner of the zone or sector being edited that the arrow keys move:
+    // "start", "end", or null until they are used
+    this.editedCorner = null;
+
+    // Marker the arrow keys adjust, or null
+    this.adjustingVrmEbl = null;
+
+    // Keyboard cursor (GroundCursor), or null while it is hidden
+    this.cursor = null;
+    this.onCursorChange = null; // Callback: (place) => void, see cursorPlace()
+
+    // ARPA target whose data the user asked for, or null
+    this.selectedTarget = null;
+
+    // How far the picture is panned off its own place, in pixels
+    this.pan = { x: 0, y: 0 };
+
     // Display zoom (1.0 = 100%, range 0.33 to 3.0)
     this.displayZoom = 1.0;
   }
@@ -330,6 +369,26 @@ class PPI {
    */
   zoomOut() {
     this.displayZoom = Math.max(0.33, this.displayZoom / 1.1);
+    this.redrawCanvas();
+  }
+
+  /**
+   * Pan the view by a number of pixels: to the right shows more of what is on
+   * the right. The boat stays on the canvas.
+   */
+  panView(x, y) {
+    // From where the boat is drawn: a smaller window can hold it back from
+    // the stored offset, which the first keys would then only use up.
+    const placement = this.#ppiPlacement(this.width, this.height);
+    this.center_x = Math.min(Math.max(this.center_x - x, 0), this.width);
+    this.center_y = Math.min(Math.max(this.center_y - y, 0), this.height);
+    this.pan = { x: this.center_x - placement.centerX, y: this.center_y - this.height / 2 };
+    this.redrawCanvas();
+  }
+
+  /** Undo all panning */
+  recentre() {
+    this.pan = { x: 0, y: 0 };
     this.redrawCanvas();
   }
 
@@ -382,6 +441,184 @@ class PPI {
 
   getVrmEblMarkers() {
     return this.vrmEbl.map((m) => ({ ...m }));
+  }
+
+  /**
+   * Choose the marker the arrow keys adjust, or null for none
+   */
+  adjustVrmEbl(index) {
+    this.adjustingVrmEbl = index;
+    this.#drawOverlay();
+  }
+
+  /**
+   * Move the marker being adjusted: `x` pixels' worth clockwise and `y`
+   * pixels inwards, so that up lengthens the VRM.
+   */
+  nudgeVrmEbl(x, y) {
+    const marker = this.vrmEbl[this.adjustingVrmEbl];
+    if (!marker || !(this.range > 0)) return;
+    const metersPerPixel = this.range / this.beam_length;
+    // No further than the picture reaches, unless it is already beyond that
+    const limit = Math.max(marker.distance, Math.hypot(this.width, this.height) * metersPerPixel);
+    marker.distance = Math.min(Math.max(0, marker.distance - y * metersPerPixel), limit);
+    marker.bearing = this.#normalizeAngle(marker.bearing + x * KEY_RADIANS_PER_PIXEL);
+    this.#drawOverlay();
+    if (this.onVrmEblChange) this.onVrmEblChange(this.vrmEbl);
+  }
+
+  // ============================================================
+  // Editing a zone or sector with the arrow keys
+  // ============================================================
+
+  /** Whether a guard zone or no-transmit sector is being edited */
+  get editingShape() {
+    return this.editingZoneIndex !== null || this.editingSectorIndex !== null;
+  }
+
+  /** Have the arrow keys move the other corner */
+  switchEditedCorner() {
+    this.editedCorner = this.editedCorner === "start" ? "end" : "start";
+    this.#drawOverlay();
+  }
+
+  /**
+   * Move a corner of the zone or sector being edited: `x` pixels' worth
+   * clockwise and `y` pixels inwards. The start corner is at the inner edge
+   * of a zone and the end corner at its outer edge.
+   */
+  nudgeEditedCorner(x, y) {
+    this.editedCorner ??= "start";
+    const atStart = this.editedCorner === "start";
+    const zone = this.guardZones[this.editingZoneIndex];
+    const shape = zone ?? this.noTransmitSectors[this.editingSectorIndex];
+    if (!shape || !(this.range > 0)) return;
+
+    const side = atStart ? "startAngle" : "endAngle";
+    shape[side] = this.#normalizeAngle(shape[side] + x * KEY_RADIANS_PER_PIXEL);
+    if (zone) {
+      const outwards = (-y * this.range) / this.beam_length;
+      if (atStart) {
+        this.#setZoneInner(zone, zone.startDistance + outwards);
+      } else {
+        this.#setZoneOuter(zone, zone.endDistance + outwards);
+      }
+      this.onZoneDragEnd?.(this.editingZoneIndex, zone);
+    } else {
+      this.onSectorDragEnd?.(this.editingSectorIndex, shape);
+    }
+    this.#drawOverlay();
+  }
+
+  #setZoneInner(zone, distance) {
+    // A zone never set before has both edges at zero
+    zone.endDistance = Math.max(zone.endDistance, MIN_ZONE_DEPTH_M);
+    zone.startDistance = Math.max(0, Math.min(distance, zone.endDistance - MIN_ZONE_DEPTH_M));
+  }
+
+  #setZoneOuter(zone, distance) {
+    zone.endDistance = Math.max(distance, zone.startDistance + MIN_ZONE_DEPTH_M);
+  }
+
+  // Whether the arrow keys move this drag handle
+  #isHandleEdited(name) {
+    if (this.editedCorner === "start") return name === "startAngle" || name === "innerDist";
+    if (this.editedCorner === "end") return name === "endAngle" || name === "outerDist";
+    return false;
+  }
+
+  // ============================================================
+  // Keyboard cursor public API
+  // ============================================================
+
+  /**
+   * Move the cursor by a number of pixels. A hidden cursor appears instead,
+   * at `start` (canvas pixels) or in the centre of the picture.
+   */
+  moveCursor(x, y, start = null) {
+    if (!(this.range > 0)) return;
+    const from = this.cursor
+      ? this.#cursorPixel()
+      : (start ?? { x: this.center_x, y: this.center_y });
+    const step = this.cursor ? { x, y } : { x: 0, y: 0 };
+    const { angle, distance } = this.#pixelToRadarCoords(
+      Math.min(Math.max(from.x + step.x, 0), this.width),
+      Math.min(Math.max(from.y + step.y, 0), this.height)
+    );
+    this.cursor = new GroundCursor(angle, distance, this.#ship());
+    this.#drawOverlay();
+  }
+
+  hideCursor() {
+    this.cursor = null;
+    this.#drawOverlay();
+  }
+
+  /**
+   * Where the cursor is: `{ bearing, distance, isTrue }` in radians and
+   * metres, with the bearing relative to the bow when no heading is known, or
+   * null while the cursor is hidden.
+   */
+  cursorPlace() {
+    if (!this.cursor) return null;
+    const { relativeBearing, distance } = this.cursor.from(this.#ship());
+    const heading = this.#displayHeadingRad();
+    const bearing = positiveAngle(relativeBearing + (heading ?? 0));
+    return { bearing, distance, isTrue: heading !== null };
+  }
+
+  /**
+   * Id of the ARPA target at the cursor, the nearest one if there are more,
+   * or null
+   */
+  targetAtCursor() {
+    const place = this.cursorPlace();
+    if (!place?.isTrue || !(this.range > 0)) return null;
+    const pixelsPerMeter = this.beam_length / this.range;
+    let nearest = null;
+    let reach = CURSOR_REACH;
+    for (const [id, { position, status }] of this.targets) {
+      if (!position || status === "lost") continue;
+      const pixels =
+        pixelsPerMeter *
+        Math.hypot(
+          position.distance * Math.sin(position.bearing) - place.distance * Math.sin(place.bearing),
+          position.distance * Math.cos(position.bearing) - place.distance * Math.cos(place.bearing)
+        );
+      if (pixels <= reach) {
+        nearest = id;
+        reach = pixels;
+      }
+    }
+    return nearest;
+  }
+
+  /**
+   * Show the data of an ARPA target first, or of none in particular (null)
+   */
+  selectTarget(id) {
+    this.selectedTarget = id;
+    this.onTrackedChange?.();
+  }
+
+  // Own ship as GroundCursor wants it. The heading is the raster's, so the
+  // cursor stays on the echo it was put on.
+  #ship() {
+    return {
+      lat: this.ownShipLat ?? null,
+      lon: this.ownShipLon ?? null,
+      heading: this.#displayHeadingRad(),
+    };
+  }
+
+  #cursorPixel() {
+    const { relativeBearing, distance } = this.cursor.from(this.#ship());
+    const angle = relativeBearing + this.#displayRotation();
+    const radius = (distance * this.beam_length) / this.range;
+    return {
+      x: this.center_x + radius * Math.sin(angle),
+      y: this.center_y - radius * Math.cos(angle),
+    };
   }
 
   /**
@@ -721,6 +958,7 @@ class PPI {
     this.editingZoneIndex = index;
     this.onZoneDragEnd = onDragEnd;
     this.onZoneDragMove = onDragMove;
+    this.editedCorner = null;
     this.dragState = null;
     this.hoveredHandle = null;
 
@@ -731,6 +969,7 @@ class PPI {
   setEditingSector(index, onDragEnd = null) {
     this.editingSectorIndex = index;
     this.onSectorDragEnd = onDragEnd;
+    this.editedCorner = null;
     this.dragState = null;
     this.hoveredHandle = null;
 
@@ -817,6 +1056,7 @@ class PPI {
    */
   removeTarget(id) {
     this.targets.delete(id);
+    if (this.selectedTarget === id) this.selectedTarget = null;
     this.#drawOverlay();
     this.onTrackedChange?.();
   }
@@ -913,6 +1153,7 @@ class PPI {
       strongReturn: serverLegend.strongReturn,
       specialStart: serverLegend.pixelColors,
       historyStart: serverLegend.historyStart,
+      staticBackground: staticBackground(serverLegend),
     };
   }
 
@@ -1238,8 +1479,9 @@ class PPI {
     this.width = w;
     this.height = h;
     const { centerX, halfSize } = this.#ppiPlacement(w, h);
-    this.center_x = centerX;
-    this.center_y = h / 2;
+    // Kept on the canvas when the window has become smaller since
+    this.center_x = Math.min(Math.max(centerX + this.pan.x, 0), w);
+    this.center_y = Math.min(Math.max(h / 2 + this.pan.y, 0), h);
     this.beam_length = Math.trunc(halfSize * RANGE_SCALE * this.displayZoom);
 
     // Draw overlay
@@ -1313,6 +1555,7 @@ class PPI {
       const danger = target.status === "tracking" ? target.danger : null;
       arpa.push({
         label: `T${id}`,
+        selected: id === this.selectedTarget,
         status: target.status,
         bearing: target.position.bearing,
         range: target.position.distance,
@@ -1425,6 +1668,36 @@ class PPI {
 
     // Draw VRM/EBL markers on top so labels stay readable
     this.#drawVrmEbl(ctx, range);
+
+    if (this.cursor && range > 0) {
+      this.#drawCursor(ctx);
+    }
+    this.onCursorChange?.(this.cursorPlace());
+  }
+
+  #drawCursor(ctx) {
+    const { x, y } = this.#cursorPixel();
+    ctx.save();
+    // A dark edge keeps the cross visible on strong echoes
+    for (const [color, width] of [
+      ["#000000", 4],
+      ["#ffffff", 2],
+    ]) {
+      ctx.strokeStyle = color;
+      ctx.lineWidth = width;
+      ctx.beginPath();
+      for (const [dx, dy] of [
+        [-1, 0],
+        [1, 0],
+        [0, -1],
+        [0, 1],
+      ]) {
+        ctx.moveTo(x + dx * CURSOR_GAP, y + dy * CURSOR_GAP);
+        ctx.lineTo(x + dx * CURSOR_ARM, y + dy * CURSOR_ARM);
+      }
+      ctx.stroke();
+    }
+    ctx.restore();
   }
 
   #drawStandbyOverlay(ctx) {
@@ -2086,8 +2359,9 @@ class PPI {
   setOwnShipPosition(lat, lon) {
     this.ownShipLat = lat;
     this.ownShipLon = lon;
-    // Waypoints stay put while the boat moves, so the route has to follow.
-    if (this.coursePlot && this.showRoute) {
+    // Waypoints and the cursor stay put while the boat moves, so the drawing
+    // has to follow.
+    if ((this.coursePlot && this.showRoute) || this.cursor) {
       this.#drawOverlay();
     }
     this.onTrackedChange?.();
@@ -2185,6 +2459,7 @@ class PPI {
 
   #drawVrmEblMarker(ctx, index, marker, pixelsPerMeter, range) {
     const color = PPI.VRM_EBL_COLORS[index];
+    const lineWidth = index === this.adjustingVrmEbl ? 3 : 1.5;
     const screenAngle = marker.bearing + this.#displayRotation();
     const radius = marker.distance * pixelsPerMeter;
     // Line extends to the edge of the PPI so it's always visible even when the
@@ -2202,7 +2477,7 @@ class PPI {
 
     // EBL: dashed bearing line from centre out
     ctx.strokeStyle = color;
-    ctx.lineWidth = 1.5;
+    ctx.lineWidth = lineWidth;
     ctx.setLineDash([6, 4]);
     ctx.beginPath();
     ctx.moveTo(this.center_x, this.center_y);
@@ -2212,7 +2487,7 @@ class PPI {
 
     // VRM: range ring at distance
     if (radius > 0 && radius < this.beam_length * 3) {
-      ctx.lineWidth = 1.5;
+      ctx.lineWidth = lineWidth;
       ctx.beginPath();
       ctx.arc(this.center_x, this.center_y, radius, 0, 2 * Math.PI);
       ctx.stroke();
@@ -2893,16 +3168,10 @@ class PPI {
         zone.endAngle = radarCoords.angle;
         break;
       case "innerDist":
-        zone.startDistance = Math.max(0, radarCoords.distance);
-        if (zone.startDistance > zone.endDistance - 50) {
-          zone.startDistance = zone.endDistance - 50;
-        }
+        this.#setZoneInner(zone, radarCoords.distance);
         break;
       case "outerDist":
-        zone.endDistance = Math.max(50, radarCoords.distance);
-        if (zone.endDistance < zone.startDistance + 50) {
-          zone.endDistance = zone.startDistance + 50;
-        }
+        this.#setZoneOuter(zone, radarCoords.distance);
         break;
     }
 
@@ -3097,7 +3366,7 @@ class PPI {
       ctx.beginPath();
       ctx.arc(pos.x, pos.y, handleRadius, 0, 2 * Math.PI);
 
-      if (isDragging) {
+      if (isDragging || this.#isHandleEdited(name)) {
         ctx.fillStyle = "rgba(255, 255, 255, 0.9)";
       } else if (isHovered) {
         ctx.fillStyle = "rgba(255, 255, 255, 0.7)";
@@ -3158,7 +3427,7 @@ class PPI {
       ctx.beginPath();
       ctx.arc(pos.x, pos.y, handleRadius, 0, 2 * Math.PI);
 
-      if (isDragging) {
+      if (isDragging || this.#isHandleEdited(name)) {
         ctx.fillStyle = "rgba(255, 255, 255, 0.9)";
       } else if (isHovered) {
         ctx.fillStyle = "rgba(255, 255, 255, 0.7)";

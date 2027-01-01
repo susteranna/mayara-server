@@ -85,7 +85,7 @@ impl EmulatedModel {
             Model::Halo5000 => "EMU05000",
             Model::Halo6000 => "EMU06000",
             Model::Halo20Plus => "EMU00020",
-            Model::Halo | Model::Unknown => "EMU00001",
+            Model::Halo | Model::Pulse2kW | Model::Unknown => "EMU00001",
         }
     }
 

@@ -56,6 +56,8 @@ pub(crate) struct Voyage {
     /// The bow's true bearing on a radar that stands still and sends no
     /// heading with its spokes.
     pub fixed_heading_deg: Option<f64>,
+    /// Whether the radar stands on shore (`--stationary`).
+    pub stationary: bool,
 }
 
 /// How far an AIS track is extrapolated past its last report.
@@ -146,6 +148,7 @@ fn replay_args(pcap: &Path, voyage: &Voyage, own: &[NavFix]) -> Cli {
         static_position: voyage
             .fixed_heading_deg
             .map(|heading| vec![own[0].lat, own[0].lon, heading]),
+        stationary: voyage.stationary,
         // Ends the session once the capture has played.
         pcap_max_time: Some(u32::MAX),
         ..test_args()
@@ -631,6 +634,13 @@ pub(crate) fn set(info: &RadarInfo, id: ControlId, value: Value) {
         .expect("control accepted");
 }
 
+/// Whether `radar` is as clients first see it: with its model known and with
+/// ranges. Before that it may still gain controls.
+#[cfg(feature = "pcap-replay")]
+fn has_all_controls(radar: &RadarInfo) -> bool {
+    radar.controls.model_name().is_some() && !radar.ranges.all.is_empty()
+}
+
 /// Plays `voyage` with `configure` applied to ranges A and B once they are
 /// found, and holds the scored range's scores to `baseline`.
 #[cfg(feature = "pcap-replay")]
@@ -681,14 +691,13 @@ async fn run_as(
             async move |subsys: &mut SubsystemHandle| {
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
                 let (a, b) = loop {
-                    if let (Some(a), Some(b), Some(scored)) = (
+                    // `configure` sets controls on both ranges, and which one
+                    // is found first differs from run to run.
+                    if let (Some(a), Some(b)) = (
                         radars.get_by_key(voyage.radar_a),
                         radars.get_by_key(voyage.radar_b),
-                        radars.get_by_key(voyage.scored),
-                    ) && scored.controls.model_name().is_some()
-                        // A radar is shown to clients once it has ranges;
-                        // before that it may still gain controls.
-                        && !scored.ranges.all.is_empty()
+                    ) && has_all_controls(&a)
+                        && has_all_controls(&b)
                     {
                         break (a, b);
                     }

@@ -5,9 +5,9 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 use std::f64::consts::TAU;
 
 use super::protocol::{
-    CommandId, CommandMode, GUARD_MODE_FAN, GUARD_MODE_OFF, HEADING_ADJUST_FULL_TURN, SPOKES,
-    TX_CHANNEL_AUTO, TX_CHANNEL_MAX, WIRE_UNIT_KM, WIRE_UNIT_KYD, WIRE_UNIT_NM, WIRE_UNIT_SM,
-    meters_to_wire_index_for_unit, wire_unit_for_meters,
+    CommandId, CommandMode, GUARD_MODE_FAN, GUARD_MODE_OFF, SPOKES, TX_CHANNEL_AUTO,
+    TX_CHANNEL_MAX, WIRE_UNIT_KM, WIRE_UNIT_KYD, WIRE_UNIT_NM, WIRE_UNIT_SM,
+    meters_to_wire_index_for_unit, opposite_heading_adjust, wire_unit_for_meters,
 };
 use crate::brand::CommandSender;
 use crate::radar::range::Ranges;
@@ -354,6 +354,9 @@ impl Command {
                 (CommandId::BirdMode, &[0, RANGE_B]),                   // $RED,0,1
             ]);
         }
+        if self.controls.contains_key(&ControlId::Doppler) {
+            requests.push((CommandId::TargetAnalyzer, &[0, 0, RANGE_B])); // $REF,0,0,1
+        }
         if self.controls.contains_key(&ControlId::ScanAverageMode) {
             requests.push((
                 CommandId::SignalProcessing,
@@ -595,10 +598,8 @@ impl CommandSender for Command {
             }
             ControlId::BearingAlignment => {
                 // Format: $S81,{tenths of a degree},0
-                // The radar takes 0..3599, so a negative alignment goes out
-                // as the same bearing counted the other way round.
                 let tenths = (cv.as_f64()? * 10.).round() as i32;
-                cmd.push(tenths.rem_euclid(HEADING_ADJUST_FULL_TURN));
+                cmd.push(opposite_heading_adjust(tenths));
                 cmd.push(0);
                 CommandId::HeadingAdjust
             }
@@ -664,7 +665,7 @@ impl CommandSender for Command {
                 CommandId::ImoEchoSwitch
             }
             ControlId::Doppler => {
-                // Format: $SEF,{enabled},{mode},0,1
+                // Per-range: $SEF,{enabled},{mode},{drid},1
                 // Target Analyzer: value 0=Off, 1=Target, 2=Rain
                 // Wire format: enabled=0/1, mode=0(Target)/1(Rain)
                 let (enabled, mode) = match value {
@@ -675,7 +676,7 @@ impl CommandSender for Command {
                 };
                 cmd.push(enabled);
                 cmd.push(mode);
-                cmd.push(0); // screen: 0=Primary
+                cmd.push(self.dual_range_id);
                 // A chartplotter sends 1 here. Left out, the radar reads
                 // 999 and reports that before putting the 1 back.
                 cmd.push(1);
@@ -1364,17 +1365,17 @@ mod tests {
 
     // ----- Installation -----
 
-    /// The alignment goes out in tenths of a degree, and the radar takes only
-    /// 0..3599: a negative alignment is the same bearing counted the other
-    /// way round.
+    /// The alignment goes out in tenths of a degree, counted the other way
+    /// round, and the radar takes only 0..3599.
     #[tokio::test]
     async fn bearing_alignment_goes_out_as_tenths_of_a_degree_within_one_turn() {
         let cases = [
-            (json!(7), "$S81,70,0"),
-            (json!(12.3), "$S81,123,0"),
+            (json!(7), "$S81,3530,0"),
+            (json!(12.3), "$S81,3477,0"),
             (json!(0), "$S81,0,0"),
-            (json!(-5), "$S81,3550,0"),
-            (json!(-0.1), "$S81,3599,0"),
+            (json!(-5), "$S81,50,0"),
+            (json!(-0.1), "$S81,1,0"),
+            (json!(0.1), "$S81,3599,0"),
             (json!(180), "$S81,1800,0"),
             (json!(-180), "$S81,1800,0"),
         ];
@@ -1492,6 +1493,18 @@ mod tests {
 
             assert_eq!(wire.first(), expected, "doppler {value}");
         }
+    }
+
+    /// Range B has a Target Analyzer of its own. Sent without its number, the
+    /// setting changes Range A instead.
+    #[tokio::test]
+    async fn doppler_on_range_b_names_range_b() {
+        let (mut command, info, wire) = nxt();
+        command.dual_range_id = RANGE_B;
+
+        set(&mut command, &info, cv(ControlId::Doppler, json!(1))).await;
+
+        assert_eq!(wire.first(), "$SEF,1,0,1,1");
     }
 
     /// The level controls that take a screen argument, and the ones that take
@@ -1684,6 +1697,7 @@ mod tests {
                 "$R67,0,0,0,1",
                 "$REE,0,1",
                 "$RED,0,1",
+                "$REF,0,0,1",
                 "$R67,0,2,0,1",
             ]
         );

@@ -16,7 +16,8 @@ use super::protocol::{
     HEADING_ADJUST_FULL_TURN, HEADING_STATE_VALID, KEEP_ALIVE, LOW_POWER_CONTRAST,
     LOW_POWER_CONTRAST_TOP, LOW_POWER_LEVEL_STEP, PIXEL_VALUES, RadarModel, SPOKE_ALIGNMENT_MASK,
     SPOKE_ANGLE_HIGH_MASK, SPOKE_LEN, TILE_MAGIC, TILE_REPEAT_DEFAULT, TILE_SCALE, TX_CHANNEL_AUTO,
-    WIRE_UNIT_KM, WIRE_UNIT_KYD, WIRE_UNIT_SM, wire_index_to_meters_for_unit,
+    WIRE_UNIT_KM, WIRE_UNIT_KYD, WIRE_UNIT_SM, opposite_heading_adjust,
+    wire_index_to_meters_for_unit,
 };
 use super::settings;
 use crate::Cli;
@@ -30,7 +31,7 @@ use crate::radar::settings::{
     RANGE_UNITS_NAUTICAL, RANGE_UNITS_STATUTE,
 };
 use crate::radar::{
-    CommandOutcome, DUAL_RANGE_A, DUAL_RANGE_B, Power, RadarError, RadarInfo,
+    CommandOutcome, DUAL_RANGE_A, DUAL_RANGE_B, Power, RadarError, RadarInfo, asks_to_transmit,
     transmit_claim_after_request,
 };
 use crate::replay::RadarSocket;
@@ -169,6 +170,11 @@ pub(crate) struct FurunoReportReceiver {
     /// Range A already transmitted for someone else when we switched Range
     /// B on. Standing B down takes A down too, so A goes straight back on.
     range_a_is_theirs: bool,
+    /// Range A was in use before Range B came on, or a client has asked for
+    /// it since. Switching B on takes A along, so A transmitting next to B
+    /// does not by itself mean that anyone wants A. `None` while the radar
+    /// has not said: A found transmitting then counts as wanted.
+    range_a_is_wanted: Option<bool>,
     /// We switched our Range A back on after Range B stood down, and the
     /// radar has not yet reported A transmitting again: the standby it
     /// reports for A meanwhile does not end our claim.
@@ -275,6 +281,7 @@ impl FurunoReportReceiver {
             prev_spoke: [Vec::new(), Vec::new()],
             transmit_is_ours: None,
             range_a_is_theirs: false,
+            range_a_is_wanted: None,
             range_a_restoring: false,
             prev_angle: [0, 0],
             guard_zone_alarm: [false, false],
@@ -492,17 +499,10 @@ impl FurunoReportReceiver {
                     match r {
                         Err(_) => {},
                         Ok(cv) => {
-                            if self.take_replayed_target_analyzer(&cv).await {
+                            if self.take_replayed_target_analyzer(0, &cv).await {
                                 continue;
                             }
-                            if let Some(ref mut cs) = self.command_sender {
-                                cs.dual_range_id = DUAL_RANGE_A;
-                            }
-                            let claim = transmit_claim_after_request(self.transmit_is_ours, DUAL_RANGE_A, &cv.control_value);
-                            let outcome = self.common.process_control_update( cv, &mut self.command_sender).await?;
-                            if outcome == CommandOutcome::Done {
-                                self.transmit_is_ours = claim;
-                            }
+                            self.control_range_a(cv).await?;
                         },
                     }
                 },
@@ -517,39 +517,10 @@ impl FurunoReportReceiver {
                     match r {
                         Err(_) => {},
                         Ok(cv) => {
-                            if self.take_replayed_target_analyzer(&cv).await {
+                            if self.take_replayed_target_analyzer(1, &cv).await {
                                 continue;
                             }
-                            if let Some(ref mut cs) = self.command_sender {
-                                cs.dual_range_id = DUAL_RANGE_B;
-                            }
-                            let claim = transmit_claim_after_request(self.transmit_is_ours, DUAL_RANGE_B, &cv.control_value);
-                            let a_transmits = transmits(&self.common);
-                            let restore_a = restores_range_a(
-                                &cv.control_value,
-                                a_transmits,
-                                self.common_b.as_ref().is_some_and(transmits),
-                            );
-                            let a_is_ours = self.transmit_is_ours == Some(DUAL_RANGE_A)
-                                || (self.transmit_is_ours == Some(DUAL_RANGE_B) && !self.range_a_is_theirs);
-                            let Some(ref mut cb) = self.common_b else {
-                                continue;
-                            };
-                            let outcome = cb.process_control_update(cv, &mut self.command_sender).await?;
-                            if outcome == CommandOutcome::Refused {
-                                // Range B did not change, so neither does
-                                // who transmits, nor range A.
-                                continue;
-                            }
-                            self.range_a_is_theirs = range_a_is_theirs(self.transmit_is_ours, claim, self.range_a_is_theirs, a_transmits);
-                            self.transmit_is_ours = claim;
-                            if restore_a {
-                                self.switch_range_a_back_on().await?;
-                                if a_is_ours {
-                                    self.transmit_is_ours = Some(DUAL_RANGE_A);
-                                    self.range_a_restoring = true;
-                                }
-                            }
+                            self.control_range_b(cv).await?;
                         },
                     }
                 },
@@ -714,6 +685,86 @@ impl FurunoReportReceiver {
         Ok(())
     }
 
+    /// A client's request for Range A, or for a radar with one range.
+    async fn control_range_a(&mut self, cv: ControlUpdate) -> Result<(), RadarError> {
+        if let Some(ref mut cs) = self.command_sender {
+            cs.dual_range_id = DUAL_RANGE_A;
+        }
+        let claim =
+            transmit_claim_after_request(self.transmit_is_ours, DUAL_RANGE_A, &cv.control_value);
+        let wants_a = asks_to_transmit(&cv.control_value);
+        let outcome = self
+            .common
+            .process_control_update(cv, &mut self.command_sender)
+            .await?;
+        if outcome == CommandOutcome::Done {
+            self.transmit_is_ours = claim;
+            if wants_a {
+                self.range_a_is_wanted = Some(true);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether Range A is in use before Range B takes it along, or `None`
+    /// when the radar has reported neither standby nor transmit for it.
+    fn range_a_in_use(&self) -> Option<bool> {
+        if self.transmit_is_ours == Some(DUAL_RANGE_A) || transmits(&self.common) {
+            Some(true)
+        } else if in_standby(&self.common) {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    async fn control_range_b(&mut self, cv: ControlUpdate) -> Result<(), RadarError> {
+        if let Some(ref mut cs) = self.command_sender {
+            cs.dual_range_id = DUAL_RANGE_B;
+        }
+        let claim =
+            transmit_claim_after_request(self.transmit_is_ours, DUAL_RANGE_B, &cv.control_value);
+        let a_transmits = transmits(&self.common);
+        let b_transmits = self.common_b.as_ref().is_some_and(transmits);
+        let restore_a = self.range_a_is_wanted != Some(false)
+            && restores_range_a(&cv.control_value, a_transmits, b_transmits);
+        let a_is_ours = self.transmit_is_ours == Some(DUAL_RANGE_A)
+            || (self.transmit_is_ours == Some(DUAL_RANGE_B) && !self.range_a_is_theirs);
+        let switches_b_on = asks_to_transmit(&cv.control_value)
+            && !b_transmits
+            && self.transmit_is_ours != Some(DUAL_RANGE_B);
+        let a_in_use = self.range_a_in_use();
+        let Some(ref mut cb) = self.common_b else {
+            return Ok(());
+        };
+        let outcome = cb
+            .process_control_update(cv, &mut self.command_sender)
+            .await?;
+        if outcome == CommandOutcome::Refused {
+            // Range B did not change, so neither does who transmits, nor
+            // range A.
+            return Ok(());
+        }
+        self.range_a_is_theirs = range_a_is_theirs(
+            self.transmit_is_ours,
+            claim,
+            self.range_a_is_theirs,
+            a_transmits,
+        );
+        self.transmit_is_ours = claim;
+        if switches_b_on {
+            self.range_a_is_wanted = a_in_use;
+        }
+        if restore_a {
+            self.switch_range_a_back_on().await?;
+            if a_is_ours {
+                self.transmit_is_ours = Some(DUAL_RANGE_A);
+                self.range_a_restoring = true;
+            }
+        }
+        Ok(())
+    }
+
     /// Range B standing down takes Range A down too; this puts A straight
     /// back on, for whoever was using it.
     async fn switch_range_a_back_on(&mut self) -> Result<(), RadarError> {
@@ -810,7 +861,7 @@ impl FurunoReportReceiver {
                 // $N63,{auto},{val},{drid},{auto_val},0
                 // $N62,{wire_idx},{unit},{drid}
                 // $N75,{auto},{value},{drid}
-                // $NEF,{enabled},{mode},{screen}
+                // $NEF,{enabled},{mode},{drid},1
                 numbers.get(2).copied().unwrap_or(0.0)
             }
             CommandId::RezBoost | CommandId::BirdMode => {
@@ -933,6 +984,17 @@ impl FurunoReportReceiver {
                     && generic_state != Power::Transmit
                 {
                     self.transmit_is_ours = None;
+                }
+                if drid as i32 == DUAL_RANGE_A && is_standby && self.range_a_is_wanted.is_none() {
+                    self.range_a_is_wanted = Some(false);
+                }
+                // Range B came on without being the last thing asked of us.
+                if drid as i32 == DUAL_RANGE_B
+                    && generic_state == Power::Transmit
+                    && self.transmit_is_ours != Some(DUAL_RANGE_B)
+                    && !self.common_b.as_ref().is_some_and(transmits)
+                {
+                    self.range_a_is_wanted = self.range_a_in_use();
                 }
                 // Someone else switched Range B on next to our Range A, and
                 // standing A down would take B down with it.
@@ -1141,6 +1203,7 @@ impl FurunoReportReceiver {
                 if !(0.0..HEADING_ADJUST_FULL_TURN as f64).contains(&tenths) {
                     bail!("HeadingAdjust report {} is not within one turn", tenths);
                 }
+                let tenths = opposite_heading_adjust(tenths.round() as i32) as f64;
                 for common in self.both_ranges() {
                     common.set_value(&ControlId::BearingAlignment, tenths);
                 }
@@ -1248,7 +1311,7 @@ impl FurunoReportReceiver {
                 }
             }
             CommandId::TargetAnalyzer => {
-                // Response format: $NEF,{enabled},{mode},{screen}
+                // Response format: $NEF,{enabled},{mode},{drid},1
                 // Wire format: enabled=0/1, mode=0(Target)/1(Rain)
                 // Control value: 0=Off, 1=Target, 2=Rain
                 if numbers.len() < 2 {
@@ -1267,7 +1330,11 @@ impl FurunoReportReceiver {
                 } else {
                     2.0 // Rain
                 };
-                self.set_target_analyzer(value);
+                let drid = self.extract_drid(&command_id, &numbers);
+                if i32::from(drid) > DUAL_RANGE_B {
+                    bail!("TargetAnalyzer for unknown range {}", drid);
+                }
+                self.set_target_analyzer(drid, value);
             }
 
             CommandId::Tune => {
@@ -2191,51 +2258,40 @@ impl FurunoReportReceiver {
         lut
     }
 
-    /// Take a confirmed Target Analyzer state, as `0` Off, `1` Target or
-    /// `2` Rain.
-    ///
-    /// Target Analyzer is shared between the ranges of a dual-range antenna:
-    /// the firmware mirrors the state, and the radar only reports it for the
-    /// range the controlling client addressed. Apply it to both ranges so
-    /// Range B's emission gate lifts even when the confirmation arrives as
-    /// Range A.
-    fn set_target_analyzer(&mut self, value: f64) {
-        let range_indices: &[u8] = if self.common_b.is_some() {
-            &[0, 1]
-        } else {
-            &[0]
+    /// Take a confirmed Target Analyzer state of one range, as `0` Off, `1`
+    /// Target or `2` Rain. Each range of a dual-range antenna has its own, and
+    /// only the spokes of a range that has it on carry Doppler classes.
+    fn set_target_analyzer(&mut self, range_idx: u8, value: f64) {
+        let idx = range_idx as usize;
+        let old_mode = self.doppler_wire_mode_for(idx);
+        self.common_for_range(range_idx)
+            .set_value(&ControlId::Doppler, value);
+        let new_mode = self.doppler_wire_mode_for(idx);
+        let common = match self.common_b {
+            Some(ref common_b) if range_idx == 1 => common_b,
+            _ => &self.common,
         };
-        for &range_idx in range_indices {
-            let old_mode = self.doppler_wire_mode_for(range_idx as usize);
-            self.common_for_range(range_idx)
-                .set_value(&ControlId::Doppler, value);
-            let new_mode = self.doppler_wire_mode_for(range_idx as usize);
-            let key = if range_idx == 1 {
-                &self.common_b.as_ref().unwrap().key
-            } else {
-                &self.common.key
-            };
-            if old_mode != new_mode {
-                let low_power = self.model.is_low_power();
-                let legend = if range_idx == 1 {
-                    self.common_b.as_ref().unwrap().info.get_legend()
-                } else {
-                    self.common.info.get_legend()
-                };
-                self.wire_to_legend[range_idx as usize] =
-                    Self::wire_to_legend(&legend, new_mode, low_power);
-                log::debug!("{}: Doppler wire mode changed to {:?}", key, new_mode);
-            }
-            // The first confirmation makes the LUT trustworthy, so spoke
-            // emission can resume.
-            if !self.target_analyzer_known[range_idx as usize] {
-                self.target_analyzer_known[range_idx as usize] = true;
-                log::info!(
-                    "{}: Target Analyzer state confirmed (mode {:?}), spoke output enabled",
-                    key,
-                    self.doppler_wire_mode_for(range_idx as usize)
-                );
-            }
+        if old_mode != new_mode {
+            self.wire_to_legend[idx] = Self::wire_to_legend(
+                &common.info.get_legend(),
+                new_mode,
+                self.model.is_low_power(),
+            );
+            log::debug!(
+                "{}: Doppler wire mode changed to {:?}",
+                common.key,
+                new_mode
+            );
+        }
+        // The first confirmation makes the LUT trustworthy, so spoke
+        // emission can resume.
+        if !self.target_analyzer_known[idx] {
+            self.target_analyzer_known[idx] = true;
+            log::info!(
+                "{}: Target Analyzer state confirmed (mode {:?}), spoke output enabled",
+                common.key,
+                new_mode
+            );
         }
     }
 
@@ -2244,21 +2300,32 @@ impl FurunoReportReceiver {
     /// stands for the state the capture was recorded in. Returns whether
     /// `update` was taken that way; one that is not a value this model's
     /// Doppler control offers is refused.
-    async fn take_replayed_target_analyzer(&mut self, update: &ControlUpdate) -> bool {
+    async fn take_replayed_target_analyzer(
+        &mut self,
+        range_idx: u8,
+        update: &ControlUpdate,
+    ) -> bool {
         let cv = &update.control_value;
         if !self.common.replay || cv.id != ControlId::Doppler {
             return false;
         }
         match cv.as_value().ok().and_then(|v| v.as_f64()) {
-            Some(value) if self.offers_doppler_value(value) => self.set_target_analyzer(value),
+            Some(value) if self.offers_doppler_value(value) => {
+                self.set_target_analyzer(range_idx, value)
+            }
             _ => {
                 let e = RadarError::CannotSetControlId(cv.id);
-                let controls = &self.common.info.controls;
-                if let Err(e) = controls
+                let common = match self.common_b {
+                    Some(ref common_b) if range_idx == 1 => common_b,
+                    _ => &self.common,
+                };
+                if let Err(e) = common
+                    .info
+                    .controls
                     .send_error_to_client(update.reply_tx.clone(), cv, &e)
                     .await
                 {
-                    log::warn!("{}: {}", self.common.key, e);
+                    log::warn!("{}: {}", common.key, e);
                 }
             }
         }
@@ -2473,12 +2540,20 @@ async fn conditional_read<R: AsyncBufRead + Unpin>(
 /// `$N8E` with nothing after it -- and mayara asks for exactly that with
 /// `$R8E,0` -- so the absence has to be an error rather than an index.
 fn transmits(common: &CommonRadar) -> bool {
+    has_power(common, Power::Transmit)
+}
+
+fn in_standby(common: &CommonRadar) -> bool {
+    has_power(common, Power::Standby)
+}
+
+fn has_power(common: &CommonRadar, power: Power) -> bool {
     common
         .info
         .controls
         .get(&ControlId::Power)
         .and_then(|c| c.value)
-        == Some(Power::Transmit as i32 as f64)
+        == Some(power as i32 as f64)
 }
 
 /// Whether a request to Range B must be followed by switching Range A back
@@ -2748,14 +2823,15 @@ mod tests {
         assert_eq!(receiver.model, RadarModel::DRS4DNXT);
     }
 
-    /// The alignment comes back in tenths of a degree, 0 to 3599, and one past
-    /// half a turn is the bearing left of the bow. A DRS4D-NXT reported
-    /// `$N81,70,0` and `$N81,3550,0` for 7.0 and -5.0 degrees.
+    /// The alignment comes back in tenths of a degree, 0 to 3599, counted the
+    /// other way round from mayara's: a DRS2D-NXT turned its picture
+    /// anticlockwise when it went up, a Fantom when it went down.
     #[tokio::test]
     async fn a_reported_alignment_reads_in_degrees_either_side_of_the_bow() {
         for (report, expected) in [
-            ("$N81,70,0", 7.0),
-            ("$N81,3550,0", -5.0),
+            ("$N81,0,0", 0.0),
+            ("$N81,70,0", -7.0),
+            ("$N81,3550,0", 5.0),
             ("$N81,1800,0", 180.0),
         ] {
             let mut receiver = nxt_receiver();
@@ -2777,7 +2853,7 @@ mod tests {
         receiver.process_report("$N81,70,0").unwrap();
         assert!(receiver.process_report("$N81,65486,0").is_err());
 
-        assert_alignment(&receiver.common, 7.0, "after the echo");
+        assert_alignment(&receiver.common, -7.0, "after the echo");
     }
 
     /// The alignment is the antenna's, so a dual-range radar shows it on both
@@ -2788,8 +2864,8 @@ mod tests {
 
         receiver.process_report("$N81,3550,0").unwrap();
 
-        assert_alignment(&receiver.common, -5.0, "Range A");
-        assert_alignment(receiver.common_b.as_ref().unwrap(), -5.0, "Range B");
+        assert_alignment(&receiver.common, 5.0, "Range A");
+        assert_alignment(receiver.common_b.as_ref().unwrap(), 5.0, "Range B");
     }
 
     /// A report whose alignment is missing, not a number or outside the
@@ -2804,8 +2880,8 @@ mod tests {
             assert!(receiver.process_report(report).is_err(), "{report}");
         }
 
-        assert_alignment(&receiver.common, 7.0, "Range A");
-        assert_alignment(receiver.common_b.as_ref().unwrap(), 7.0, "Range B");
+        assert_alignment(&receiver.common, -7.0, "Range A");
+        assert_alignment(receiver.common_b.as_ref().unwrap(), -7.0, "Range B");
     }
 
     /// The antenna height is the second field, in meters, and the antenna's,
@@ -2914,7 +2990,7 @@ mod tests {
     }
 
     /// A replay takes a client's Target Analyzer setting as the state its
-    /// capture was recorded in, for both ranges, since no `$NEF` will come;
+    /// capture was recorded in, for the range it is set on, since no `$NEF` will come;
     /// a live radar's setting waits for the radar to confirm it.
     #[tokio::test]
     async fn a_replay_decodes_doppler_once_a_client_sets_target_analyzer() {
@@ -2933,17 +3009,22 @@ mod tests {
         let mut live = dual_range_receiver();
         assert!(
             !live
-                .take_replayed_target_analyzer(&update(target.clone()))
+                .take_replayed_target_analyzer(0, &update(target.clone()))
                 .await
         );
         assert_ne!(live.wire_to_legend[0], on(&live));
 
         let mut replay = dual_range_receiver();
         replay.common.replay = true;
-        assert!(replay.take_replayed_target_analyzer(&update(target)).await);
         for range_idx in [0, 1] {
-            assert_eq!(replay.wire_to_legend[range_idx], on(&replay));
-            assert!(replay.target_analyzer_known[range_idx]);
+            assert_ne!(replay.wire_to_legend[range_idx as usize], on(&replay));
+            assert!(
+                replay
+                    .take_replayed_target_analyzer(range_idx, &update(target.clone()))
+                    .await
+            );
+            assert_eq!(replay.wire_to_legend[range_idx as usize], on(&replay));
+            assert!(replay.target_analyzer_known[range_idx as usize]);
         }
         let doppler = |common: &CommonRadar| {
             common
@@ -2954,6 +3035,30 @@ mod tests {
         };
         assert_eq!(doppler(&replay.common), Some(1.));
         assert_eq!(doppler(replay.common_b.as_ref().unwrap()), Some(1.));
+    }
+
+    /// Each range has its own Target Analyzer. Taking Range A's state for
+    /// both painted Range B's plain echoes as moving targets.
+    #[tokio::test]
+    async fn target_analyzer_on_one_range_leaves_the_other_plain() {
+        let mut receiver = dual_range_receiver();
+        let legend = receiver.common.info.get_legend();
+        let low_power = receiver.model.is_low_power();
+        let plain = FurunoReportReceiver::wire_to_legend(&legend, DopplerWireMode::Off, low_power);
+        let doppler = FurunoReportReceiver::wire_to_legend(&legend, DopplerWireMode::On, low_power);
+
+        receiver.process_report("$NEF,1,0,0,1").unwrap();
+        assert_eq!(receiver.target_analyzer_known, [true, false]);
+        receiver.process_report("$NEF,0,0,1,1").unwrap();
+        assert_eq!(receiver.target_analyzer_known, [true, true]);
+        assert!(receiver.wire_to_legend == [doppler, plain]);
+
+        receiver.process_report("$NEF,0,0,0,1").unwrap();
+        receiver.process_report("$NEF,1,0,1,1").unwrap();
+        assert!(receiver.wire_to_legend == [plain, doppler]);
+
+        assert!(receiver.process_report("$NEF,0,0,2,1").is_err());
+        assert!(receiver.wire_to_legend == [plain, doppler], "no such range");
     }
 
     /// A replayed Target Analyzer setting that is not a number is refused
@@ -2969,7 +3074,7 @@ mod tests {
             control_value: ControlValue::new(ControlId::Doppler, Value::from("Target")),
         };
 
-        assert!(replay.take_replayed_target_analyzer(&update).await);
+        assert!(replay.take_replayed_target_analyzer(0, &update).await);
         let reply = reply_rx.try_recv().expect("a reply");
         assert!(reply.error.is_some(), "{reply:?}");
         assert_eq!(replay.wire_to_legend, before);
@@ -2990,11 +3095,34 @@ mod tests {
                 control_value: ControlValue::new(ControlId::Doppler, value.clone()),
             };
 
-            assert!(replay.take_replayed_target_analyzer(&update).await);
+            assert!(replay.take_replayed_target_analyzer(0, &update).await);
             let reply = reply_rx.try_recv().expect("a reply");
             assert!(reply.error.is_some(), "{value}: {reply:?}");
             assert_eq!(replay.wire_to_legend, before, "{value}");
             assert!(!replay.target_analyzer_known[0], "{value}");
+        }
+    }
+
+    /// The reply to a refused setting carries the value of the range it was
+    /// for.
+    #[tokio::test]
+    async fn a_replay_refuses_a_setting_with_the_value_of_its_own_range() {
+        let mut replay = dual_range_receiver();
+        replay.common.replay = true;
+        for (range_idx, value) in [(0, 1.), (1, 2.)] {
+            replay.set_target_analyzer(range_idx, value);
+        }
+        for (range_idx, value) in [(0, 1.), (1, 2.)] {
+            let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel(1);
+            let update = ControlUpdate {
+                reply_tx,
+                control_value: ControlValue::new(ControlId::Doppler, Value::from(7)),
+            };
+            replay
+                .take_replayed_target_analyzer(range_idx, &update)
+                .await;
+            let reply = reply_rx.try_recv().expect("a reply");
+            assert_eq!(reply.value.and_then(|v| v.as_f64()), Some(value));
         }
     }
 
@@ -3179,6 +3307,128 @@ mod tests {
         );
         let gain = ControlValue::new(ControlId::Gain, Value::from(1));
         assert!(!restores_range_a(&gain, true, true), "not power");
+    }
+
+    /// Runs a client's request for a range's power and returns the power
+    /// commands that reached the radar.
+    async fn ask_power(receiver: &mut FurunoReportReceiver, range: i32, power: Power) -> String {
+        let (write, mut radar) = tokio::io::duplex(4096);
+        receiver.command_sender.as_mut().unwrap().set_writer(write);
+        let (reply_tx, _reply_rx) = tokio::sync::mpsc::channel(4);
+        let update = ControlUpdate {
+            reply_tx,
+            control_value: ControlValue::new(ControlId::Power, Value::from(power as i32)),
+        };
+        if range == DUAL_RANGE_A {
+            receiver.control_range_a(update).await.unwrap();
+        } else {
+            receiver.control_range_b(update).await.unwrap();
+        }
+        let (unused, _) = tokio::io::duplex(1);
+        receiver.command_sender.as_mut().unwrap().set_writer(unused);
+        let mut sent = String::new();
+        tokio::io::AsyncReadExt::read_to_string(&mut radar, &mut sent)
+            .await
+            .unwrap();
+        sent.lines()
+            .filter_map(|l| l.strip_prefix("$S69,"))
+            .map(|l| &l[..3])
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn report_power(receiver: &mut FurunoReportReceiver, reports: &[&str]) {
+        for report in reports {
+            receiver
+                .process_report(&format!("$N69,{report},0,60,540,0"))
+                .unwrap();
+        }
+    }
+
+    const BOTH_STANDBY: [&str; 2] = ["1,0", "1,1"];
+    const BOTH_TRANSMIT: [&str; 2] = ["2,1", "2,0"];
+
+    /// Switching Range B on takes A along. Standing B down must then leave
+    /// the radar silent: in either report order when B was switched on
+    /// through mayara, and for a plotter's B when the radar reports B first,
+    /// as a DRS2D-NXT does.
+    #[tokio::test]
+    async fn range_a_stays_off_when_only_range_b_was_asked_for() {
+        for reports in [["2,1", "2,0"], ["2,0", "2,1"]] {
+            let mut receiver = dual_range_receiver();
+            report_power(&mut receiver, &BOTH_STANDBY);
+            let sent = ask_power(&mut receiver, DUAL_RANGE_B, Power::Transmit).await;
+            assert_eq!(sent, "2,1");
+            report_power(&mut receiver, &reports);
+            let sent = ask_power(&mut receiver, DUAL_RANGE_B, Power::Standby).await;
+            assert_eq!(sent, "1,1", "ours, {reports:?}");
+        }
+
+        let mut receiver = dual_range_receiver();
+        report_power(&mut receiver, &BOTH_STANDBY);
+        report_power(&mut receiver, &BOTH_TRANSMIT);
+        let sent = ask_power(&mut receiver, DUAL_RANGE_B, Power::Standby).await;
+        assert_eq!(sent, "1,1", "a plotter's Range B");
+    }
+
+    /// Range A goes back on when it was in use before B, was asked for next
+    /// to B, or already transmitted next to B when mayara found the radar.
+    #[tokio::test]
+    async fn range_a_comes_back_when_it_was_wanted() {
+        let mut receiver = dual_range_receiver();
+        report_power(&mut receiver, &["2,0", "1,1"]);
+        ask_power(&mut receiver, DUAL_RANGE_B, Power::Transmit).await;
+        report_power(&mut receiver, &BOTH_TRANSMIT);
+        let sent = ask_power(&mut receiver, DUAL_RANGE_B, Power::Standby).await;
+        assert_eq!(sent, "1,1 2,0", "a plotter's Range A");
+
+        let mut receiver = dual_range_receiver();
+        report_power(&mut receiver, &BOTH_STANDBY);
+        ask_power(&mut receiver, DUAL_RANGE_A, Power::Transmit).await;
+        ask_power(&mut receiver, DUAL_RANGE_B, Power::Transmit).await;
+        report_power(&mut receiver, &BOTH_TRANSMIT);
+        let sent = ask_power(&mut receiver, DUAL_RANGE_B, Power::Standby).await;
+        assert_eq!(sent, "1,1 2,0", "our Range A, not yet reported");
+        assert_eq!(receiver.transmit_is_ours, Some(DUAL_RANGE_A));
+
+        let mut receiver = dual_range_receiver();
+        report_power(&mut receiver, &BOTH_STANDBY);
+        ask_power(&mut receiver, DUAL_RANGE_B, Power::Transmit).await;
+        report_power(&mut receiver, &BOTH_TRANSMIT);
+        ask_power(&mut receiver, DUAL_RANGE_A, Power::Transmit).await;
+        let sent = ask_power(&mut receiver, DUAL_RANGE_B, Power::Standby).await;
+        assert_eq!(sent, "1,1 2,0", "Range A asked for next to B");
+
+        let mut receiver = dual_range_receiver();
+        report_power(&mut receiver, &BOTH_STANDBY);
+        ask_power(&mut receiver, DUAL_RANGE_B, Power::Transmit).await;
+        ask_power(&mut receiver, DUAL_RANGE_A, Power::Transmit).await;
+        report_power(&mut receiver, &BOTH_TRANSMIT);
+        let sent = ask_power(&mut receiver, DUAL_RANGE_B, Power::Standby).await;
+        assert_eq!(sent, "1,1 2,0", "both asked for before either reports");
+
+        let mut receiver = dual_range_receiver();
+        report_power(&mut receiver, &BOTH_TRANSMIT);
+        let sent = ask_power(&mut receiver, DUAL_RANGE_B, Power::Standby).await;
+        assert_eq!(sent, "1,1 2,0", "transmitting when mayara found it");
+
+        let mut receiver = dual_range_receiver();
+        ask_power(&mut receiver, DUAL_RANGE_B, Power::Transmit).await;
+        report_power(&mut receiver, &["2,0", "2,1"]);
+        let sent = ask_power(&mut receiver, DUAL_RANGE_B, Power::Standby).await;
+        assert_eq!(sent, "1,1 2,0", "transmitting, reported after B's request");
+    }
+
+    /// Range A's first report may follow the request for B. Standby then
+    /// means nobody used A.
+    #[tokio::test]
+    async fn range_a_first_reported_in_standby_was_not_in_use() {
+        let mut receiver = dual_range_receiver();
+        ask_power(&mut receiver, DUAL_RANGE_B, Power::Transmit).await;
+        report_power(&mut receiver, &["1,0"]);
+        report_power(&mut receiver, &BOTH_TRANSMIT);
+        let sent = ask_power(&mut receiver, DUAL_RANGE_B, Power::Standby).await;
+        assert_eq!(sent, "1,1");
     }
 
     /// Range B standing down takes our Range A through standby before it

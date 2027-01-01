@@ -17,8 +17,8 @@ use super::protocol::{
     CMD_TIMED_SETTINGS, CMD_TIMED_TRANSMIT, CMD_TRANSMIT, CMD_USE_MODE, COMMAND_FACTORY_DEFAULTS,
     COMMAND_STAY_ON_A, GAIN_VARIANT_GAIN, GAIN_VARIANT_RAIN, GAIN_VARIANT_SEA,
     GAIN_VARIANT_SIDELOBE, INSTALL_TAG_ANTENNA_HEIGHT, INSTALL_TAG_ANTENNA_OFFSET,
-    REQUEST_STATE_BATCH, REQUEST_STATE_PROPERTIES, SEA_AUTO_HARBOR, SEA_AUTO_MANUAL,
-    control_opcode,
+    PULSE_STATE_REQUESTS, REQUEST_STATE_BATCH, REQUEST_STATE_PROPERTIES, SEA_AUTO_HARBOR,
+    SEA_AUTO_MANUAL, control_opcode, opposite_bearing_alignment,
 };
 
 // Last byte of the HALO sea clutter command: which of the three things the
@@ -276,6 +276,12 @@ impl Command {
         (a + 7200) % 3600
     }
 
+    fn bearing_alignment_command(deci_degrees: i32) -> ControlCommand {
+        ControlCommand::BearingAlignment {
+            deci_degrees: opposite_bearing_alignment(deci_degrees) as i16,
+        }
+    }
+
     /// The BR24/3G/4G sea clutter command. On auto it carries the automatic
     /// setting Sea State picks, where the model has a choice; Harbor otherwise.
     fn sea_command(auto: bool, sea_state: Option<f64>, value: f64) -> ControlCommand {
@@ -426,9 +432,13 @@ impl Command {
 
     /// The datagrams of one report-request tick. The stay-alive is what holds
     /// the radar up for us, so it is left out while the radar should stand
-    /// down; the two queries stay so the radar's state keeps arriving.
-    fn report_request_frames(stay_alive: bool) -> Vec<&'static [u8]> {
-        let mut frames: Vec<&'static [u8]> = vec![&REQUEST_STATE_PROPERTIES, &REQUEST_STATE_BATCH];
+    /// down; the queries stay so the radar's state keeps arriving.
+    fn report_request_frames(model: Model, stay_alive: bool) -> Vec<&'static [u8]> {
+        let mut frames: Vec<&'static [u8]> = if model == Model::Pulse2kW {
+            PULSE_STATE_REQUESTS.iter().map(|r| r.as_slice()).collect()
+        } else {
+            vec![&REQUEST_STATE_PROPERTIES, &REQUEST_STATE_BATCH]
+        };
         if stay_alive {
             frames.push(&COMMAND_STAY_ON_A);
         }
@@ -445,7 +455,7 @@ impl Command {
         &mut self,
         stay_alive: bool,
     ) -> Result<(), RadarError> {
-        for frame in Self::report_request_frames(stay_alive) {
+        for frame in Self::report_request_frames(self.model, stay_alive) {
             self.send(frame).await?;
         }
         Ok(())
@@ -514,9 +524,7 @@ impl CommandSender for Command {
                 cmd = ControlCommand::Range { decimeters }.to_bytes()?;
             }
             ControlId::BearingAlignment => {
-                let deci_degrees: i16 = Self::mod_deci_degrees(deci_value) as i16;
-
-                cmd = ControlCommand::BearingAlignment { deci_degrees }.to_bytes()?;
+                cmd = Self::bearing_alignment_command(deci_value).to_bytes()?;
             }
             ControlId::Gain => {
                 cmd = ControlCommand::GainStyle(GainCommand::Gain {
@@ -721,6 +729,7 @@ impl CommandSender for Command {
 
 #[cfg(test)]
 mod tests {
+    use super::super::Model;
     use super::{Command, ControlCommand, GainCommand, InstallCommand};
     use super::{TIMED_OFF, TIMED_PAUSE, TIMED_RUN, timed_frames, timed_settings};
     use crate::radar::Power;
@@ -729,6 +738,24 @@ mod tests {
 
     fn encoded(frames: &[ControlCommand]) -> Vec<Vec<u8>> {
         frames.iter().map(|f| f.to_bytes().unwrap()).collect()
+    }
+
+    /// The radar counts the alignment the other way round from mayara, within
+    /// one turn.
+    #[test]
+    fn bearing_alignment_goes_out_the_other_way_round() {
+        for (tenths, expected) in [
+            (0, [0x05, 0xc1, 0x00, 0x00]),
+            (50, [0x05, 0xc1, 0xde, 0x0d]),
+            (-50, [0x05, 0xc1, 0x32, 0x00]),
+            (1800, [0x05, 0xc1, 0x08, 0x07]),
+            (-1800, [0x05, 0xc1, 0x08, 0x07]),
+            // Where a command far beyond a turn ends up
+            (i32::MIN, [0x05, 0xc1, 0x50, 0x03]),
+        ] {
+            let frame = Command::bearing_alignment_command(tenths);
+            assert_eq!(frame.to_bytes().unwrap(), expected, "{tenths}");
+        }
     }
 
     /// Restore defaults reaches a HALO as its plotter sends it: the factory
@@ -1039,6 +1066,19 @@ mod tests {
         );
     }
 
+    /// The queries an RDR1021MD was seen to answer.
+    #[test]
+    fn a_pulse_radar_is_asked_what_it_is_known_to_answer() {
+        let queries: [&[u8]; 3] = [&[0x03, 0xc2], &[0x04, 0xc2], &[0x05, 0xc2]];
+        assert_eq!(
+            Command::report_request_frames(Model::Pulse2kW, false),
+            queries
+        );
+        let watched = Command::report_request_frames(Model::Pulse2kW, true);
+        assert_eq!(watched[..3], queries);
+        assert_eq!(watched[3], [0xa0, 0xc1]);
+    }
+
     /// A model without a choice of automatic settings goes to Harbor, the
     /// one auto it has.
     #[test]
@@ -1053,7 +1093,7 @@ mod tests {
     /// state queries while somebody is watching ...
     #[test]
     fn report_requests_include_the_stay_alive_while_watched() {
-        let frames = Command::report_request_frames(true);
+        let frames = Command::report_request_frames(Model::BR24, true);
 
         assert_eq!(frames, vec![&[0x04, 0xc2], &[0x01, 0xc2], &[0xa0, 0xc1]]);
     }
@@ -1062,7 +1102,7 @@ mod tests {
     /// down: the queries keep the radar's state arriving.
     #[test]
     fn report_requests_drop_only_the_stay_alive_when_standing_down() {
-        let frames = Command::report_request_frames(false);
+        let frames = Command::report_request_frames(Model::BR24, false);
 
         assert_eq!(frames, vec![&[0x04, 0xc2], &[0x01, 0xc2]]);
     }
@@ -1074,11 +1114,7 @@ mod tests {
             super::super::settings::new(id, tx, &args, None)
         });
         let mut controls = info.controls.clone();
-        super::super::settings::update_when_model_known(
-            &mut controls,
-            super::super::Model::Gen4,
-            &info,
-        );
+        super::super::settings::update_when_model_known(&mut controls, Model::Gen4, &info);
         controls
     }
 
