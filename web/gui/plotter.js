@@ -803,11 +803,14 @@ function popup(it) {
   if (!box.hidden) box.replaceChildren(make("h2", NAMES[it.quick] || definition.name), ...(PAGES[it.quick] || PAGES.setting)(it, it.quick, true));
 }
 
+/* Automatic sea clutter as a Zeus3 writes it, on the dial and its slider: "Auto", or its shift once moved ("A+10") */
+const shifted = (v) => (Number(v) ? `A${v > 0 ? "+" : ""}${v}` : "Auto");
+
 function level(it, id) {
   const control = it.controls[id] || {};
   if (id === "mode") return MODE_SHORT[control.value] ?? "";
   if (id === "sea" && control.auto && it.type === "4G") return control.autoValue >= 1 ? "OfSh" : say("Hrbr");
-  return control.auto ? (id === "sea" ? "Auto" : "AUTO") : String(Math.round(control.value ?? 0));
+  return control.auto ? (id === "sea" ? shifted(Math.round(control.autoValue ?? 0)) : "AUTO") : String(Math.round(control.value ?? 0));
 }
 
 /* The page is laid out once, for this much room, and scaled as a whole to the window: header, keys, menu and picture keep
@@ -1583,7 +1586,7 @@ function seaSlider(it) {
   const act = (v) => set(it, "sea", { auto: true, autoValue: v });
   return upright(bar(NAMES.sea || definition.name, definition.autoAdjustMinValue, definition.autoAdjustMaxValue, 1,
     Math.round(it.controls.sea.autoValue ?? 0), "", act,
-    (v) => (Number(v) ? `A${v > 0 ? "+" : ""}${v}` : "Auto")), act);
+    shifted), act);
 }
 
 /* Manual, harbour or offshore: the 4G's kinds of sea clutter */
