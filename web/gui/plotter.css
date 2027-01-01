@@ -23,8 +23,7 @@ header button[aria-expanded="true"] { color: #f08c00; background: #070a0d; }
 /* Raised 3D keys, as on the menu; the one whose menu is open stays pressed in. The key is drawn inside the button, so the
    button stays as high as the bar to the finger. */
 footer button { background: none; z-index: 0; }
-#name-note { position: absolute; right: 14px; top: 0; bottom: 0; display: flex; align-items: center; font-size: 15px; color: #b8c4cc; }
-#name-note[hidden] { display: none; }
+#scene-note { position: absolute; right: 14px; top: 0; max-width: calc(100% - 400px); line-height: 44px; font-size: 15px; color: #b8c4cc; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 footer button::before { content: ""; position: absolute; inset: 3px 4px 6px; z-index: -1; border-radius: 8px; background-color: #2b343b;
   background-image: linear-gradient(rgba(255, 255, 255, 0.13), rgba(0, 0, 0, 0.14));
   box-shadow: 0 3px 0 #05080b, 0 4px 8px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.22); }
@@ -50,7 +49,6 @@ body.above #panes { flex-direction: column-reverse; }
 .title .range { font-size: 40px; }
 .title .range small { font-size: 28px; margin-left: 8px; }
 .title .mode { font-size: 28px; }
-.title .scene { font-size: 20px; color: #f08c00; }
 .dials { position: absolute; right: 8px; top: 34px; }
 .dials button { display: block; width: 118px; height: 53px; margin-left: auto; background: none; }
 .quick { position: absolute; right: 8px; top: calc(250px * var(--k, 1)); width: 230px; max-height: calc(100% - 260px * var(--k, 1)); overflow-y: auto; background: #101418; border: 1px solid #555; }

@@ -561,7 +561,7 @@ function pane() {
   const element = document.createElement("section");
   element.className = "pane";
   element.innerHTML = `<canvas class="chart" hidden></canvas><canvas class="echoes"></canvas><canvas class="scale"></canvas>
-    <div class="title"><div class="name"></div><div class="proof"></div><div class="range"></div><div class="mode"></div><div class="scene"></div></div>
+    <div class="title"><div class="name"></div><div class="proof"></div><div class="range"></div><div class="mode"></div></div>
     <div class="dials"></div><div class="timer"></div><div class="nearest" hidden></div><div class="quick" hidden></div><div class="standby"></div>
     <div class="zoom"><button type="button" data-step="1" aria-label="Range out">−</button>
     <button type="button" data-step="-1" aria-label="Range in">+</button></div>`;
@@ -1054,7 +1054,7 @@ const HEADER_BUTTONS = ["home", "view", "plotter", "scenario"];
 /* Training scenarios: the boat simulator (`serve-radar`, started with the desktop icon) holds them and says what AIS
    hears; the server passes the question on, and its answer is kept here. Null while it is not running. */
 const SCENARIOS = "/scenes";
-const OWN_BOATS = ["No scenario", "Moored in harbour", "At anchor", "Under way at 6 kn"];
+const OWN_BOATS = ["No scenario", "Moored in harbour", "At anchor", "Under way"];
 let scenes = null;
 let scenesShown = "";
 let naturalShown;
@@ -1105,8 +1105,8 @@ async function askScenes(choice) {
   pausedByTrainer(Boolean(scenes?.paused));
   plotterOfTrainer(scenes?.plotter);
   programme(scenes?.programme);
+  sceneNote();
   for (const it of panes) {
-    it.element.querySelector(".scene").textContent = scenes?.status || "";
     it.element.querySelector(".standby").textContent = say(message(it));
   }
 }
@@ -1134,6 +1134,12 @@ function pausedByTrainer(paused) {
   cover.append(make("b", "Paused by your trainer"), make("p", "Your radar goes on as it was when the trainer continues."));
   document.body.append(cover);
   cover.showPopover?.();
+}
+
+/* Which scenario runs and what it does to the water: in the bar at the bottom, as the picture shows only what a plotter shows */
+function sceneNote() {
+  const running = (scenes?.list || []).filter((s) => scenes.on?.includes(s.n)).map((s) => `S${s.n} ${s.name}`);
+  document.getElementById("scene-note").textContent = [running.join(", "), scenes?.status].filter(Boolean).join(" \u00b7 ");
 }
 
 /* A training programme's step in the header: its name, the time left, and a bar that shrinks */
@@ -1208,7 +1214,7 @@ function scenarioMenu(it) {
   const natural = scenes.natural === undefined ? [] : [tick("Natural echoes", scenes.natural, () => askScenes({ natural: !scenes.natural }))];
   // stays in its place without a scenario, so that the rows below do not move under the finger
   for (const row of natural) row.disabled = !own;
-  const items = [...holder, ...layerRows(), ...natural, clear, restart, head("Our own boat")];
+  const items = [...holder, ...layerRows(), aisRow(), ...natural, clear, restart, head("Our own boat")];
   OWN_BOATS.forEach((name, i) => {
     // with a bench there is no water without an owner: the first row is the way back to the anchor watch's test
     if (i === 0 && scenes.holder) {
@@ -1223,13 +1229,11 @@ function scenarioMenu(it) {
   for (const s of radar) {
     if (s.group !== group) items.push(head((group = s.group)));
     const ticked = on.includes(s.n);
-    const toggle = () => chooseScene({ own: own || s.needs || 1, on: ticked ? on.filter((n) => n !== s.n) : [...on, s.n] });
+    // alone it gets the own boat that serves it best, as the simulator says; the rows above still change it
+    const boat = ticked || (on.length && !scenes.single) ? own || s.needs || 1 : s.best || s.needs || own || 1;
+    const toggle = () => chooseScene({ own: boat, on: ticked ? on.filter((n) => n !== s.n) : [...on, s.n] });
     const only = s.halo && !it.halo ? " (HALO only)" : "";
-    // S1 is the layer itself; the three boats it came with have a row of their own
-    if (s.n === 1) {
-      items.push(aisRow());
-    }
-    const [name, why] = s.n === 1 ? ["S1 boats", "a coaster, a yacht and a pilot, with AIS"] : [`S${s.n} ${s.name}`, (s.step ? `Step ${s.step}. ` : "") + s.why];
+    const [name, why] = [`S${s.n} ${s.name}`, (s.step ? `Step ${s.step}. ` : "") + s.why];
     const button = item(name, why + only, toggle, { className: ticked ? "tick on" : "tick" });
     button.disabled = Boolean(only);
     items.push(button);
@@ -1272,7 +1276,6 @@ function drawAis(c, pane, x, y, perMetre) {
     c.lineTo(...corner(-2.5, 9));
     c.closePath();
     c.stroke();
-    c.fillText(boat.name, px + 12, py - 6);
   }
   c.restore();
 }

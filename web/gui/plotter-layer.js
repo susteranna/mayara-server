@@ -575,9 +575,6 @@ function drawOwnLines(c, pane, x, y, perMetre) {
   c.restore();
 }
 
-// when a name was last drawn beside a target
-let namedAt = 0;
-
 /* The blue line behind a vessel: where she was, up to the History length ago. As on a Zeus3 it fades evenly by its age, from the vessel to
    nothing at its end, however short it still is */
 function drawHistory(c, pane, x, y, perMetre, boat) {
@@ -703,13 +700,7 @@ function drawVessels(c, pane, x, y, perMetre) {
       c.fill();
       drawNumber(c, px, py, echo.name, danger, size);
     }
-    // a Zeus3 writes no name or number beside a target; the made-up boats of a training scenario keep theirs
-    if (echo) continue; // her number stands there
-    if (boat.id.startsWith("9999") || /^sim\b/i.test(boat.name || "")) {
-      c.fillStyle = colour;
-      c.fillText(boat.name || boat.id, px + 14, py - 8);
-      namedAt = Date.now();
-    }
+    // no name beside her, as on a Zeus3: a tap on her tells it, and the boxes beside the picture do
   }
   c.restore();
 }
@@ -1096,9 +1087,6 @@ function fitValues(bar) {
 
 function render(force) {
   if (!context) return;
-  // says so in the bar at the bottom while a name stands beside a target
-  const note = document.getElementById("name-note");
-  if (note) note.hidden = Date.now() - namedAt > 1500;
   document.body.classList.toggle("layer", layer.on);
   clearButton.hidden = !layer.on || !layer.cursor;
   updateDetails();
