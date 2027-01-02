@@ -8,6 +8,7 @@
 
 import { say } from "./plotter-words.js";
 import { wsBase } from "./api.js";
+import { acquired, report, silence } from "./plotter-ais.js";
 
 const NM = 1852;
 const KNOT = NM / 3600;
@@ -37,13 +38,9 @@ const HISTORY = { off: 0, "30 secs": 30, "1 min": 60, "3 min": 180, "6 min": 360
 const HIDE_STEPS = [0, 1, 2, 5, 10, 15, 20, 25];
 const FACTORY_BOAT = { length: 7.5, draught: 1, width: 2.5, height: 2.5 };
 const MARKER_COLOURS = ["#1bc4c4", "#3a6fe0"];
-// where a marker starts when it is first put on: the ring at this share of the range, so that it is in view, and EBL in degrees magnetic
+// a saved marker is a thin line, the one that is being placed a thicker one: pixels in a picture as high as a Zeus3's
+const MARKER_WIDTH = { saved: 1.2, placing: 2.4 };// where a marker starts when it is first put on: the ring at this share of the range, so that it is in view, and EBL in degrees magnetic
 const MARKER_START = [{ share: 0.6, bearing: 99 }, { share: 0.4, bearing: 57 }];
-// a vessel lying still reports only every three minutes (class B and moored class A), one under way every few seconds to half a minute:
-// she is lost when she has been silent for longer than that, and is then dropped after the "Hide lost targets after" time
-const SILENT_STILL = 7 * 60 * 1000;
-const SILENT_MOVING = 2 * 60 * 1000;
-const MOVING = 2; // knots
 const TAP = 24; // pixels: a tap this close to a vessel's symbol is on that vessel
 
 const own = { lat: null, lon: null, fixAt: 0, heading: null, magnetic: null, cog: null, sog: null, depth: null, depthAt: 0, stw: null, stwAt: 0, windSpeed: null, windFrom: null, windAt: 0 };
@@ -92,6 +89,7 @@ const layer = {
   orientation: "COG",
   markers: [{ on: false, range: 0, bearing: 0 }, { on: false, range: 0, bearing: 0 }],
   // which marker the pointer is moving, or -1
+  // the marker that is being placed: from Adjust until Save, also with the menu closed, as on a Zeus3
   adjusting: -1,
   // own ship to scale, drawn on the shortest ranges, metres: her length and beam, and the radar's place behind the bow and to
   // starboard of her middle. The page's address gives those of the real boat: ?hull=length,beam,fromBow,starboard
@@ -177,7 +175,8 @@ function handle(update, who) {
   let boat = null;
   if (!mine) {
     boat = vessels.get(who) || { id: who, name: "", lat: null, lon: null, sog: null, cog: null, heading: null };
-    boat.seen = Date.now();
+    // one that says something for the first time, if not yet where she is
+    boat.seen ??= Date.now();
   }
   for (const { path = "", value } of update.values) {
     if (value === null || value === undefined) continue;
@@ -198,6 +197,7 @@ function handle(update, who) {
       boat.details = { ...boat.details, [path]: value };
     } else if (path === "navigation.position") {
       [boat.lat, boat.lon] = [value.latitude, value.longitude];
+      report(boat, Date.now(), update.timestamp);
       remember(boat);
     }
     else if (path === "navigation.courseOverGroundTrue") boat.cog = degrees(value);
@@ -444,10 +444,14 @@ function listed(onPicture) {
       vessels.delete(id);
       continue;
     }
-    const silent = now - boat.seen - ((boat.sog ?? 0) > MOVING * KNOT ? SILENT_MOVING : SILENT_STILL);
-    if (silent > layer.lost * 1000) continue;
-    boat.lost = silent > 0;
+    const lost = silence(boat, now);
+    if (lost > layer.lost) continue;
+    boat.lost = lost > 0;
     const sees = relative(boat);
+    // no symbol before her second report, and only her own speed and course in the list, as on a Zeus3
+    boat.acquiring = !acquired(boat);
+    if (boat.acquiring && (onPicture || layer.shown === 1)) continue;
+    if (boat.acquiring && sees) Object.assign(sees, { cpa: null, tcpa: null, past: false, danger: false });
     if (onPicture && layer.hideSlow && boat.sog !== null && boat.sog < limit && !sees?.danger) continue;
     if (layer.shown === 1 && !sees?.danger) continue;
     if (sees && (!layer.range || sees.range <= layer.range)) out.push({ boat, ...sees });
@@ -623,11 +627,11 @@ function drawHistory(c, pane, x, y, perMetre, boat) {
   c.restore();
 }
 
-/* The yellow corners a Zeus3 puts round the vessel under the cursor */
-function brackets(c, px, py) {
+/* The corners a Zeus3 puts round the vessel under the cursor, in her own colour: yellow when she is dangerous, else white */
+function brackets(c, px, py, colour) {
   c.save();
   c.globalAlpha = 1;
-  c.strokeStyle = "#ffd800";
+  c.strokeStyle = colour;
   c.lineWidth = 2;
   c.beginPath();
   for (const [sx, sy] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) {
@@ -655,7 +659,6 @@ function drawNumber(c, px, py, number, danger, size) {
 }
 
 function drawVessels(c, pane, x, y, perMetre) {
-  const stale = Date.now();
   const [plain, alarm] = [context.ink(), context.danger()];
   c.save();
   const line = Math.max(1, (pageHeight(c) / SYMBOL_HEIGHT) * 1.7);
@@ -674,16 +677,15 @@ function drawVessels(c, pane, x, y, perMetre) {
     const colour = danger ? alarm : plain;
     const [length, width, disc] = boat.target ? [0, 0, 18.7 * size] : symbol(c, boat);
     c.strokeStyle = c.fillStyle = colour;
-    c.globalAlpha = stale - boat.seen > 60 * 1000 ? 0.5 : 1;
     if (danger) {
-      c.globalAlpha *= 0.3;
+      c.globalAlpha = 0.3;
       c.beginPath();
       c.arc(px, py, disc, 0, 2 * Math.PI);
       c.fill();
-      c.globalAlpha = stale - boat.seen > 60 * 1000 ? 0.5 : 1;
+      c.globalAlpha = 1;
     }
     const motion = shownMotion(boat);
-    if (layer.otherCog && motion.cog !== null && motion.sog > 0.05) {
+    if (layer.otherCog && !boat.lost && motion.cog !== null && motion.sog > 0.05) {
       const course = rad(pane, motion.cog);
       const ahead = extension(layer.otherLength, motion.sog) * perMetre;
       // half as thick as our own, as on a Zeus3
@@ -701,14 +703,21 @@ function drawVessels(c, pane, x, y, perMetre) {
       c.arc(px, py, CIRCLE * size, 0, 2 * Math.PI);
       c.stroke();
       drawNumber(c, px, py, boat.name, danger, size);
-      if (layer.selected === boat.id) brackets(c, px, py);
+      if (layer.selected === boat.id) brackets(c, px, py, colour);
       continue;
     }
     // without a heading the symbol points the way she goes, or north
-    hull(c, px, py, rad(pane, (layer.orientation === "COG" ? (boat.cog ?? boat.heading) : (boat.heading ?? boat.cog)) ?? 0), length, width);
+    const nose = rad(pane, (layer.orientation === "COG" ? (boat.cog ?? boat.heading) : (boat.heading ?? boat.cog)) ?? 0);
+    hull(c, px, py, nose, length, width);
+    if (boat.lost) {
+      // a line through her, from ahead to starboard to astern to port, as long as she is (measured on a Zeus3)
+      const [a, r] = [nose + Math.PI / 4, length * 0.52];
+      c.moveTo(px + r * Math.sin(a), py - r * Math.cos(a));
+      c.lineTo(px - r * Math.sin(a), py + r * Math.cos(a));
+    }
     c.stroke();
     const echo = numbers.get(boat.id);
-    if (layer.selected && [boat.id, echo?.id].includes(layer.selected)) brackets(c, px, py);
+    if (layer.selected && [boat.id, echo?.id].includes(layer.selected)) brackets(c, px, py, colour);
     if (echo) {
       c.fillStyle = colour;
       c.beginPath();
@@ -736,9 +745,9 @@ function drawSafeRing(c, x, y, perMetre) {
 
 function drawMarkers(c, pane, x, y, perMetre) {
   c.save();
-  c.lineWidth = 1.5;
   layer.markers.forEach((marker, i) => {
     if (!marker.on) return;
+    c.lineWidth = Math.max(1, (pageHeight(c) / SYMBOL_HEIGHT) * MARKER_WIDTH[i === layer.adjusting ? "placing" : "saved"]);
     c.strokeStyle = MARKER_COLOURS[i];
     const radius = marker.range * perMetre;
     c.beginPath();
@@ -754,12 +763,18 @@ function drawMarkers(c, pane, x, y, perMetre) {
   c.restore();
 }
 
+/* Where the cursor stands: on the marker while that is being placed */
+function cursorPlace() {
+  return layer.adjusting >= 0 ? layer.markers[layer.adjusting] : layer.cursor;
+}
+
 /* A Zeus3's cursor: thin lines across the picture and an outlined cross; on a vessel her name in a bubble for a while */
 function drawCursor(c, pane, x, y, perMetre) {
   bubbles.delete(pane);
-  if (!layer.cursor) return;
-  const a = rad(pane, layer.cursor.bearing);
-  const [px, py] = [x + layer.cursor.range * perMetre * Math.sin(a), y - layer.cursor.range * perMetre * Math.cos(a)];
+  const cursor = cursorPlace();
+  if (!cursor) return;
+  const a = rad(pane, cursor.bearing);
+  const [px, py] = [x + cursor.range * perMetre * Math.sin(a), y - cursor.range * perMetre * Math.cos(a)];
   c.save();
   c.strokeStyle = context.ink() === "#000" ? "rgba(0, 0, 0, 0.55)" : "rgba(255, 255, 255, 0.55)";
   c.lineWidth = 1;
@@ -819,8 +834,12 @@ function bubble(c, pane, px, py, ...lines) {
 /* Everything of the layer that goes on the picture; the page calls it where it draws its own symbols */
 function draw(c, pane, x, y, perMetre) {
   if (!layer.on || !pane.geom) return;
-  // bearings are true: without a heading there is no telling where north stands
-  if (pane.heading === null) return;
+  // bearings are true: without a heading there is no telling where north stands. A Zeus3 then draws our own course line alone, on a
+  // ring whose 000 is at the top
+  if (pane.heading === null) {
+    if (!context.onChart()) drawOwnLines(c, pane, x, y, perMetre);
+    return;
+  }
   if (layer.safeRing && context.transmitting(pane)) drawSafeRing(c, x, y, perMetre);
   drawOwnLines(c, pane, x, y, perMetre);
   drawVessels(c, pane, x, y, perMetre);
@@ -869,12 +888,13 @@ function vesselBoxes() {
 function vesselBox({ boat, range, bearing, cpa, tcpa, danger, past }) {
   const none = "-";
   const distance = (metres) => (metres === null ? [none, "NM"] : length(metres));
-  const [rangeFigure, rangeUnit] = distance(range);
+  // with one report only a Zeus3 gives no range either (seen 2027-01-02)
+  const [rangeFigure, rangeUnit] = distance(boat.acquiring ? null : range);
   const [cpaFigure, cpaUnit] = distance(cpa);
   const ownRelative = unit();
   return (
     `<div class="ais${layer.selected === boat.id ? " selected" : ""}" data-boat="${escape(boat.id)}"><h4${danger ? ' class="danger"' : ""}>${say(boat.target ? "TRACKED TARGET" : "AIS VESSEL")}</h4>` +
-    `<p class="who"><span>${escape(boat.name || boat.id)}</span><span>${say(boat.lost ? "lost" : danger ? "danger" : "safe")}</span></p>` +
+    `<p class="who"><span>${escape(boat.name || boat.id)}</span><span>${say(boat.acquiring ? "acquiring" : boat.lost ? "lost" : danger ? "danger" : "safe")}</span></p>` +
     `<div class="grid">` +
     `${pair("SOG", shownMotion(boat).sog === null ? none : knots(shownMotion(boat).sog), "kn")}` +
     `${pair("COG", shownMotion(boat).cog === null ? none : courseText(shownMotion(boat).cog), ownRelative)}` +
@@ -944,19 +964,20 @@ function barHtml() {
 
 /* What the cursor stands on, in the box at the bottom left of the picture */
 function cursorHtml() {
-  if (!layer.cursor) return "";
-  const [figure, unitName] = length(layer.cursor.range);
+  const cursor = cursorPlace();
+  if (!cursor) return "";
+  const [figure, unitName] = length(cursor.range);
   const place =
     own.lat === null
       ? ""
       : (() => {
-          const east = layer.cursor.range * Math.sin(radians(layer.cursor.bearing));
-          const north = layer.cursor.range * Math.cos(radians(layer.cursor.bearing));
+          const east = cursor.range * Math.sin(radians(cursor.bearing));
+          const north = cursor.range * Math.cos(radians(cursor.bearing));
           const lat = own.lat + north / DEGREE;
           const lon = own.lon + east / (DEGREE * Math.cos(radians(own.lat)));
           return `<div>${dms(lat, "lat")}</div><div>${dms(lon, "lon")}</div>`;
         })();
-  return `${place}<div>${figure} ${unitName}, ${bearingText(layer.cursor.bearing)} ${unit()}</div>`;
+  return `${place}<div>${figure} ${unitName}, ${bearingText(cursor.bearing)} ${unit()}</div>`;
 }
 
 /* ---------- the vessel under the cursor ---------- */
@@ -1104,7 +1125,8 @@ function fitValues(bar) {
 function render(force) {
   if (!context) return;
   document.body.classList.toggle("layer", layer.on);
-  clearButton.hidden = !layer.on || !layer.cursor;
+  clearButton.hidden = !layer.on || !cursorPlace();
+  clearButton.textContent = say(layer.adjusting >= 0 ? "Save EBL/VRM" : "Clear cursor");
   updateDetails();
   // the chart has no data window of the radar, as on a Zeus3
   document.body.classList.toggle("layer-window", layer.on && layer.dataBar && !context.onChart());
@@ -1127,7 +1149,8 @@ function render(force) {
     const box = it.element.querySelector(".cursor");
     if (!box) continue;
     box.innerHTML = it === pane ? cursor : "";
-    box.hidden = it !== pane || !layer.cursor;
+    // without a heading neither cursor nor marker is on the picture
+    box.hidden = it !== pane || !cursorPlace() || it.heading === null;
   }
 }
 
@@ -1184,7 +1207,8 @@ function attach(pane) {
   box.addEventListener("click", (event) => event.stopPropagation());
   let dragging = false;
   pane.element.addEventListener("pointerdown", (event) => {
-    if (layer.adjusting >= 0 && !context.adjustOpen()) layer.adjusting = -1;
+    // the first touch only closes what lies over the picture
+    if (context.covered()) return;
     if (!layer.on || layer.adjusting < 0 || !pane.geom || pane.heading === null) return;
     if (event.target.closest(".zoom, .dials, .quick, .cursor")) return;
     dragging = true;
@@ -1198,7 +1222,6 @@ function attach(pane) {
   pane.element.addEventListener("click", (event) => {
     // the page used this tap to close a menu or a box
     if (event.defaultPrevented) return;
-    if (layer.adjusting >= 0 && !context.adjustOpen()) layer.adjusting = -1;
     if (!layer.on || layer.adjusting >= 0 || !pane.geom || pane.heading === null) return;
     // the way of the click, not its target's parents: a key in a box that was drawn again has none any more
     const keys = ["zoom", "dials", "quick", "cursor"];
@@ -1210,14 +1233,19 @@ function attach(pane) {
 /* ---------- what the page asks of the layer ---------- */
 
 /* The context: `window` and `bar` (the elements), `pane()` (the one on show), `panes()`, `facts(pane)` (the radar's settings as
-   words), `held()` (a button is down), `adjustOpen()` (the page where a marker is moved is open), `transmitting(pane)` */
+   words), `held()` (a button is down), `covered()` (a menu or a dial's settings are open), `placed()` (a marker was saved with the key on
+   the picture), `transmitting(pane)` */
 function start(given) {
   context = given;
   clearButton.id = "clear-cursor";
   clearButton.type = "button";
   clearButton.textContent = say("Clear cursor");
   clearButton.hidden = true;
-  clearButton.onclick = clearCursor;
+  clearButton.onclick = () => {
+    if (layer.adjusting < 0) return clearCursor();
+    adjust(-1);
+    context.placed();
+  };
   // on the plotter's screen: never over the bar below it, which is ours
   document.querySelector("main").append(clearButton);
   load();
@@ -1264,7 +1292,9 @@ function toggle(index) {
 function adjust(index) {
   if (layer.adjusting === index) return;
   layer.adjusting = index;
+  if (index >= 0) layer.cursor = layer.selected = null;
   layer.version++;
+  render(true);
 }
 
 const flip = (name) => {

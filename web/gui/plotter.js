@@ -354,7 +354,8 @@ function drawSectors(c, pane, x, y, half, colour) {
   const far = Math.hypot(c.canvas.width, c.canvas.height);
   c.save();
   c.strokeStyle = colour;
-  c.lineWidth = 1;
+  // as clear as on a Zeus3 (its pixels measured)
+  c.lineWidth = 1.5;
   c.setLineDash([]);
   for (const id of SECTORS) {
     const sector = pane.controls[id];
@@ -453,7 +454,6 @@ function scale(pane, width, height, x, y, pixels, range) {
     const toCircle = up * cos + Math.sqrt(Math.max(radius * radius - up * up * sin * sin, 0));
     return Math.min(toCircle, Math.abs(sin) > 1e-6 ? side / Math.abs(sin) : Infinity);
   };
-  c.strokeStyle = light() ? "#000" : "#ccc";
   c.fillStyle = ink;
   c.font = "16px Open Sans, Segoe UI, sans-serif";
   // where the bow and north stand on the screen, in degrees clockwise from the top
@@ -466,8 +466,10 @@ function scale(pane, width, height, x, y, pixels, range) {
     const [sin, cos] = [Math.sin(a), Math.cos(a)];
     const r = toScale(a);
     const long = degrees % 45 === 0;
-    // the North indicator of a Zeus3: a thicker mark at 000 (seen 2026-12-29), no letter
-    c.lineWidth = degrees === 0 && view.northIndicator && pane.heading !== null && !view.relativeBearings ? 3 : 1;
+    // every 45 degrees a thick white mark, the others thin; the North indicator of a Zeus3 is a still thicker one at 000, no letter
+    const indicator = degrees === 0 && view.northIndicator && pane.heading !== null && !view.relativeBearings;
+    c.strokeStyle = long ? ink : light() ? "#000" : "#ccc";
+    c.lineWidth = indicator ? 3.5 : long ? 2.2 : 1;
     c.beginPath();
     c.moveTo(x + r * sin, y - r * cos);
     c.lineTo(x + (r + (long ? BAND + 3 : BAND - 3)) * sin, y - (r + (long ? BAND + 3 : BAND - 3)) * cos);
@@ -508,7 +510,7 @@ function dial(letter, text, [from, to], green) {
   };
   const band = to > from ? `<path d="M${at(25.8, from)}A25.8 25.8 0 0 1 ${at(25.8, to)}" fill="none" stroke="${green ? "#118a11" : "#a8a8a8"}" stroke-width="5"/>` : "";
   // narrower letters, as the plotter's own, so that AUTO fits in the arc
-  const word = (x, anchor, what) => `<text transform="translate(${x} ${DIAL.y + 6}) scale(0.86 1)" fill="#b4b4b4" font-size="19" text-anchor="${anchor}">${what}</text>`;
+  const word = (x, anchor, what) => `<text transform="translate(${x} ${DIAL.y + 6}) scale(0.9 1)" fill="#d2d2d2" stroke="#000" stroke-width="4" stroke-linejoin="round" paint-order="stroke" font-size="20" text-anchor="${anchor}">${what}</text>`;
   return `<svg width="118" height="53" viewBox="0 0 118 53">
     <path d="M${at(28, 0)}L${at(21.7, 0)}A21.7 21.7 0 0 1 ${at(21.7, 1)}L${at(28, 1)}" fill="none" stroke="#a0a0a0" stroke-width="1.3"/>
     ${band}${word(DIAL.x - 35, "end", letter)}${word(DIAL.x + 1, "middle", text)}</svg>`;
@@ -569,6 +571,8 @@ function radar(id, name, type) {
     ranges: [],
     labels: {},
     legend: {},
+    // since when its reader gives no answer
+    silentSince: null,
     sectorShape: undefined,
   };
   it.radar = it;
@@ -611,8 +615,8 @@ function pane() {
     pressedControl = false;
     // for the plotter layer: this click puts no cursor
     if (slipped) return event.preventDefault();
-    // moving an EBL/VRM marker on the picture is no tap on it
-    if (plotterLayer.layer.adjusting >= 0 && !event.target.closest(".zoom, .dials, .quick")) return;
+    // moving an EBL/VRM marker on the picture is no tap on it; the first touch closes the menu, as on a Zeus3
+    if (plotterLayer.layer.adjusting >= 0 && !covered() && !event.target.closest(".zoom, .dials, .quick")) return;
     // the first tap on the picture itself only closes what is open, a menu or a dial's settings; the next one sets the cursor
     const radarMenu = !$("menu").hidden && !FROM_HEADER.includes(path[0]);
     if (!event.target.closest(PICTURE_KEYS) && (!$("menu").hidden || panes.some((other) => !other.element.querySelector(".quick").hidden))) {
@@ -656,6 +660,7 @@ const transparencyText = (v) => (Number(v) === 0 ? "Min" : Number(v) === TRANSPA
 function onChart(on) {
   if (view.chart === on) return;
   view.chart = on;
+  plotterLayer.adjust(-1);
   for (const it of slots) it.picture?.paint(echoColours(it));
   paper();
   // the chart has no data window: its room is the chart's
@@ -678,6 +683,8 @@ function zoom(it, step) {
 }
 
 async function set(it, control, body) {
+  // as on a Zeus3: a key for a radar that is not there does nothing
+  if (it.missing || it.lost) return;
   // a radar reports a change up to a second later: show the choice at once, so that one click is seen to work.
   // Not for power, which passes through states of its own.
   if (control !== "power") {
@@ -900,8 +907,8 @@ function size() {
     it.element.style.height = `${height}px`;
     // the corner texts shrink with a small picture
     it.element.style.setProperty("--k", above ? 1 : Math.max(0.5, Math.min(1, Math.min(width, height) / 750)));
-    // and the dials in a square one, where the bearing scale leaves less room beside it
-    it.element.style.setProperty("--dial", width < height * 1.1 ? 0.78 : 1);
+    // and the dials in a square one, where the bearing scale leaves less room beside it; alone on the page as far apart as on a Zeus3
+    it.element.style.setProperty("--dial", width < height * 1.1 ? (dual ? 0.78 : 0.94) : 1);
   }
 }
 
@@ -911,10 +918,10 @@ function show() {
     it.element.querySelector(".name").textContent = gone(it) ? say("Unknown Radar Scanner") : it.name;
     it.element.querySelector(".proof").textContent = gone(it) ? "" : it.note;
     const range = gone(it) ? NO_RANGE : value(it, "range");
-    const label = gone(it) ? "1/8 NM" : range ? rangeText(it, range) : "";
+    const label = gone(it) ? "12 NM" : range ? rangeText(it, range) : "";
     const [figure, unit] = label.split(" ");
     it.element.querySelector(".mode").innerHTML = `${say(["HU", "NU", "CU"][it.heading === null ? 0 : view.orientation])}<br>RM`;
-    it.element.querySelector(".range").innerHTML = figure ? `${figure}<small>${(unit || "").toUpperCase()}</small>` : "";
+    it.element.querySelector(".range").innerHTML = figure ? `${figure}<small>${unit === "m" ? "m" : (unit || "").toUpperCase()}</small>` : "";
     const dials = ["gain", "sea", "rain", ...(it.halo && !gone(it) ? ["mode"] : [])]
       .map((id) => {
         const letter = id === "mode" ? say("Mode") : id[0].toUpperCase();
@@ -1019,16 +1026,21 @@ function powerSaveSettings(it) {
   app.append(window_);
 }
 
+// milliseconds without an answer before a radar, or what the simulator says of its scenarios, counts as away: one answer missed is none
+const AWAY = 3000;
+
 async function poll(it) {
   try {
     const controls = await api(`/${it.id}/controls`);
-    it.controls = controls.controls || controls;
-    // the simulator was away and is back: it may be a newer one, with other controls
-    if (it.lost) restart();
+    // back after it was away: it may be a newer one, with other controls. Taken in where it stands: no radar starts the page again or
+    // closes a menu, as on a Zeus3 (owner 2027-01-02)
+    if (it.lost) await comeBack(it);
+    else it.controls = controls.controls || controls;
+    it.silentSince = null;
   } catch (error) {
-    it.lost = true;
-    it.controls = {};
-    it.pending = {};
+    it.silentSince ??= Date.now();
+    if (!it.lost && Date.now() - it.silentSince < AWAY) return;
+    Object.assign(it, { lost: true, paused: false, controls: {}, pending: {} });
   }
   // what was just chosen stays until the radar reports it, or has had time to and did not
   for (const [id, { body, until }] of Object.entries(it.pending)) {
@@ -1042,6 +1054,40 @@ async function poll(it) {
   const seen = JSON.stringify(it.controls);
   if (!held && seen !== it.seen && it === panes[active]?.radar && !$("menu").hidden) menu();
   if (!held) it.seen = seen;
+}
+
+/* What a radar is and can do, asked from its reader */
+async function learn(it) {
+  const capabilities = await api(`/${it.id}/capabilities`);
+  const controls = await api(`/${it.id}/controls`);
+  const type = typeOf((controls.controls || controls).modelName?.value || "");
+  const range = capabilities.controls.range;
+  return Object.assign(it, {
+    type,
+    // A or B where the radar has two ranges
+    name: /[AB]$/.test(it.id) ? `${type} ${it.id.slice(-1)}` : type,
+    halo: type.startsWith("Halo"),
+    note: PROVEN.includes(type) ? "" : "not verified",
+    ranges: range.validValues || capabilities.supportedRanges,
+    labels: range.descriptions || {},
+    definitions: capabilities.controls,
+    legend: capabilities.legend || {},
+    controls: controls.controls || controls,
+  });
+}
+
+/* A radar that was away: known anew, with an empty picture and new spokes */
+async function comeBack(it) {
+  await learn(it);
+  if (!it.lost) return; // another round was first
+  it.lost = false;
+  for (const on of panes.filter((each) => each.radar === it && each.socket)) {
+    on.picture?.clear();
+    on.picture?.paint(echoColours(on), on.legend.historyStart, on.legend);
+    const old = on.socket;
+    listen(on);
+    old.close();
+  }
 }
 
 /* The ships a Halo follows by itself; the simulated radar tells them once a turn */
@@ -1097,12 +1143,14 @@ function chooseScene(choice) {
   }
 }
 
+let scenesSilent = null; // since when no answer came
 async function askScenes(choice) {
   try {
     // text, so the browser sends it without asking first
     const options = choice ? { method: "POST", headers: { "Content-Type": "text/plain" }, body: JSON.stringify(choice) } : {};
     const answer = await fetch(SCENARIOS, options);
     scenes = answer.ok ? await answer.json() : null;
+    scenesSilent = null;
     // the bench saw a test running that this page did not know of yet
     if (choice && scenes?.confirmNeeded) {
       toConfirm = choice;
@@ -1112,6 +1160,8 @@ async function askScenes(choice) {
     // a choice made here, or (below) on another screen: the vessels of the old one go
     if (choice && "own" in choice) plotterLayer.forget(choice.own !== 0);
   } catch (error) {
+    scenesSilent ??= Date.now();
+    if (!choice && Date.now() - scenesSilent < AWAY) return;
     scenes = null;
   }
   // the menu is built again on a change of the choice only: a button replaced under the finger loses the tap
@@ -1393,6 +1443,14 @@ const POWERS = { 2: "Transmit", 3: "Starting", 1: "Standby", 0: "Off" };
 
 // the way from the main menu to the page on show
 let path = [];
+
+/* Something lies over the picture: a menu or a dial's settings. The next touch of the picture closes it and does nothing else */
+const covered = () => !$("menu").hidden || panes.some((it) => !it.element.querySelector(".quick").hidden);
+
+/* A marker was saved: the page where it is placed is left */
+function leaveMarker() {
+  if (String(path.at(-1)).startsWith("markerAdjust")) path.pop();
+}
 // the mouse button is down: nothing may be redrawn under it
 let held = false;
 
@@ -1735,7 +1793,8 @@ function zoneTick(it, id, text) {
 /* Every radar, as the plotter's Sources lists them, and the only place where one is chosen (owner 2026-12-22). The choice is
    for the picture in use only, the other keeps its own; the list stays open, Back leads to Transmit (as on a Zeus3) */
 function sources() {
-  if (offer) {
+  // a radar whose supply or reader is away: as a real one, below
+  if (offer && (panes[active].missing || !gone(panes[active]))) {
     return offer.models.flatMap((m) =>
       (m.ranges.length ? m.ranges : [""]).map((range) => {
         const id = `emu${m.serial}${range}`;
@@ -1749,7 +1808,7 @@ function sources() {
   const now = panes[active];
   return [
     ...all.filter((it) => !gone(it)).map((it) => item(it.name, it.note, () => choose(it), { className: it === now.radar ? "chosen" : "" })),
-    gone(now) && now.name ? item(`${say("(Invalid)")} ${now.name}`, "", () => {}, { className: "chosen" }) : null,
+    gone(now) && now.name ? item(invalid(now), "", () => {}, { className: "chosen" }) : null,
   ];
 }
 
@@ -1789,15 +1848,44 @@ function pick(model, id) {
   askOffer({ model, beside });
 }
 
-/* The radars there are, once the picked ones are among them */
-async function radarsThere() {
-  const models = offer ? offer.models.filter((m) => pickedModels(offer).includes(m.model)) : [];
-  const wanted = models.flatMap((m) => (m.ranges.length ? m.ranges : [""]).map((range) => `emu${m.serial}${range}`));
+/* The ids of the picked radars of an emulator */
+const pickedIds = () =>
+  (offer ? offer.models.filter((m) => pickedModels(offer).includes(m.model)) : []).flatMap((m) => (m.ranges.length ? m.ranges : [""]).map((range) => `emu${m.serial}${range}`));
+const idsOf = (list) => Object.keys(list?.radars || list || {}).sort();
+
+/* The radars there are. A page that comes back after another radar was picked waits for that one; else the page opens at once, and
+   `arrivals` takes in what comes later */
+async function radarsThere(wait) {
   for (let tries = 0; ; tries++) {
-    const list = await api("");
-    const ids = Object.keys(list.radars || list).sort();
-    if (tries > 40 || wanted.every((id) => ids.includes(id))) return ids;
+    const ids = idsOf(await api("").catch(() => null));
+    if (tries > (wait ? 40 : 3) || pickedIds().every((id) => ids.includes(id))) return ids;
     await new Promise((done) => setTimeout(done, 250));
+  }
+}
+
+/* A radar that came after the page opened: taken in where it stands, with the menu as it is */
+let arriving = false;
+async function arrivals() {
+  const known = (id) => all.some((it) => it.id === id);
+  if (arriving || editor || (!panes.some((it) => it.missing) && pickedIds().every(known))) return;
+  arriving = true;
+  try {
+    offer ??= await askOffer();
+    const fresh = idsOf(await api("")).filter((id) => !known(id));
+    for (const id of fresh) all.push(await learn(radar(id, "", "")));
+    if (!fresh.length) return;
+    fillSources(panes.length);
+    panes.forEach((it, i) => {
+      const there = radarOf(saved.sources[i]);
+      if (!there.missing) give(it, there);
+    });
+    place();
+    keepPages();
+    refresh();
+  } catch (error) {
+    // no answer now: the next round asks again
+  } finally {
+    arriving = false;
   }
 }
 
@@ -1811,8 +1899,8 @@ function views() {
 /* The radar with no supply, as the simulator has it: power off on both channels of the one antenna. The picture then says
    "No Radar" at once; "No Spoke Data" is an error of the radar, not a state (owner 2026-12-13). */
 const lost = (it) => value(it, "power") === 0;
-/* No radar to be heard, for whatever reason but the plotter's own Power off: a Zeus3 then shows an unknown scanner at 1/8 NM */
-const NO_RANGE = NM / 8;
+/* No radar to be heard, for whatever reason but the plotter's own Power off: a Zeus3 then shows an unknown scanner at 12 NM (seen 2027-01-02) */
+const NO_RANGE = 12 * NM;
 const gone = (it) => it.missing || it.lost || Boolean(scenes?.radarLost) || (lost(it) && !it.switchedOff);
 /* Both channels of the radar in use */
 /* A page of the installation: what is changed on it goes to the radar at once, as on a Zeus3; Save keeps it, Cancel puts back what there was */
@@ -1921,6 +2009,9 @@ function gearItem() {
   return row;
 }
 
+const invalid = (it) => (it.name ? `${say("(Invalid)")} ${it.name}` : "");
+const radarless = (it) => [item("Transmit", "", () => {}), to("Sources", "sources", invalid(it))];
+
 const PAGES = {
   home: () => [
     // the simple chart is for simulated radars: a real one is shown on a plotter with its own charts (owner 2026-12-24)
@@ -1938,6 +2029,7 @@ const PAGES = {
     ),
   // the radar's settings under the overlay, as a Zeus3 groups them on its chart
   radarOptions(it) {
+    if (gone(it)) return radarless(it);
     const power = value(it, "power");
     if (power !== 2 && power !== 3 && !saving(it))
       return [item("Transmit", "", () => set(it, "power", { value: 2 })), to("Sources", "sources", it.name), ...powerSave(it)];
@@ -1987,7 +2079,7 @@ const PAGES = {
     const power = value(it, "power");
     if (power === 0 && it.switchedOff) return [item("Transmit", "", () => powerOnAndTransmit(it)), to("Sources", "sources", it.name)];
     // as the Zeus3 has it for a radar that is gone: Transmit does nothing, the source is marked
-    if (gone(it)) return [item("Transmit", "", () => {}), to("Sources", "sources", it.name ? `${say("(Invalid)")} ${it.name}` : "")];
+    if (gone(it)) return radarless(it);
     // while Power Save runs an open menu has paused it: the menu is the one of a transmitting radar
     if (power !== 2 && power !== 3 && !saving(it)) {
       return [
@@ -2106,7 +2198,7 @@ const PAGES = {
     tick("Show data bar", plotterLayer.layer.dataBar, () => plotterLayer.flip("dataBar")),
     tick("Show tracked targets first", plotterLayer.layer.trackedFirst, () => plotterLayer.flip("trackedFirst")),
   ],
-  // the two markers: each on or off, and moved by dragging on the picture while Adjust is open
+  // the two markers: each on or off, and moved by a tap or dragging on the picture from Adjust until Save
   ebl: () => {
     const rows = [];
     plotterLayer.layer.markers.forEach((marker, i) => {
@@ -2124,9 +2216,8 @@ const PAGES = {
     return [
       item("Save EBL/VRM", "", () => {
         plotterLayer.adjust(-1);
-        path.pop();
+        leaveMarker();
       }),
-      absent("Drag on the picture", "moves the marker"),
     ];
   },
   orientation: (it) =>
@@ -2193,7 +2284,7 @@ const PAGES = {
   speedCourse: () => choices("motion", ["Absolute", "Relative"]),
   aisOrientation: () => choices("orientation", ["Heading", "COG"]),
   historyLength: () => choices("history", Object.keys(plotterLayer.HISTORY), "|history"),
-  radarSettings() {
+  radarSettings(it) {
     const shows = (text, key) => tick(text, view[key], () => (view[key] = !view[key]));
     return [
       shows("North indicator", "northIndicator"),
@@ -2216,6 +2307,12 @@ const PAGES = {
     ];
   },
   installation(it) {
+    // without a radar a Zeus3 greys all but the source (seen 2027-01-02)
+    if (gone(it))
+      return [
+        to("Radar source", "sources", invalid(it)),
+        ...["Radar status...", "Antenna setup...", "Adjust bearing alignment...", "Reset radar to factory defaults..."].map((text) => absent(text)),
+      ];
     return [
       to("Radar source", "sources", it.name),
       to("Radar status...", "status"),
@@ -2326,8 +2423,21 @@ function menuTitle(it, page, id) {
   return MENU_TITLES[page];
 }
 
+/* The pages that are the radar's: without it an open one falls back to the page above them, by itself, as a Zeus3's radar menu shrinks to
+   Transmit and Sources. The plotter's own pages, and a marker that is being placed, stay */
+const RADARS_OWN = new Set([
+  "advanced", "doppler", "dopplerSettings", "gain", "guardZones", "more", "palette", "sea", "seaMode", "sectors", "sector", "overlayAdjust", "overlayMore",
+  "overlayPalette", "transparency", "sidelobe", "orientation", "position", "threshold", "tracking", "zone", "trails", "adjust", "setting", "status", "aligning", "localIr",
+]);
+function withoutRadar(way) {
+  if (way.includes("ebl")) return way;
+  const first = way.findIndex((page) => RADARS_OWN.has(page.split(":")[0]));
+  return first < 0 ? way : way.slice(0, first);
+}
+
 function menu() {
   const it = panes[active];
+  if (gone(it)) path = withoutRadar(path);
   const [page, id] = (path[path.length - 1] || "main").split(":");
   if (page !== "adjust") it.draft = null;
   // left with Back: the next time Cancel puts back what is there then
@@ -3215,7 +3325,8 @@ async function start() {
     ink: () => (light() ? "#000" : "#fff"),
     danger: () => (view.chart ? PALETTES[0] : PALETTES[view.palette]).danger,
     range: () => (panes[active] ? value(panes[active], "range") : 0) || NM,
-    adjustOpen: () => !$("menu").hidden && String(path[path.length - 1]).startsWith("markerAdjust"),
+    covered,
+    placed: leaveMarker,
   });
   view.relativeBearings = plotterLayer.layer.bearings === "R";
   plotterLayer.showAis(view.ais);
@@ -3226,30 +3337,12 @@ async function start() {
   addEventListener("resize", fit);
   offer = await askOffer();
   if (asNew(offer?.madeNew)) return location.reload();
-  for (const id of await radarsThere()) {
-    const capabilities = await api(`/${id}/capabilities`);
-    const controls = await api(`/${id}/controls`);
-    const model = (controls.controls || controls).modelName?.value || "";
-    const type = typeOf(model);
-    // A or B where the radar has two ranges
-    const it = radar(id, /[AB]$/.test(id) ? `${type} ${id.slice(-1)}` : type, type);
-    const range = capabilities.controls.range;
-    it.ranges = range.validValues || capabilities.supportedRanges;
-    it.labels = range.descriptions || {};
-    it.definitions = capabilities.controls;
-    it.legend = capabilities.legend || {};
-    it.controls = controls.controls || controls;
-    all.push(it);
+  for (const id of await radarsThere(sessionStorage.getItem(PICKED) !== null)) {
+    // one that does not answer now is taken in later
+    await learn(radar(id, "", "")).then((it) => all.push(it)).catch(() => {});
   }
   slots = [pane(), pane()];
-  // a page's radar that is not there, or none at all: look again, and start over when it is
-  setInterval(async () => {
-    const wanted = panes.filter((it) => it.missing);
-    if (!wanted.length || editor) return;
-    const list = await api("").catch(() => ({}));
-    const ids = Object.keys(list.radars || list);
-    if (wanted.some((it) => (it.id ? ids.includes(it.id) : ids.length))) restart();
-  }, 2000);
+  setInterval(arrivals, 2000);
   let picked = null;
   try {
     picked = JSON.parse(sessionStorage.getItem(PICKED));
@@ -3268,12 +3361,15 @@ async function start() {
     const it = own().find((other) => other.id === picked.id);
     if (it) choose(it);
   }
-  if (offer) {
-    setInterval(async () => {
-      const is = await askOffer();
-      if (is && (String(pickedModels(is).sort()) !== String(pickedModels(offer).sort()) || is.resets !== offer.resets || is.madeNew !== offer.madeNew)) restart();
-    }, 1000);
-  }
+  setInterval(async () => {
+    const is = offer && (await askOffer());
+    if (!is) return;
+    const other = String(pickedModels(is).sort()) !== String(pickedModels(offer).sort()) || is.resets !== offer.resets || is.madeNew !== offer.madeNew;
+    // a new training starts every plotter as new, and a radar picked or reset here was asked for here: at once. What another window
+    // did waits until nothing is open on this one
+    const asked = (is.madeNew && is.madeNew !== offer.madeNew) || sessionStorage.getItem(PICKED) !== null;
+    if (other && (asked || ($("menu").hidden && !app.querySelector(":scope > .window")))) restart();
+  }, 1000);
   for (const it of all) {
     await poll(it);
   }
@@ -3287,7 +3383,9 @@ async function start() {
   const open = (page) => {
     const same = !$("menu").hidden && (FROM_HEADER.includes(path[0]) ? path[0] : undefined) === page;
     $("menu").hidden = same;
-    path = page ? [page] : [];
+    // while a marker is being placed the menu has only its Save, as on a Zeus3
+    const placing = plotterLayer.layer.adjusting;
+    path = page ? [page] : placing >= 0 ? ["more", "ebl", `markerAdjust:${placing}`] : [];
     pauseWithMenu();
     if (!same && panes.length) menu();
   };
