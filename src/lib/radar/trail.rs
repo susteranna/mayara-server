@@ -244,7 +244,7 @@ impl TrailBuffer {
             return;
         }
 
-        self.update_trail_position(range, data.len());
+        self.update_trail_position(range, data.len(), crate::navdata::get_radar_position());
 
         let max_trail_value = (self.trail_length_ms / self.rotation_speed_ms) as u8;
 
@@ -292,7 +292,12 @@ impl TrailBuffer {
         }
     }
 
-    fn update_trail_position(&mut self, range: u32, data_length: usize) {
+    fn update_trail_position(
+        &mut self,
+        range: u32,
+        data_length: usize,
+        position: Option<GeoPosition>,
+    ) {
         // When position changes the trail image is not moved, only the pointer to the center
         // of the image (offset) is changed.
         // So we move the image around within the m_trails.true_trails buffer (by moving the pointer).
@@ -336,7 +341,7 @@ impl TrailBuffer {
             self.zoom_true_trails(zoom_factor);
         }
 
-        if let Some(position) = crate::navdata::get_radar_position() {
+        if let Some(position) = position {
             // Did the ship move? No, return.
             if self.position == position {
                 return;
@@ -375,6 +380,10 @@ impl TrailBuffer {
                     shift.lat,
                     shift.lon
                 );
+                // The shift saturates at an i16, so what is left over is no
+                // rounding fraction: carried on, it would reset the trails at
+                // every next position until it is used up.
+                self.position_difference = GeoPosition { lat: 0., lon: 0. };
                 self.clear();
                 return;
             }
@@ -871,5 +880,20 @@ mod tests {
         assert_eq!(buffer.true_trails[[center + 10, center + 10]], 7);
         assert_eq!(buffer.true_trails[[center - 10, center - 6]], 9);
         assert_eq!(buffer.true_trails[[center + 5, center + 5]], 0);
+    }
+
+    /// The first position is a jump from 0, 0: it resets the trails once, and
+    /// leaves nothing that resets them again at the positions after it.
+    #[test]
+    fn a_large_movement_resets_the_trails_once() {
+        const RANGE: u32 = 1852;
+        let mut buffer = trail_buffer();
+        buffer.update_trail_position(RANGE, 1024, Some(GeoPosition::new(10., 20.)));
+
+        buffer.true_trails.fill(1);
+        buffer.update_trail_position(RANGE, 1024, Some(GeoPosition::new(10.0001, 20.)));
+        assert!(buffer.true_trails.iter().all(|&trail| trail == 1));
+        assert!(buffer.position_difference.lat.abs() < 1.);
+        assert!(buffer.position_difference.lon.abs() < 1.);
     }
 }
