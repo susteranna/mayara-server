@@ -290,7 +290,7 @@ body.layer #layer-bar .pos { font-size: 20px; line-height: 30px; }
 #menu button.gear { display: flex; align-items: center; justify-content: flex-end; gap: 14px; }
 #menu button.gear svg { flex: none; }
 #layer-window .ais:not(.empty) { cursor: pointer; }
-#clear-cursor { position: fixed; right: 0; bottom: 0; z-index: 4; min-height: 56px; padding: 0 28px; font-size: 22px; background: #c9ccd0; color: #000; }
+#clear-cursor { position: absolute; right: 0; bottom: max(0px, calc(100% - var(--side, 100%))); z-index: 4; min-height: 56px; padding: 0 28px; font-size: 22px; background: #c9ccd0; color: #000; }
 #clear-cursor[hidden], #app:has(#menu:not([hidden])) #clear-cursor { display: none; }
 .window .upright { width: 190px; display: flex; flex-direction: column; align-items: center; background: #3a444d; padding: 8px 0 4px; }
 .window .upright button { width: 56px; height: 56px; border-radius: 28px; font-size: 32px; background: none; border: 2px solid #aaa; }

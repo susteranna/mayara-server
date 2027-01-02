@@ -1218,7 +1218,8 @@ function start(given) {
   clearButton.textContent = say("Clear cursor");
   clearButton.hidden = true;
   clearButton.onclick = clearCursor;
-  document.getElementById("app").append(clearButton);
+  // on the plotter's screen: never over the bar below it, which is ours
+  document.querySelector("main").append(clearButton);
   load();
   context.window.addEventListener("click", (event) => {
     const mark = event.target.closest("[data-marker]");
