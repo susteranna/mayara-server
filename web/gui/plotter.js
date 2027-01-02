@@ -1129,6 +1129,7 @@ async function askScenes(choice) {
   naturalShown = scenes?.natural;
   pausedByTrainer(Boolean(scenes?.paused));
   plotterOfTrainer(scenes?.plotter);
+  shipsOfTrainer(scenes?.ships);
   programme(scenes?.programme);
   sceneNote();
   for (const it of panes) {
@@ -1142,6 +1143,20 @@ function plotterOfTrainer(name) {
   if (wanted === trainersPlotter) return;
   trainersPlotter = wanted;
   if (wanted && wanted !== view.plotter) choosePlotter(wanted);
+  refresh();
+}
+
+/* The trainer puts the advised settings of Settings > Vessels on every page: once for each time they ask, so that a trainee can change them again */
+const ADVISED = "plotter.advised";
+function shipsOfTrainer(asked) {
+  if (!asked?.stamp || kept(ADVISED) === String(asked.stamp)) return;
+  try {
+    localStorage.setItem(ADVISED, String(asked.stamp));
+  } catch (error) {
+    // without storage it would come back each second
+    return;
+  }
+  plotterLayer.apply(plotterLayer.advised(asked));
   refresh();
 }
 

@@ -48,6 +48,14 @@ const TAP = 24; // pixels: a tap this close to a vessel's symbol is on that vess
 
 const own = { lat: null, lon: null, fixAt: 0, heading: null, magnetic: null, cog: null, sog: null, depth: null, depthAt: 0, stw: null, stwAt: 0, windSpeed: null, windFrom: null, windAt: 0 };
 const vessels = new Map();
+/* What a trainer can put back on every trainee's page; the two limits differ between inland water and the sea */
+export const advised = ({ cpa, tcpa }) => ({
+  ownCog: true, ownHeading: false, ownLength: "10 min", otherCog: true, otherLength: "10 min",
+  orientation: "COG", motion: "Absolute", history: "3 min", range: 0, shown: 0, mostTracked: 10, most: 0, hideSlow: 0, lost: 10,
+  cpa: CPA_STEPS.includes(cpa) ? cpa : CPA_STEPS[0],
+  tcpa: TCPA_STEPS.includes(tcpa) ? tcpa : TCPA_STEPS[0],
+});
+
 const layer = {
   // a plotter always shows the vessels and the data; off only where this browser was told so
   on: true,
@@ -62,7 +70,7 @@ const layer = {
   lost: LOST_STEPS[0],
   shown: 0,
   most: 0,
-  mostTracked: 0,
+  mostTracked: 10,
   // the radar data window (a Zeus3 calls it "Show data bar") and the safe ring, a disc of the CPA limit while transmitting
   dataBar: true,
   // tracked targets above the AIS vessels in the boxes
@@ -70,18 +78,18 @@ const layer = {
   safeRing: false,
   // how bearings are shown: "auto" (°T/°M: magnetic when the variation is known) or "R" (from the bow)
   bearings: "auto",
-  // the extension lines, off with these lengths on a Zeus3 after Restore defaults
-  ownCog: false,
+  // the extension lines. Our choice, as are the 10 tracked targets and the symbols along the course: a Zeus3 has the lines off after Restore defaults
+  ownCog: true,
   ownHeading: false,
-  ownLength: "1 nm",
-  otherCog: false,
-  otherLength: "2 min",
+  ownLength: "10 min",
+  otherCog: true,
+  otherLength: "10 min",
   history: "3 min",
   // our own MMSI, typed in this browser: her AIS report is not a target ("" is none)
   mmsi: "",
   // "Absolute" or "Relative" (to our own movement), and which way an AIS symbol points: "COG" or "Heading"
   motion: "Absolute",
-  orientation: "Heading",
+  orientation: "COG",
   markers: [{ on: false, range: 0, bearing: 0 }, { on: false, range: 0, bearing: 0 }],
   // which marker the pointer is moving, or -1
   adjusting: -1,
@@ -117,6 +125,8 @@ function load() {
     if (!(saved.v >= 2)) [saved.lost, saved.safeRing] = [];
     // before 2026-12-25 the time to closest approach started at 30 minutes
     if (!(saved.v >= 3)) delete saved.tcpa;
+    // before 2027-01-02 these started as on a Zeus3 from the factory
+    if (!(saved.v >= 5)) for (const name of ["mostTracked", "orientation", "ownLength", "otherLength", ...EXTENSION_TICKS]) delete saved[name];
     if (typeof saved.on === "boolean") layer.on = saved.on;
     if (HIDE_STEPS.includes(saved.hideSlow)) layer.hideSlow = saved.hideSlow;
     for (const [name, steps] of [["cpa", CPA_STEPS], ["tcpa", TCPA_STEPS], ["range", RANGE_STEPS], ["lost", LOST_STEPS], ["shown", SHOWN_STEPS], ["most", MOST_STEPS], ["mostTracked", MOST_STEPS]]) {
@@ -147,7 +157,7 @@ function load() {
 function save() {
   try {
     const { on, hideSlow, cpa, tcpa, range, lost, shown, most, mostTracked, dataBar, trackedFirst, safeRing, bearings, ownCog, ownHeading, ownLength, otherCog, otherLength, history, mmsi, motion, orientation, hull, boat } = layer;
-    const kept = { v: 4, on, hideSlow, cpa, tcpa, range, lost, shown, most, mostTracked, dataBar, trackedFirst, safeRing, bearings, ownCog, ownHeading, ownLength, otherCog, otherLength, history, mmsi, motion, orientation, hull, boat };
+    const kept = { v: 5, on, hideSlow, cpa, tcpa, range, lost, shown, most, mostTracked, dataBar, trackedFirst, safeRing, bearings, ownCog, ownHeading, ownLength, otherCog, otherLength, history, mmsi, motion, orientation, hull, boat };
     localStorage.setItem(STORE, JSON.stringify(kept));
   } catch (error) {
     // storage may be absent or refuse
@@ -156,7 +166,7 @@ function save() {
 
 /* As a new plotter at the next start, the size of the boat too */
 function startNew() {
-  localStorage.setItem(STORE, JSON.stringify({ v: 4 }));
+  localStorage.setItem(STORE, JSON.stringify({ v: 5 }));
 }
 
 /* ---------- own ship and the vessels, from the Signal K stream ---------- */
