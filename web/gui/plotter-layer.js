@@ -202,6 +202,10 @@ function remember(boat) {
   if (boat.lat === null || boat.lat === undefined) return;
   const now = Date.now();
   boat.trail = (boat.trail || []).filter(([at]) => now - at <= HISTORY["30 min"] * 1000);
+  // further than she can have sailed since: a scenario began again or went on at another moment, and she starts a new trail
+  const [then, lat, lon] = boat.trail.at(-1) ?? [now, boat.lat, boat.lon];
+  const moved = Math.hypot(boat.lat - lat, (boat.lon - lon) * Math.cos(radians(lat))) * 60 * NM;
+  if (moved > 100 + ((now - then) / 1000) * (5 + 1.5 * (boat.sog ?? 0))) boat.trail = [];
   boat.trail.push([now, boat.lat, boat.lon]);
 }
 
