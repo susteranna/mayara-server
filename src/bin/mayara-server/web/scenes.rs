@@ -2,11 +2,8 @@
 //! machine (scenes on 127.0.0.1:3042, itself closed to the network). The radar
 //! page asks here, so that it works from a tablet as well.
 
-use std::{
-    io::ErrorKind,
-    sync::atomic::{AtomicU64, Ordering},
-    time::Duration,
-};
+use portable_atomic::AtomicU64;
+use std::{io::ErrorKind, sync::atomic::Ordering, time::Duration};
 
 use axum::{
     Router,
