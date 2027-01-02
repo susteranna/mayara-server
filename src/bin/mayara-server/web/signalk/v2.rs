@@ -1,6 +1,6 @@
 use axum::{
     Error, Json,
-    extract::{self, Path, Query, State},
+    extract::{self, ConnectInfo, Path, Query, State},
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -27,7 +27,7 @@ use utoipa_swagger_ui::{Config as SwaggerConfig, SwaggerUi};
 
 use crate::web::{signalk::diagnostics, spokes_handler};
 
-use super::super::{Message, Web, WebSocket, WebSocketUpgrade};
+use super::super::{Client, Message, Web, WebSocket, WebSocketUpgrade};
 use mayara::{
     Brand, Expectation, InterfaceApi, NetworkCheck,
     config::{Consent, KnownRadar, SettingsStorage},
@@ -1532,6 +1532,8 @@ fn control_needs_persistence(id: ControlId) -> bool {
             | ControlId::ExclusionRect4
             | ControlId::UserName
             | ControlId::AutoStandby
+            // Kept by mayara for a radar that it aligns itself
+            | ControlId::BearingAlignment
     )
 }
 
@@ -1670,6 +1672,7 @@ async fn control_stream_docs() {}
 
 async fn control_stream_handler(
     State(state): State<Web>,
+    ConnectInfo(client): ConnectInfo<Client>,
     Query(params): Query<SignalKWebSocket>,
     ws: WebSocketUpgrade,
 ) -> Response {
@@ -1717,12 +1720,20 @@ async fn control_stream_handler(
         ws.permessage_deflate()
     };
     ws.on_upgrade(move |socket| {
-        ws_signalk_delta_shim(socket, subscribe, send_cached_values, radars, shutdown_tx)
+        ws_signalk_delta_shim(
+            socket,
+            client,
+            subscribe,
+            send_cached_values,
+            radars,
+            shutdown_tx,
+        )
     })
 }
 
 async fn ws_signalk_delta_shim(
     mut socket: WebSocket,
+    client: Client,
     subscribe: Subscribe,
     send_cached_values: bool,
     radars: SharedRadars,
@@ -1730,6 +1741,7 @@ async fn ws_signalk_delta_shim(
 ) {
     if let Err(e) = ws_signalk_delta(
         &mut socket,
+        client,
         subscribe,
         send_cached_values,
         radars,
@@ -1748,6 +1760,7 @@ async fn ws_signalk_delta_shim(
 ///
 async fn ws_signalk_delta(
     socket: &mut WebSocket,
+    client: Client,
     subscribe: Subscribe,
     send_cached_values: bool,
     radars: SharedRadars,
@@ -1885,7 +1898,9 @@ async fn ws_signalk_delta(
                     Some(Ok(message)) => {
                         match message {
                             Message::Text(message) => {
-                                handle_client_request(socket, message.as_str(), &mut subscriptions, &radars, reply_tx.clone(), &mut meta_radar_data_sent, &mut raised_error_alarms).await;
+                                if !take_delta(message.as_str(), client) {
+                                    handle_client_request(socket, message.as_str(), &mut subscriptions, &radars, reply_tx.clone(), &mut meta_radar_data_sent, &mut raised_error_alarms).await;
+                                }
                             },
                             _ => {
                                 log::debug!("Dropping unexpected message {:?}", message);
@@ -2058,6 +2073,25 @@ fn control_value_from_put(put: PutBody) -> Result<RadarControlValue, serde_json:
 // }
 //
 
+/// Takes a Signal K delta rather than a request: navigation from the chart
+/// plotter that started us. Sent every second or so, so it is neither logged
+/// at info nor answered, as Signal K servers do not answer deltas.
+fn take_delta(message: &str, client: Client) -> bool {
+    let Ok(delta) = serde_json::from_str::<Value>(message) else {
+        return false;
+    };
+    if delta.get("updates").is_none() {
+        return false;
+    }
+    // The plotter runs on this computer; another that uses a shared mayara may
+    // not tell it where the boat is.
+    if client.is_local() {
+        let outcome = mayara::navdata::apply_parent_delta(&delta);
+        log::trace!("Delta from client: {outcome:?}");
+    }
+    true
+}
+
 async fn handle_client_request(
     socket: &mut WebSocket,
     message: &str,
@@ -2067,17 +2101,6 @@ async fn handle_client_request(
     meta_sent: &mut HashSet<String>,
     raised_error_alarms: &mut HashSet<String>,
 ) {
-    // A Signal K delta rather than a request: navigation from the chart
-    // plotter that started us. Sent every second or so, so it is neither
-    // logged at info nor answered, as Signal K servers do not answer deltas.
-    if let Ok(delta) = serde_json::from_str::<Value>(message)
-        && delta.get("updates").is_some()
-    {
-        let outcome = mayara::navdata::apply_parent_delta(&delta);
-        log::trace!("Delta from client: {outcome:?}");
-        return;
-    }
-
     log::info!("Stream request: {}", message);
 
     let stream_request = serde_json::from_str::<StreamRequest>(message);
@@ -2205,15 +2228,7 @@ async fn handle_control_request(
             }
 
             // Save persistence for controls that need it
-            if result.is_ok()
-                && matches!(
-                    control_value.id,
-                    ControlId::GuardZone1
-                        | ControlId::GuardZone2
-                        | ControlId::UserName
-                        | ControlId::AutoStandby
-                )
-            {
+            if result.is_ok() && control_needs_persistence(control_value.id) {
                 radars.save_persistence(&radar.key());
             }
 
@@ -2471,6 +2486,32 @@ mod tests {
             radar_ip_address: Ipv4Addr::new(10, 56, 0, 24),
             replay: false,
         }
+    }
+
+    /// Nothing but mayara's settings remembers the alignment of a radar that
+    /// has no such setting, so a client's change has to be saved at once.
+    #[test]
+    fn a_changed_alignment_is_saved() {
+        assert!(control_needs_persistence(ControlId::BearingAlignment));
+        assert!(!control_needs_persistence(ControlId::Gain));
+    }
+
+    /// A tablet that uses a mayara which a chart plotter shares must not move
+    /// the boat; the plotter itself may.
+    #[test]
+    fn only_this_computer_sends_the_navigation() {
+        let client = |ip: &str| Client((ip.parse::<std::net::IpAddr>().unwrap(), 40000).into());
+        let delta = r#"{"updates":[{"values":[{"path":"navigation.position",
+            "value":{"latitude":53.2,"longitude":5.4}}]}]}"#;
+        mayara::navdata::enable_parent_feed();
+
+        assert!(take_delta(delta, client("::ffff:192.168.1.20")));
+        assert_eq!(mayara::navdata::get_position(), (None, None));
+        assert!(take_delta(delta, client("::ffff:127.0.0.1")));
+        assert_eq!(mayara::navdata::get_position(), (Some(53.2), Some(5.4)));
+
+        let request = r#"{"context":"vessels.self","subscribe":[]}"#;
+        assert!(!take_delta(request, client("127.0.0.1")));
     }
 
     /// The status carries this server's clock, which stamps the spokes, so a

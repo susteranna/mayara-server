@@ -26,6 +26,17 @@ pub(crate) struct Command {
     /// Whether this is an HD radar, which keeps the gain a user sets in
     /// another message than the other RD radars.
     pub(super) hd: bool,
+    /// Whether this is a Cyclone, which takes some commands of its own in
+    /// place of a Quantum's.
+    cyclone: bool,
+    /// Which of a dual range radar's two ranges this sender commands.
+    channel: u8,
+    /// The dual range command that went out since this was last taken, on or
+    /// off. A request that fails after it still changed the radar.
+    pub(super) sent_dual_range: Option<bool>,
+    /// How many more datagrams go out before sending fails.
+    #[cfg(test)]
+    pub(super) fails_after: Option<usize>,
 }
 
 impl Command {
@@ -37,7 +48,43 @@ impl Command {
             sock: None,
             unicast_mode: unicast,
             hd: false,
+            cyclone: false,
+            channel: match model {
+                BaseModel::RD => rd::CHANNEL_A,
+                BaseModel::Quantum => quantum::CHANNEL_A,
+            },
+            sent_dual_range: None,
+            #[cfg(test)]
+            fails_after: None,
         }
+    }
+
+    /// The sender for the second range of a dual range radar: an HD radar,
+    /// or a Cyclone.
+    pub(crate) fn new_range_b(info: RadarInfo, model: BaseModel, unicast: bool) -> Self {
+        let sender = Command::new(info, model, unicast);
+        match model {
+            BaseModel::RD => Command {
+                hd: true,
+                channel: rd::CHANNEL_B,
+                ..sender
+            },
+            BaseModel::Quantum => Command {
+                cyclone: true,
+                channel: quantum::CHANNEL_B,
+                ..sender
+            },
+        }
+    }
+
+    /// Switch the radar between one range and two.
+    pub(crate) async fn set_dual_range(&mut self, on: bool) -> Result<(), RadarError> {
+        let frame = match self.model {
+            BaseModel::RD => rd::dual_range_frame(on),
+            BaseModel::Quantum => quantum::dual_range_frame(on),
+        };
+        log::info!("{}: Send command {:02X?}", self.key, frame);
+        self.send(&frame).await
     }
 
     /// Use a caller-provided, already-connected socket for sending instead
@@ -54,6 +101,10 @@ impl Command {
 
     pub(crate) fn set_hd(&mut self) {
         self.hd = true;
+    }
+
+    pub(crate) fn set_cyclone(&mut self) {
+        self.cyclone = true;
     }
 
     async fn start_socket(&mut self) -> Result<(), RadarError> {
@@ -94,6 +145,13 @@ impl Command {
     }
 
     pub async fn send(&mut self, message: &[u8]) -> Result<(), RadarError> {
+        #[cfg(test)]
+        if let Some(left) = &mut self.fails_after {
+            if *left == 0 {
+                return Err(RadarError::Io(std::io::Error::other("made to fail")));
+            }
+            *left -= 1;
+        }
         if self.sock.is_none() {
             if self.unicast_mode {
                 // Unicast topology, shared socket not yet available: drop the

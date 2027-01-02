@@ -21,6 +21,75 @@ pub(crate) fn new(
     args: &Cli,
     model: BaseModel,
 ) -> SharedControls {
+    build(
+        radar_id,
+        sk_client_tx,
+        args,
+        model,
+        Modes::OfItsModel,
+        false,
+        model == BaseModel::Quantum,
+    )
+}
+
+/// The controls of a Cyclone known as one by its beacon. Its picture is sent
+/// as the radar gives it, so it has no image resolution to choose.
+pub(crate) fn new_cyclone(
+    radar_id: String,
+    sk_client_tx: tokio::sync::broadcast::Sender<SignalKDelta>,
+    args: &Cli,
+) -> SharedControls {
+    build(
+        radar_id,
+        sk_client_tx,
+        args,
+        BaseModel::Quantum,
+        Modes::Cyclone,
+        false,
+        false,
+    )
+}
+
+/// The controls of the second range of a dual range radar, an HD radar or
+/// a Cyclone: only what a range has of its own. What the radar has once, such
+/// as its bearing alignment, is set on the first range. `resampled` is
+/// whether mayara resamples its picture, as it does the first range's.
+pub(crate) fn new_range_b(
+    radar_id: String,
+    sk_client_tx: tokio::sync::broadcast::Sender<SignalKDelta>,
+    args: &Cli,
+    model: BaseModel,
+    resampled: bool,
+) -> SharedControls {
+    // Of the Quantums only a Cyclone has a second range
+    build(
+        radar_id,
+        sk_client_tx,
+        args,
+        model,
+        Modes::Cyclone,
+        true,
+        resampled,
+    )
+}
+
+/// Which preset modes a Quantum is given: its own four, or the three of a
+/// Cyclone. An RD has none.
+#[derive(Clone, Copy, PartialEq)]
+enum Modes {
+    OfItsModel,
+    Cyclone,
+}
+
+fn build(
+    radar_id: String,
+    sk_client_tx: tokio::sync::broadcast::Sender<SignalKDelta>,
+    args: &Cli,
+    model: BaseModel,
+    modes: Modes,
+    is_range_b: bool,
+    resampled: bool,
+) -> SharedControls {
     let mut controls = HashMap::new();
 
     new_string(ControlId::UserName).build(&mut controls);
@@ -35,17 +104,23 @@ pub(crate) fn new(
         .unwrap()
         .set_string(model.to_string());
 
-    new_numeric(ControlId::BearingAlignment, -180., 180.)
-        .wire_scale_factor(10., true)
-        .wire_offset(-1.)
-        .wire_units(Units::Degrees)
-        .build(&mut controls);
     new_auto(ControlId::Gain, 0., 100., HAS_AUTO_NOT_ADJUSTABLE).build(&mut controls);
-    new_list(
-        ControlId::InterferenceRejection,
-        interference_rejection_levels(model),
-    )
-    .build(&mut controls);
+    if !is_range_b {
+        new_numeric(ControlId::BearingAlignment, -180., 180.)
+            .wire_scale_factor(10., true)
+            .wire_offset(-1.)
+            .wire_units(Units::Degrees)
+            .build(&mut controls);
+    }
+    // An HD radar has one interference rejection; a Cyclone, the only
+    // Quantum with a second range, one for each range.
+    if !is_range_b || model == BaseModel::Quantum {
+        new_list(
+            ControlId::InterferenceRejection,
+            interference_rejection_levels(model),
+        )
+        .build(&mut controls);
+    }
 
     new_numeric(ControlId::Rain, 0., 100.)
         .has_enabled()
@@ -53,59 +128,70 @@ pub(crate) fn new(
 
     match model {
         BaseModel::Quantum => {
-            new_list(
-                ControlId::Mode,
-                &["Harbor", "Coastal", "Offshore", "Weather"],
-            )
-            .build(&mut controls);
+            if modes == Modes::Cyclone {
+                let labels = super::protocol::CYCLONE_PRESETS.map(|(label, _)| label);
+                new_list(ControlId::Mode, &labels).build(&mut controls);
+            } else {
+                new_list(
+                    ControlId::Mode,
+                    &["Harbor", "Coastal", "Offshore", "Weather"],
+                )
+                .build(&mut controls);
+            }
             new_list(ControlId::TargetExpansion, &["Off", "On"]).build(&mut controls);
             new_auto(ControlId::ColorGain, 0., 100., HAS_AUTO_NOT_ADJUSTABLE).build(&mut controls);
             new_list(ControlId::MainBangSuppression, &["Off", "On"]).build(&mut controls);
-            new_sector(ControlId::NoTransmitSector1, 0., 359.)
-                .wire_scale_step(0.1)
-                .has_enabled()
-                .wire_units(Units::Degrees)
-                .build(&mut controls);
-            new_sector(ControlId::NoTransmitSector2, 0., 359.)
-                .wire_scale_step(0.1)
-                .has_enabled()
-                .wire_units(Units::Degrees)
-                .build(&mut controls);
+            if !is_range_b {
+                new_sector(ControlId::NoTransmitSector1, 0., 359.)
+                    .wire_scale_step(0.1)
+                    .has_enabled()
+                    .wire_units(Units::Degrees)
+                    .build(&mut controls);
+                new_sector(ControlId::NoTransmitSector2, 0., 359.)
+                    .wire_scale_step(0.1)
+                    .has_enabled()
+                    .wire_units(Units::Degrees)
+                    .build(&mut controls);
+                // An RD has no factory reset; LightHouse offers it on a Quantum only
+                new_button(ControlId::RestoreDefaults).build(&mut controls);
+            }
             new_numeric(ControlId::SeaClutterCurve, 1., 2.).build(&mut controls);
-            let labels = super::protocol::QUANTUM_RESOLUTIONS.map(|(label, _)| label);
-            new_list(ControlId::ImageResolution, &labels)
-                .applied_by_mayara()
-                .build(&mut controls);
-            // An RD has no factory reset; LightHouse offers it on a Quantum only
-            new_button(ControlId::RestoreDefaults).build(&mut controls);
+            if resampled {
+                let labels = super::protocol::QUANTUM_RESOLUTIONS.map(|(label, _)| label);
+                new_list(ControlId::ImageResolution, &labels)
+                    .applied_by_mayara()
+                    .build(&mut controls);
+            }
         }
         BaseModel::RD => {
-            // The scanner's "Heater hour count": lifetime magnetron heater time,
-            // standby and transmit summed, as a u16 in tenths of an hour.
-            // Confirmed against an E120 self-test screen showing 2792.3 h for a
-            // wire value of 27923.
-            new_numeric(ControlId::OperatingTime, 0., 6553.5)
-                .read_only(true)
-                .wire_scale_step(0.1)
-                .wire_units(Units::Hours)
-                .build(&mut controls);
-            new_numeric(ControlId::MagnetronCurrent, 0., 65535.)
-                .read_only(true)
-                .build(&mut controls);
-            new_numeric(ControlId::DisplayTiming, 0., 255.)
-                .read_only(true)
-                .build(&mut controls);
-            new_numeric(ControlId::SignalStrength, 0., 255.)
-                .read_only(true)
-                .build(&mut controls);
-            new_numeric(ControlId::WarmupTime, 0., 255.)
-                .has_enabled()
-                .read_only(true)
-                .build(&mut controls);
-            new_auto(ControlId::Tune, 0., 255., HAS_AUTO_NOT_ADJUSTABLE)
-                .wire_scale_factor(255., false)
-                .read_only(true)
-                .build(&mut controls);
+            if !is_range_b {
+                // The scanner's "Heater hour count": lifetime magnetron heater time,
+                // standby and transmit summed, as a u16 in tenths of an hour.
+                // Confirmed against an E120 self-test screen showing 2792.3 h for a
+                // wire value of 27923.
+                new_numeric(ControlId::OperatingTime, 0., 6553.5)
+                    .read_only(true)
+                    .wire_scale_step(0.1)
+                    .wire_units(Units::Hours)
+                    .build(&mut controls);
+                new_numeric(ControlId::MagnetronCurrent, 0., 65535.)
+                    .read_only(true)
+                    .build(&mut controls);
+                new_numeric(ControlId::DisplayTiming, 0., 255.)
+                    .read_only(true)
+                    .build(&mut controls);
+                new_numeric(ControlId::SignalStrength, 0., 255.)
+                    .read_only(true)
+                    .build(&mut controls);
+                new_numeric(ControlId::WarmupTime, 0., 255.)
+                    .has_enabled()
+                    .read_only(true)
+                    .build(&mut controls);
+                new_auto(ControlId::Tune, 0., 255., HAS_AUTO_NOT_ADJUSTABLE)
+                    .wire_scale_factor(255., false)
+                    .read_only(true)
+                    .build(&mut controls);
+            }
 
             let mut builder = new_numeric(ControlId::Ftc, 0., 100.).wire_scale_factor(100., false);
             if model == BaseModel::RD {
@@ -147,6 +233,23 @@ pub(crate) fn offer_doppler_control(
         // Mayara's tracker acquires the Doppler echoes itself, so this needs
         // no command on the radar.
         controls.add_announced(new_list(ControlId::DopplerAutoTrack, &["Off", "On"]));
+    }
+}
+
+/// A Cyclone has preset modes of its own. That a radar is one is known only
+/// once it says so, in its features report or by the status report it sends,
+/// after [`new`] gave it the modes of a Quantum.
+pub(crate) fn offer_cyclone_controls(controls: &mut SharedControls) {
+    let labels = super::protocol::CYCLONE_PRESETS.map(|(label, _)| label);
+    controls.add_announced(new_list(ControlId::Mode, &labels));
+}
+
+/// The faster rotation is optional hardware, which the radar tells of in its
+/// features report. Only an RD is asked; [`super::command::quantum`] has no
+/// such command.
+pub(crate) fn offer_scan_speed_control(controls: &mut SharedControls, has_48_rpm: bool) {
+    if has_48_rpm {
+        controls.add_announced(new_list(ControlId::ScanSpeed, &["Normal", "Fast"]));
     }
 }
 
@@ -229,6 +332,15 @@ pub(crate) fn controls_for_every_model(args: &Cli) -> Vec<SharedControls> {
             offer_doppler_control(&mut controls, base_model, model.doppler);
             controls
         })
+        .chain(std::iter::once_with(|| {
+            let mut controls =
+                crate::radar::ui_strings::radar_info(crate::Brand::Raymarine, args, |id, tx| {
+                    new_cyclone(id, tx, args)
+                })
+                .controls;
+            offer_cyclone_controls(&mut controls);
+            controls
+        }))
         .collect()
 }
 
@@ -316,6 +428,91 @@ mod tests {
             if let Some(control) = image_resolution {
                 assert_eq!(control.value, Some(0.), "the native picture first");
             }
+        }
+    }
+
+    fn controls_of(
+        build: impl FnOnce(String, tokio::sync::broadcast::Sender<SignalKDelta>) -> SharedControls,
+    ) -> SharedControls {
+        let args = Cli::parse_from(["mayara-server"]);
+        crate::radar::ui_strings::radar_info(crate::Brand::Raymarine, &args, build).controls
+    }
+
+    fn labels(controls: &SharedControls, id: ControlId) -> Vec<String> {
+        let control = serde_json::to_value(controls.get(&id).unwrap()).unwrap();
+        let descriptions = control["descriptions"].as_object().unwrap();
+        (0..descriptions.len())
+            .map(|i| descriptions[&i.to_string()].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// A Cyclone known as one by its beacon sends its picture as it is, and
+    /// has no image resolution to choose. It has the modes of a Cyclone
+    /// before it has said a word.
+    #[test]
+    fn a_cyclone_has_no_image_resolution() {
+        let args = Cli::parse_from(["mayara-server"]);
+        let cyclone = controls_of(|id, tx| new_cyclone(id, tx, &args));
+        assert!(cyclone.get(&ControlId::ImageResolution).is_none());
+        assert!(cyclone.get(&ControlId::BearingAlignment).is_some());
+        let modes = super::super::protocol::CYCLONE_PRESETS.map(|(label, _)| label);
+        assert_eq!(labels(&cyclone, ControlId::Mode), modes, "from the start");
+    }
+
+    /// A Cyclone that was not known as one when it was found has the modes
+    /// of a Quantum until it says what it is. It is then given its own.
+    #[test]
+    fn a_quantum_that_turns_out_a_cyclone_gets_the_modes_of_one() {
+        let args = Cli::parse_from(["mayara-server"]);
+        let mut sk_rx = None;
+        let mut controls = controls_of(|id, tx| {
+            sk_rx = Some(tx.subscribe());
+            new(id, tx, &args, BaseModel::Quantum)
+        });
+        let mut sk_rx = sk_rx.unwrap();
+        assert_eq!(
+            labels(&controls, ControlId::Mode),
+            ["Harbor", "Coastal", "Offshore", "Weather"]
+        );
+
+        offer_cyclone_controls(&mut controls);
+
+        let modes = super::super::protocol::CYCLONE_PRESETS.map(|(label, _)| label);
+        assert_eq!(labels(&controls, ControlId::Mode), modes);
+        let announced = announced_definitions(&mut sk_rx);
+        let told = announced["mode"]["descriptions"].to_string();
+        assert!(told.contains("Bird"), "a client is told: {told}");
+        assert!(!told.contains("Coastal"), "{told}");
+    }
+
+    /// Range B of a Cyclone has what a range has of its own, with the modes
+    /// of a Cyclone, and nothing of what the radar has once.
+    #[test]
+    fn range_b_of_a_cyclone_has_the_controls_of_a_range() {
+        let args = Cli::parse_from(["mayara-server"]);
+        for resampled in [false, true] {
+            let b = controls_of(|id, tx| new_range_b(id, tx, &args, BaseModel::Quantum, resampled));
+            let modes = super::super::protocol::CYCLONE_PRESETS.map(|(label, _)| label);
+            assert_eq!(labels(&b, ControlId::Mode), modes);
+            for id in [
+                ControlId::Gain,
+                ControlId::ColorGain,
+                ControlId::Rain,
+                ControlId::InterferenceRejection,
+                ControlId::TargetExpansion,
+                ControlId::MainBangSuppression,
+            ] {
+                assert!(b.get(&id).is_some(), "{id:?}");
+            }
+            for id in [
+                ControlId::RestoreDefaults,
+                ControlId::NoTransmitSector1,
+                ControlId::NoTransmitSector2,
+                ControlId::BearingAlignment,
+            ] {
+                assert!(b.get(&id).is_none(), "{id:?}");
+            }
+            assert_eq!(b.get(&ControlId::ImageResolution).is_some(), resampled);
         }
     }
 
