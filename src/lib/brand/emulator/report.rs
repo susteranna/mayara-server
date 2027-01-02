@@ -103,6 +103,9 @@ pub(crate) struct EmulatorReportReceiver {
     /// What the receiver's pixels need of their range, kept from batch to
     /// batch for as long as the settings and the range scale stay.
     range_table: Option<RangeTable>,
+    /// The no-transmit sector as it was before a scene brought its own:
+    /// start, end (radians) and whether it was on
+    sector_before: Option<(f64, f64, bool)>,
     rain_has_auto: bool,
     /// Whether the picture settings beyond gain, sea and rain act
     processes: bool,
@@ -212,6 +215,7 @@ impl EmulatorReportReceiver {
             doppler_threshold: DEFAULT_DOPPLER_THRESHOLD,
             receiver,
             range_table: None,
+            sector_before: None,
             rain_has_auto,
             processes,
             halo,
@@ -314,6 +318,7 @@ impl EmulatorReportReceiver {
                         self.common
                             .set_value(&ControlId::Power, Power::Transmit as i32 as f64);
                     }
+                    self.follow_scene_sector();
                     self.run_timed_transmit(now);
                     // in timed transmit the radar holds itself
                     if !self.saving && self.stay_on.lapsed(
@@ -1069,6 +1074,38 @@ impl EmulatorReportReceiver {
         }
     }
 
+    /// Switch the first no-transmit sector on when a scene brings one, and
+    /// back to what it was when the scene no longer does. In between it is
+    /// left alone, so that a user can switch it off to compare.
+    fn follow_scene_sector(&mut self) {
+        let brought = scene::current()
+            .and_then(|(s, _)| s.sector)
+            .filter(|_| self.halo);
+        let id = ControlId::NoTransmitSector1;
+        let controls = &self.common.info.controls;
+        let (start, end, on) = match (brought, self.sector_before) {
+            (Some([from, to]), None) => {
+                let Some(now) = controls.get(&id) else {
+                    return;
+                };
+                self.sector_before = Some((
+                    now.value.unwrap_or(0.),
+                    now.end_value.unwrap_or(0.),
+                    now.enabled == Some(true),
+                ));
+                (from.to_radians(), to.to_radians(), true)
+            }
+            (None, Some(before)) => {
+                self.sector_before = None;
+                before
+            }
+            _ => return,
+        };
+        if let Err(e) = controls.set_sector(&id, on_wire(start), on_wire(end), Some(on)) {
+            log::warn!("{}: no-transmit sector of the scene: {e}", self.common.key);
+        }
+    }
+
     /// Whether spoke `spoke`, counted clockwise from the bow, lies in a
     /// no-transmit sector that is on
     fn blanked(&self, spoke: u16) -> bool {
@@ -1223,6 +1260,18 @@ impl Sweep<'_> {
         }
         pixels
     }
+}
+
+/// An angle in radians as a sector's wire has it: tenths of a degree, from
+/// -180 to 180
+fn on_wire(angle: f64) -> f64 {
+    let degrees = angle.to_degrees().rem_euclid(360.);
+    let degrees = if degrees > 180. {
+        degrees - 360.
+    } else {
+        degrees
+    };
+    (degrees * 10.).round()
 }
 
 /// Whether `angle` lies clockwise from `start` to `end`, all in radians
@@ -1421,6 +1470,13 @@ mod tests {
         assert!(in_sector(deg(0.0), deg(-10.0), deg(10.0)));
         assert!(in_sector(deg(350.0), deg(-30.0), deg(10.0)));
         assert!(!in_sector(deg(90.0), deg(-30.0), deg(10.0)));
+    }
+
+    #[test]
+    fn a_sector_goes_on_the_wire_in_tenths_of_a_degree() {
+        assert_eq!(on_wire(264_f64.to_radians()), -960.);
+        assert_eq!(on_wire(-83_f64.to_radians()), -830.);
+        assert_eq!(on_wire(0.2_f64.to_radians()), 2.);
     }
 
     #[test]

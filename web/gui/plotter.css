@@ -65,10 +65,12 @@ body.above #panes { flex-direction: column-reverse; }
 /* as high as the picture (plotter.js, size()), with a scroll bar when its rows need more */
 /* A menu lies over the page and takes no room, so nothing moves when it opens. As on a Zeus3 the radar's own menu is on the
    right, over the data bar, and Home with its Settings on the left, over the picture; View, the plotter and Scenario are the
-   simulator's own and stand in the middle of the window (data-place, set in plotter.js) */
+   simulator's own: the first two stand in the middle of the window, Scenario on the right, as the picture must stay in sight
+   while a scenario is chosen (data-place, set in plotter.js) */
 #menu { position: absolute; right: 0; top: 0; bottom: 0; z-index: 4; width: 280px; min-height: 0; background: #101418; overflow-y: auto; color-scheme: dark; scrollbar-width: thin;
   box-shadow: 0 0 18px rgba(0, 0, 0, 0.8); }
 #menu[data-place="left"] { left: 0; right: auto; }
+#menu[data-place="side"] { width: 320px; }
 #menu[data-place="centre"] { position: fixed; left: 50%; right: auto; top: 50%; transform: translate(-50%, -50%); width: 340px; bottom: auto; max-height: 88%;
   border: 1px solid #666; border-radius: 10px; }
 #menu[hidden] { display: none; }

@@ -1115,7 +1115,9 @@ async function askScenes(choice) {
     scenes = null;
   }
   // the menu is built again on a change of the choice only: a button replaced under the finger loses the tap
-  const shown = scenes ? `${scenes.own} ${scenes.on} ${scenes.holder} ${Boolean(scenes.waiting)} ${Boolean(scenes.blocked)}` : "none";
+  const shown = scenes ? `${scenes.own} ${scenes.on} ${scenes.holder} ${Boolean(scenes.waiting)} ${Boolean(scenes.blocked)} ${aisSilent()}` : "none";
+  // at once, not when the last reports are stale
+  plotterLayer.showAis(view.ais && !aisSilent());
   if (shown !== scenesShown) {
     if (scenesShown && !choice) plotterLayer.forget(scenes?.own !== 0);
     scenesShown = shown;
@@ -1190,11 +1192,15 @@ function layerRows() {
 
 /* The AIS symbols are the screen's own: also a radar whose scenario is chosen elsewhere has the switch */
 function aisRow() {
+  if (aisSilent()) return absent("AIS layer", "off: switched off in the boat simulator");
   return tick("AIS layer", view.ais, () => {
     view.ais = !view.ais;
     plotterLayer.showAis(view.ais);
   });
 }
+
+/* The trainer can take AIS away from every scenario, so that only the echoes are left; without a scenario the harbour keeps hers */
+const aisSilent = () => Boolean(scenes?.own) && scenes.aisOn === false;
 
 function scenarioMenu(it) {
   if (!scenes) return [...layerRows(), absent("Scenarios", "start the Radar simulator with its desktop icon")];
@@ -2360,7 +2366,7 @@ function menu() {
   }
   const scrolled = $("menu").dataset.page === path.join() ? $("menu").scrollTop : 0;
   $("menu").dataset.page = path.join();
-  $("menu").dataset.place = ["home", "settings"].includes(path[0]) ? "left" : FROM_HEADER.includes(path[0]) ? "centre" : "right";
+  $("menu").dataset.place = { home: "left", settings: "left", view: "centre", plotter: "centre", scenario: "side" }[path[0]] ?? "right";
   $("menu").replaceChildren(...items);
   $("menu").scrollTop = scrolled;
   column();

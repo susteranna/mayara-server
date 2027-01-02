@@ -12,6 +12,10 @@
 //!  "sea": 0.6, "interference": false, "lobes": false, "marks": false}
 //! ```
 //!
+//! With `"sector": [from_deg, to_deg]` the radar has its first no-transmit
+//! sector on between these angles from the bow, for as long as the scene says
+//! so; it can be switched off meanwhile, and what it was comes back at the end.
+//!
 //! With `"marks": true` the emulator's own navigation marks stay beside the
 //! scene's boats, for a sender that knows the boats but not the chart.
 
@@ -62,6 +66,8 @@ pub(super) struct Scene {
     pub(super) interference: bool,
     /// Big targets throw side lobes even with suppression on auto
     pub(super) lobes: bool,
+    /// The no-transmit sector it brings, degrees from the bow, clockwise
+    pub(super) sector: Option<[f64; 2]>,
     /// Keep the emulator's own navigation marks
     pub(super) marks: bool,
 }
@@ -117,6 +123,7 @@ fn parse(value: &Value) -> Option<Scene> {
         sea: value["sea"].as_f64(),
         interference: value["interference"].as_bool().unwrap_or(false),
         lobes: value["lobes"].as_bool().unwrap_or(false),
+        sector: numbers::<2>(&value["sector"]),
         marks: value["marks"].as_bool().unwrap_or(false),
     })
 }
@@ -247,9 +254,10 @@ mod tests {
             "boats": [[52.0, 5.0, 90.0, 2.0, 6.0, 15, 0, 1], [1.0]],
             "land": [{"outline": [[52.0, 5.0], [52.1, 5.0], [52.1, 5.1]], "strength": 12}],
             "rain": [[52.0, 5.0, 0.0, 1.0, 300.0]],
-            "sea": 0.6, "interference": true
+            "sea": 0.6, "interference": true, "sector": [264.0, 277.0]
         }))
         .unwrap();
+        assert_eq!(scene.sector, Some([264.0, 277.0]));
         assert_eq!(scene.boats.len(), 1);
         assert!(scene.boats[0].flickers && !scene.boats[0].blocks);
         // the course comes in degrees
